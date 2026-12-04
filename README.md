@@ -1,6 +1,6 @@
 # Debian 13 VPS Idempotent Installer
 
-An idempotent, check-first, interactive Bash installer for a **Debian 13 (`trixie`)** VPS (**8 GB RAM**, **100 GB disk**), organized into modular phases with a single entrypoint (`install.sh`).
+An idempotent, check-first, interactive Bash installer for a **Debian 13 (`trixie`)** VPS , organized into modular phases with a single entrypoint (`install.sh`).
 
 ## 1. Architecture & Directory Layout
 
