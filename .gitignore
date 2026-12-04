@@ -1,0 +1,13 @@
+# Environment & secrets
+.env
+*.env
+acme.json
+
+# Backups, disk images & logs
+*.bak.*
+*.img
+*.log
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
