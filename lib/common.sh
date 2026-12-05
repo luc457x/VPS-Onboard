@@ -678,6 +678,121 @@ resolve_tailscale_ip() {
   return 1
 }
 
+# is_valid_domain <domain>
+# Validates an RFC 1123 domain name containing at least one dot (no scheme/path/spaces).
+is_valid_domain() {
+  local domain="$1"
+  [[ -n "$domain" && "${#domain}" -le 253 ]] || return 1
+  [[ "$domain" == *.* ]] || return 1
+  [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]
+}
+
+# is_placeholder_domain <domain>
+# Returns 0 if <domain> is empty, example.com, or any *.example.com placeholder.
+is_placeholder_domain() {
+  local domain="${1:-}"
+  domain="${domain,,}"
+  domain="${domain%.}"
+  [[ -z "$domain" || "$domain" == "example.com" || "$domain" == *.example.com ]]
+}
+
+# is_tailscale_dns_domain <domain>
+# Returns 0 if <domain> is a Tailscale MagicDNS FQDN (*.ts.net).
+is_tailscale_dns_domain() {
+  local domain="${1:-}"
+  domain="${domain,,}"
+  domain="${domain%.}"
+  [[ "$domain" == *.ts.net ]]
+}
+
+# resolve_tailscale_dns_name
+# Resolves the node's Tailscale MagicDNS FQDN (trailing dot stripped) from TAILSCALE_DNS_NAME
+# env override or `tailscale status --self --json` / `tailscale status --json`.
+resolve_tailscale_dns_name() {
+  local dns="${TAILSCALE_DNS_NAME:-}"
+  if [[ -z "$dns" ]] && cmd_exists tailscale; then
+    local status_json=""
+    status_json="$(tailscale status --self --json 2>/dev/null || true)"
+    if [[ -z "$status_json" || "$status_json" != *"DNSName"* ]]; then
+      status_json="$(tailscale status --json 2>/dev/null || true)"
+    fi
+    if [[ -n "$status_json" ]]; then
+      if cmd_exists python3; then
+        dns="$(printf '%s' "$status_json" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    print(((d.get("Self") or {}).get("DNSName") or "").rstrip("."))
+except Exception:
+    pass' 2>/dev/null || true)"
+      elif cmd_exists jq; then
+        dns="$(printf '%s' "$status_json" | jq -r '.Self.DNSName // empty' 2>/dev/null | sed 's/\.$//' || true)"
+      else
+        dns="$(printf '%s\n' "$status_json" | awk '
+          /"Self"[[:space:]]*:/ { in_self=1 }
+          in_self && /"DNSName"[[:space:]]*:/ {
+            sub(/.*"DNSName"[[:space:]]*:[[:space:]]*"/, "")
+            sub(/".*/, "")
+            sub(/\.$/, "")
+            print
+            exit
+          }
+        ' || true)"
+      fi
+    fi
+  fi
+  dns="${dns#"${dns%%[![:space:]]*}"}"
+  dns="${dns%"${dns##*[![:space:]]}"}"
+  dns="${dns%.}"
+  if is_valid_domain "$dns"; then
+    printf '%s\n' "$dns"
+    return 0
+  fi
+  return 1
+}
+
+# resolve_service_domain <current_val> <subdomain_prefix>
+# Resolves a service's Traefik Host domain from current value, TRAEFIK_DOMAIN_MODE, and BASE_DOMAIN.
+resolve_service_domain() {
+  local current="${1:-}"
+  local prefix="$2"
+  local base="${BASE_DOMAIN:-}"
+  local mode="${TRAEFIK_DOMAIN_MODE:-}"
+  mode="${mode,,}"
+
+  if [[ -n "$current" ]] && ! is_placeholder_domain "$current"; then
+    printf '%s\n' "$current"
+    return 0
+  fi
+
+  if [[ "$mode" == "tailscale" ]] || is_tailscale_dns_domain "$base"; then
+    if [[ -n "$base" ]] && ! is_placeholder_domain "$base"; then
+      printf '%s\n' "$base"
+      return 0
+    fi
+  fi
+
+  if [[ -n "$base" ]] && ! is_placeholder_domain "$base"; then
+    printf '%s.%s\n' "$prefix" "$base"
+    return 0
+  fi
+
+  printf '%s\n' "${current:-${prefix}.example.com}"
+}
+
+# resolve_traefik_cert_resolver [domain]
+# Returns "tailscale" when using Tailscale MagicDNS TLS, else TRAEFIK_CERT_RESOLVER (default letsencrypt).
+resolve_traefik_cert_resolver() {
+  local domain="${1:-${BASE_DOMAIN:-}}"
+  local acme_mode="${TRAEFIK_ACME_MODE:-}"
+  acme_mode="${acme_mode,,}"
+
+  if [[ "$acme_mode" == "tailscale" ]] || is_tailscale_dns_domain "$domain"; then
+    printf 'tailscale\n'
+    return 0
+  fi
+  printf '%s\n' "${TRAEFIK_CERT_RESOLVER:-letsencrypt}"
+}
+
 # run_check_or_prompt_env <var_name> <label> <check_fn> <status_fn> <prompt_msg> <skip_reason> <apply_fn>
 # Same as run_check_or_prompt, but honors yes|no|ask overrides from <var_name>.
 run_check_or_prompt_env() {

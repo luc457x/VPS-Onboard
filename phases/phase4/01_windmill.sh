@@ -8,11 +8,30 @@ windmill_dir() {
   printf '%s/windmill\n' "${SRV_ROOT:-/srv}"
 }
 
+_windmill_expected_domain() {
+  resolve_service_domain "${WINDMILL_DOMAIN:-}" "windmill"
+}
+
+_windmill_expected_cert_resolver() {
+  local dom="$1"
+  resolve_traefik_cert_resolver "$dom"
+}
+
 windmill_check() {
   local dir
   dir="$(windmill_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+
+  local exp_dom="" exp_res="" cur_dom="" cur_res=""
+  exp_dom="$(_windmill_expected_domain)"
+  exp_res="$(_windmill_expected_cert_resolver "$exp_dom")"
+  cur_dom="$(load_env_var "WINDMILL_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+  cur_res="$(load_env_var "TRAEFIK_CERT_RESOLVER" "${dir}/.env" 2>/dev/null || printf 'letsencrypt')"
+
+  [[ "$cur_dom" == "$exp_dom" ]] || return 1
+  [[ "$cur_res" == "$exp_res" ]] || return 1
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'windmill_server' || return 1
   fi
@@ -22,6 +41,15 @@ windmill_check() {
 windmill_status() {
   local dir
   dir="$(windmill_dir)"
+  if [[ -f "${dir}/docker-compose.yml" && -f "${dir}/.env" ]]; then
+    local cur_dom="" exp_dom=""
+    cur_dom="$(load_env_var "WINDMILL_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+    exp_dom="$(_windmill_expected_domain)"
+    if [[ "$cur_dom" != "$exp_dom" ]]; then
+      log_info "Windmill domain/TLS settings in ${dir}/.env need update ('${cur_dom:-unset}' -> '${exp_dom}')."
+      return 0
+    fi
+  fi
   log_info "Windmill stack is not yet deployed in ${dir}."
 }
 
@@ -35,7 +63,10 @@ windmill_apply() {
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
 
   export WINDMILL_IMAGE="${WINDMILL_IMAGE:-ghcr.io/windmill-labs/windmill:main}"
-  export WINDMILL_DOMAIN="${WINDMILL_DOMAIN:-windmill.${BASE_DOMAIN:-example.com}}"
+  export WINDMILL_DOMAIN
+  WINDMILL_DOMAIN="$(_windmill_expected_domain)"
+  export TRAEFIK_CERT_RESOLVER
+  TRAEFIK_CERT_RESOLVER="$(_windmill_expected_cert_resolver "$WINDMILL_DOMAIN")"
   export WINDMILL_WORKERS="${WINDMILL_WORKERS:-1}"
   export WINDMILL_DB_NAME="${WINDMILL_DB_NAME:-windmill}"
   export WINDMILL_DB_USER="${WINDMILL_DB_USER:-windmill}"
@@ -58,11 +89,14 @@ windmill_apply() {
 
   render_env_file "${dir}/.env" \
     VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
-    WINDMILL_IMAGE WINDMILL_DOMAIN WINDMILL_WORKERS \
+    WINDMILL_IMAGE WINDMILL_DOMAIN TRAEFIK_CERT_RESOLVER WINDMILL_WORKERS \
     WINDMILL_DB_NAME WINDMILL_DB_USER WINDMILL_DB_PASSWORD \
     WINDMILL_SERVER_MEM_LIMIT WINDMILL_SERVER_MEMSWAP_LIMIT \
     WINDMILL_WORKER_MEM_LIMIT WINDMILL_WORKER_MEMSWAP_LIMIT \
     WINDMILL_LSP_MEM_LIMIT WINDMILL_LSP_MEMSWAP_LIMIT || return 1
+
+  set_env_var "WINDMILL_DOMAIN" "$WINDMILL_DOMAIN" "${dir}/.env" || return 1
+  set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
 
   local compose_file="${dir}/docker-compose.yml"
   cat > "$compose_file" <<'EOF'
@@ -86,7 +120,7 @@ services:
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
       - "traefik.http.routers.windmill-admin.rule=Host(`${WINDMILL_DOMAIN}`)"
       - "traefik.http.routers.windmill-admin.entrypoints=websecure"
-      - "traefik.http.routers.windmill-admin.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.windmill-admin.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.routers.windmill-admin.middlewares=tailscale-only@file,sec-headers@file"
       - "traefik.http.services.windmill.loadbalancer.server.port=8000"
 EOF
@@ -95,7 +129,7 @@ EOF
     cat >> "$compose_file" <<'EOF'
       - "traefik.http.routers.windmill-webhooks.rule=Host(`${WINDMILL_DOMAIN}`) && PathRegexp(`^/api/w/[^/]+/jobs/run/`)"
       - "traefik.http.routers.windmill-webhooks.entrypoints=websecure"
-      - "traefik.http.routers.windmill-webhooks.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.windmill-webhooks.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.routers.windmill-webhooks.priority=100"
       - "traefik.http.routers.windmill-webhooks.middlewares=sec-headers@file"
       - "traefik.http.routers.windmill-webhooks.service=windmill"
@@ -151,6 +185,7 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "Windmill" || return 1
+  log_info "Windmill UI (Tailscale-only): https://${WINDMILL_DOMAIN}"
   return 0
 }
 

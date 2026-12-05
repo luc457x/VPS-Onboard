@@ -1,9 +1,27 @@
 #!/usr/bin/env bash
-# Phase 2.5 / Block 3: Non-destructive Traefik Hardening & Optional DNS-01 ACME
+# Phase 2.5 / Block 3: Non-destructive Traefik Hardening, Domain & Valid HTTPS TLS
 # - Deploys /srv/traefik/dynamic/middlewares.yml (tailscale-only@file + sec-headers@file)
-# - If TRAEFIK_ACME_MODE=dns01 and traefik.yml is managed by VPS-Onboard, backs up to
-#   traefik.yml.bak and switches httpChallenge to Cloudflare dnsChallenge.
-# - Leaves externally managed traefik.yml untouched.
+# - On VPS-Onboard-managed Traefik stacks:
+#   * Allows interactive configuration/upgrade of domain (custom vs. Tailscale MagicDNS)
+#     and valid HTTPS certificate mode (Cloudflare DNS-01, HTTP-01, or native Tailscale TLS)
+#   * Backs up traefik.yml (and managed docker-compose.yml) to .bak before updating
+#   * Reloads the running Traefik container so static config & .env changes take effect
+# - Leaves externally managed traefik.yml and docker-compose.yml untouched.
+
+_traefik_is_managed_static() {
+  local cfg="$1"
+  [[ -f "$cfg" ]] && grep -Eq '^# Base Traefik v3 static configuration|^# Managed by VPS-Onboard' "$cfg"
+}
+
+_traefik_is_managed_compose() {
+  local compose_file="$1"
+  [[ -f "$compose_file" ]] || return 1
+  if grep -Eq '^# Managed by VPS-Onboard' "$compose_file"; then
+    return 0
+  fi
+  grep -Fq 'container_name: traefik' "$compose_file" \
+    && grep -Fq './conf/traefik.yml:/etc/traefik/traefik.yml:ro' "$compose_file"
+}
 
 traefik_hardening_check() {
   local mw_file="${TRAEFIK_DIR}/dynamic/middlewares.yml"
@@ -12,17 +30,44 @@ traefik_hardening_check() {
   grep -Fq '100.64.0.0/10' "$mw_file" || return 1
   grep -Fq 'sec-headers:' "$mw_file" || return 1
 
-  if [[ "${TRAEFIK_ACME_MODE:-http01}" == "dns01" ]]; then
-    local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
-    if [[ -f "$static_cfg" ]] && grep -Eq '^# Base Traefik v3 static configuration|^# Managed by VPS-Onboard' "$static_cfg"; then
+  local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
+  local compose_file="${TRAEFIK_DIR}/docker-compose.yml"
+  if _traefik_is_managed_static "$static_cfg"; then
+    local acme_mode=""
+    acme_mode="$(traefik_effective_acme_mode)"
+    if [[ "$acme_mode" == "dns01" ]]; then
       grep -Fq 'dnsChallenge:' "$static_cfg" || return 1
+    elif [[ "$acme_mode" == "tailscale" ]]; then
+      grep -Fq 'tailscale: {}' "$static_cfg" || return 1
+      if _traefik_is_managed_compose "$compose_file"; then
+        grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file" || return 1
+      fi
+    fi
+
+    if is_interactive && [[ -f "$TRAEFIK_ENV_FILE" ]]; then
+      local cur_dash=""
+      cur_dash="$(load_env_var "TRAEFIK_DASHBOARD_DOMAIN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+      local dmode="${TRAEFIK_DOMAIN_MODE:-ask}"
+      if is_placeholder_domain "$cur_dash" && [[ "${dmode,,}" == "ask" ]]; then
+        return 1
+      fi
     fi
   fi
   return 0
 }
 
 traefik_hardening_status() {
-  log_info "Traefik dynamic hardening middlewares (${TRAEFIK_DIR}/dynamic/middlewares.yml) not yet deployed."
+  local mw_file="${TRAEFIK_DIR}/dynamic/middlewares.yml"
+  if [[ ! -f "$mw_file" ]]; then
+    log_info "Traefik dynamic hardening middlewares (${mw_file}) not yet deployed."
+  fi
+  if [[ -f "$TRAEFIK_ENV_FILE" ]]; then
+    local cur_dash=""
+    cur_dash="$(load_env_var "TRAEFIK_DASHBOARD_DOMAIN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+    if is_placeholder_domain "$cur_dash"; then
+      log_info "Traefik is still configured with placeholder domain '${cur_dash:-unset}' — can configure custom domain or Tailscale MagicDNS + valid HTTPS certs."
+    fi
+  fi
 }
 
 traefik_hardening_apply() {
@@ -51,65 +96,81 @@ http:
 EOF
   chmod 644 "$mw_file"
 
-  if [[ "${TRAEFIK_ACME_MODE:-http01}" == "dns01" ]]; then
-    local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
-    if [[ -f "$static_cfg" ]]; then
-      if grep -Eq '^# Base Traefik v3 static configuration|^# Managed by VPS-Onboard' "$static_cfg"; then
-        cp -a "$static_cfg" "${static_cfg}.bak" || return 1
-        local traefik_net="${TRAEFIK_NET_NAME:-traefik-net}"
-        cat > "$static_cfg" <<EOF
-# Managed by VPS-Onboard — Traefik v3 static configuration (DNS-01 Cloudflare)
-api:
-  dashboard: true
-  insecure: false
+  local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
+  local compose_file="${TRAEFIK_DIR}/docker-compose.yml"
+  local updated_traefik=0
 
-entryPoints:
-  web:
-    address: ":80"
-    http:
-      redirections:
-        entryPoint:
-          to: websecure
-          scheme: https
-  websecure:
-    address: ":443"
-  metrics:
-    address: ":8082"
+  if _traefik_is_managed_static "$static_cfg"; then
+    traefik_configure_domain_and_tls || return 1
 
-metrics:
-  prometheus:
-    entryPoint: metrics
-    addEntryPointsLabels: true
-    addServicesLabels: true
+    local acme_mode=""
+    acme_mode="$(traefik_effective_acme_mode)"
+    local needs_static_rewrite=0
 
-providers:
-  docker:
-    exposedByDefault: false
-    network: ${traefik_net}
-  file:
-    directory: /etc/traefik/dynamic
-    watch: true
+    if [[ "$acme_mode" == "dns01" ]] && ! grep -Fq 'dnsChallenge:' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif [[ "$acme_mode" == "tailscale" ]] && ! grep -Fq 'tailscale: {}' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif [[ "$acme_mode" == "http01" ]] && ! grep -Fq 'httpChallenge:' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif [[ "$acme_mode" != "tailscale" && -n "${TRAEFIK_ACME_EMAIL:-}" && "${TRAEFIK_ACME_EMAIL}" != "admin@example.com" ]] && ! grep -Fq "email: \"${TRAEFIK_ACME_EMAIL}\"" "$static_cfg"; then
+      needs_static_rewrite=1
+    fi
 
-certificatesResolvers:
-  letsencrypt:
-    acme:
-      storage: /acme/acme.json
-      dnsChallenge:
-        provider: cloudflare
-        resolvers:
-          - "1.1.1.1:53"
-          - "1.0.0.1:53"
-EOF
-        chmod 644 "$static_cfg"
-      else
-        log_warn "External/custom ${static_cfg} detected — leaving static config untouched for DNS-01."
+    if [[ "$needs_static_rewrite" -eq 1 ]]; then
+      cp -a "$static_cfg" "${static_cfg}.bak" || return 1
+      traefik_write_static_config "$static_cfg" || return 1
+      updated_traefik=1
+    fi
+
+    local env_before="" env_after=""
+    if [[ -f "$TRAEFIK_ENV_FILE" ]]; then
+      env_before="$(cat "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+    fi
+    ensure_traefik_env_file "$TRAEFIK_ENV_FILE" || return 1
+    if [[ -f "$TRAEFIK_ENV_FILE" ]]; then
+      env_after="$(cat "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+      if [[ "$env_before" != "$env_after" ]]; then
+        updated_traefik=1
       fi
     fi
 
-    if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
-      set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
-    elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
-      set_env_var "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+    if _traefik_is_managed_compose "$compose_file"; then
+      local needs_compose_rewrite=0
+      if grep -Fq -- '--certificatesresolvers.letsencrypt.acme.email=' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif traefik_is_tailscale_mode && ! grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif ! traefik_is_tailscale_mode && grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif [[ "$updated_traefik" -eq 1 ]]; then
+        needs_compose_rewrite=1
+      fi
+
+      if [[ "$needs_compose_rewrite" -eq 1 ]]; then
+        cp -a "$compose_file" "${compose_file}.bak" || return 1
+        traefik_write_compose_file "$compose_file" || return 1
+        updated_traefik=1
+      fi
+    fi
+
+    if [[ "$updated_traefik" -eq 1 ]] && cmd_exists docker && docker info >/dev/null 2>&1; then
+      if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'traefik'; then
+        compose_up_stack "$TRAEFIK_DIR" "Traefik" || return 1
+      fi
+    fi
+  elif [[ -f "$static_cfg" ]]; then
+    local acme_mode=""
+    acme_mode="$(traefik_effective_acme_mode)"
+    if [[ "$acme_mode" == "dns01" || "$acme_mode" == "tailscale" ]]; then
+      log_warn "External/custom ${static_cfg} detected — leaving static config untouched for ${acme_mode}."
+    fi
+    if [[ "$acme_mode" == "dns01" ]]; then
+      if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
+        set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
+      elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
+        set_env_var "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+      fi
     fi
   fi
 
@@ -127,10 +188,10 @@ run_block_traefik_hardening() {
 
   run_check_or_prompt_env \
     "ENABLE_TRAEFIK_HARDENING" \
-    "Traefik dynamic middlewares (${TRAEFIK_DIR}/dynamic/middlewares.yml)" \
+    "Traefik dynamic middlewares & TLS (${TRAEFIK_DIR}/dynamic/middlewares.yml)" \
     traefik_hardening_check \
     traefik_hardening_status \
-    "Deploy Traefik hardening middlewares (tailscale-only@file, sec-headers@file) in ${TRAEFIK_DIR}?" \
+    "Deploy/update Traefik hardening middlewares and domain/TLS settings in ${TRAEFIK_DIR}?" \
     "Skip if you manage Traefik dynamic middlewares externally." \
     traefik_hardening_apply
 }

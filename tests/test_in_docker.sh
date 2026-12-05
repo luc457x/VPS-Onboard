@@ -554,7 +554,7 @@ PATH="${MOCK_DOCKER}:${PATH}" \
 TRAEFIK_DIR=/tmp/srv/traefik \
 TRAEFIK_ENV_FILE=/tmp/srv/traefik/.env \
 TRAEFIK_SKIP_DEFAULT_PATHS=1 \
-  bash -c 'printf "y\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6" 2>&1
+  bash -c 'printf "y\n3\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6" 2>&1
 
 assert_ok "conf/traefik.yml created" test -f /tmp/srv/traefik/conf/traefik.yml
 assert_ok "docker-compose.yml created" test -f /tmp/srv/traefik/docker-compose.yml
@@ -564,6 +564,72 @@ assert_grep "traefik .env has ACME_EMAIL placeholder" '^ACME_EMAIL=$' /tmp/srv/t
 assert_grep "traefik .env defines TRAEFIK_DASHBOARD_DOMAIN" '^TRAEFIK_DASHBOARD_DOMAIN=' /tmp/srv/traefik/.env
 assert_grep "traefik docker-compose defines tailscale-only dashboard router" 'traefik-dashboard\.middlewares=tailscale-only@file,sec-headers@file' /tmp/srv/traefik/docker-compose.yml
 assert_grep "traefik docker-compose routes dashboard to api@internal" 'traefik-dashboard\.service=api@internal' /tmp/srv/traefik/docker-compose.yml
+assert_not_grep "traefik docker-compose omits conflicting CLI acme.email command" '--certificatesresolvers\.letsencrypt\.acme\.email' /tmp/srv/traefik/docker-compose.yml
+
+# Test Case C6b: Interactive Custom Domain + Cloudflare DNS-01 valid HTTPS certs
+rm -rf /tmp/srv/traefik_custom /tmp/test_custom_master.env
+OUT_C6B="/tmp/out_c6b.log"
+PATH="${MOCK_DOCKER}:${PATH}" \
+ENV_FILE=/tmp/test_custom_master.env \
+TRAEFIK_DIR=/tmp/srv/traefik_custom \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_custom/.env \
+TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+  bash -c 'printf "y\n1\nmyvps.dev\nops@myvps.dev\n1\ncf_secret_tok\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6B" 2>&1
+assert_ok "Custom domain + DNS-01 interactive setup exits 0" test "$?" -eq 0
+assert_grep "Custom domain persists BASE_DOMAIN=myvps.dev" '^BASE_DOMAIN=myvps\.dev$' /tmp/test_custom_master.env
+assert_grep "Custom domain derives PIHOLE_DOMAIN=pihole.myvps.dev" '^PIHOLE_DOMAIN=pihole\.myvps\.dev$' /tmp/test_custom_master.env
+assert_grep "Custom domain derives WINDMILL_DOMAIN=windmill.myvps.dev" '^WINDMILL_DOMAIN=windmill\.myvps\.dev$' /tmp/test_custom_master.env
+assert_grep "Custom domain persists TRAEFIK_ACME_MODE=dns01" '^TRAEFIK_ACME_MODE=dns01$' /tmp/test_custom_master.env
+assert_grep "Custom domain persists CF_DNS_API_TOKEN in traefik .env" '^CF_DNS_API_TOKEN=cf_secret_tok$' /tmp/srv/traefik_custom/.env
+assert_ok "Custom traefik .env has chmod 600" test "$(stat -c '%a' /tmp/srv/traefik_custom/.env)" = "600"
+assert_grep "Custom traefik.yml writes email in static config" 'email: "ops@myvps\.dev"' /tmp/srv/traefik_custom/conf/traefik.yml
+assert_grep "Custom traefik.yml configures cloudflare dnsChallenge" 'provider: cloudflare' /tmp/srv/traefik_custom/conf/traefik.yml
+assert_not_grep "Custom traefik compose omits conflicting CLI acme.email" '--certificatesresolvers\.letsencrypt\.acme\.email' /tmp/srv/traefik_custom/docker-compose.yml
+
+# Test Case C6c: Interactive Tailscale MagicDNS + Native Tailscale TLS + downstream Pi-hole/Windmill
+rm -rf /tmp/srv/traefik_ts /tmp/test_ts_srv /tmp/mock_ts_dns_bin
+mkdir -p /tmp/mock_ts_dns_bin
+cat > /tmp/mock_ts_dns_bin/tailscale <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  ip) echo "100.80.90.100" ;;
+  status)
+    echo '{"Self":{"DNSName":"hostinger-7f.tail12345.ts.net."},"Peer":{"p1":{"DNSName":"other.tail12345.ts.net."}}}'
+    ;;
+esac
+EOF
+chmod +x /tmp/mock_ts_dns_bin/tailscale
+
+OUT_C6C="/tmp/out_c6c.log"
+PATH="/tmp/mock_ts_dns_bin:${MOCK_DOCKER}:${PATH}" \
+SRV_ROOT=/tmp/test_ts_srv \
+ENV_FILE=/tmp/test_ts_srv/infra/.env \
+TRAEFIK_DIR=/tmp/srv/traefik_ts \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_ts/.env \
+TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+  bash -c 'printf "y\n2\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6C" 2>&1
+assert_ok "Tailscale MagicDNS interactive setup exits 0" test "$?" -eq 0
+assert_grep "Tailscale mode strips trailing dot for BASE_DOMAIN" '^BASE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/.env
+assert_grep "Tailscale mode sets TRAEFIK_ACME_MODE=tailscale" '^TRAEFIK_ACME_MODE=tailscale$' /tmp/test_ts_srv/infra/.env
+assert_grep "Tailscale mode sets TRAEFIK_CERT_RESOLVER=tailscale" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/infra/.env
+assert_grep "Tailscale traefik.yml defines tailscale certResolver" 'tailscale: \{\}' /tmp/srv/traefik_ts/conf/traefik.yml
+assert_grep "Tailscale traefik.yml defines pihole :8443 entrypoint" 'address: ":8443"' /tmp/srv/traefik_ts/conf/traefik.yml
+assert_grep "Tailscale traefik.yml defines traefik-ui :8444 entrypoint" 'address: ":8444"' /tmp/srv/traefik_ts/conf/traefik.yml
+assert_grep "Tailscale traefik compose mounts /var/run/tailscale:ro" '/var/run/tailscale:/var/run/tailscale:ro' /tmp/srv/traefik_ts/docker-compose.yml
+assert_grep "Tailscale traefik compose binds \${TAILSCALE_IP}:8443:8443" '\$\{TAILSCALE_IP\}:8443:8443' /tmp/srv/traefik_ts/docker-compose.yml
+
+PATH="/tmp/mock_ts_dns_bin:${PATH}" \
+SRV_ROOT=/tmp/test_ts_srv \
+ENV_FILE=/tmp/test_ts_srv/infra/.env \
+ENABLE_PIHOLE=yes \
+ENABLE_WINDMILL=yes \
+  /work/vps/install.sh --phase 3,4 --only pihole,windmill --non-interactive >/tmp/out_c6c_p34.log 2>&1
+assert_ok "Downstream Pi-hole & Windmill under Tailscale MagicDNS exit 0" test "$?" -eq 0
+assert_grep "Pi-hole .env uses Tailscale MagicDNS domain" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/pihole/.env
+assert_grep "Pi-hole .env uses tailscale certResolver" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/infra/pihole/.env
+assert_grep "Pi-hole .env uses pihole entrypoint" '^PIHOLE_TRAEFIK_ENTRYPOINT=pihole$' /tmp/test_ts_srv/infra/pihole/.env
+assert_grep "Windmill .env uses Tailscale MagicDNS domain" '^WINDMILL_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/windmill/.env
+assert_grep "Windmill .env uses tailscale certResolver" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/windmill/.env
 
 printf '# custom-user-edit\n' >> /tmp/srv/traefik/conf/traefik.yml
 OUT_C6_RE="/tmp/out_c6_re.log"
@@ -841,6 +907,51 @@ assert_grep "middlewares.yml defines tailscale-only" 'tailscale-only:' /tmp/test
 assert_grep "middlewares.yml defines sec-headers" 'sec-headers:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_ok "dns01 creates traefik.yml.bak backup" test -f /tmp/test_srv/traefik/conf/traefik.yml.bak
 assert_grep "dns01 injects cloudflare provider" 'provider: cloudflare' /tmp/test_srv/traefik/conf/traefik.yml
+
+# Test Case H2: Traefik hardening upgrade from example.com placeholder + Pi-hole drift sync
+rm -rf /tmp/test_upgrade_srv
+mkdir -p /tmp/test_upgrade_srv/traefik/conf /tmp/test_upgrade_srv/traefik/dynamic
+cat > /tmp/test_upgrade_srv/traefik/conf/traefik.yml <<'EOF'
+# Base Traefik v3 static configuration (generated by Debian 13 VPS bootstrap)
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      httpChallenge:
+        entryPoint: web
+EOF
+printf 'ACME_EMAIL=\nTRAEFIK_DASHBOARD_DOMAIN=traefik.example.com\n' > /tmp/test_upgrade_srv/traefik/.env
+chmod 600 /tmp/test_upgrade_srv/traefik/.env
+SRV_ROOT=/tmp/test_upgrade_srv ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
+TAILSCALE_IP=100.80.90.100 ENABLE_PIHOLE=yes \
+  /work/vps/install.sh --phase 3 --only pihole --non-interactive >/tmp/out_h2_pi_init.log 2>&1
+assert_grep "Initial Pi-hole uses placeholder pihole.example.com" '^PIHOLE_DOMAIN=pihole\.example\.com$' /tmp/test_upgrade_srv/infra/pihole/.env
+
+PATH="/tmp/mock_ts_dns_bin:${PATH}" \
+SRV_ROOT=/tmp/test_upgrade_srv \
+ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
+TRAEFIK_DIR=/tmp/test_upgrade_srv/traefik \
+TRAEFIK_ENV_FILE=/tmp/test_upgrade_srv/traefik/.env \
+ENABLE_TRAEFIK_HARDENING=yes \
+  bash -c 'printf "2\n" | /work/vps/install.sh --phase 2 --only traefik-hardening --force-interactive' >/tmp/out_h2_th.log 2>&1
+assert_ok "Traefik hardening upgrade to Tailscale MagicDNS exits 0" test "$?" -eq 0
+assert_grep "Upgraded traefik.yml switches to tailscale certResolver" 'tailscale: \{\}' /tmp/test_upgrade_srv/traefik/conf/traefik.yml
+assert_grep "Upgraded master .env updates PIHOLE_DOMAIN to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/.env
+
+PATH="/tmp/mock_ts_dns_bin:${PATH}" \
+SRV_ROOT=/tmp/test_upgrade_srv \
+ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
+TAILSCALE_IP=100.80.90.100 ENABLE_PIHOLE=yes \
+  /work/vps/install.sh --phase 3 --only pihole --non-interactive >/tmp/out_h2_pi_sync.log 2>&1
+assert_ok "Pi-hole re-run after domain upgrade exits 0" test "$?" -eq 0
+assert_grep "Pi-hole .env synced from stale example.com to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/pihole/.env
+assert_grep "Pi-hole .env synced certResolver to tailscale" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_upgrade_srv/infra/pihole/.env
+
+PATH="/tmp/mock_ts_dns_bin:${PATH}" \
+SRV_ROOT=/tmp/test_upgrade_srv \
+ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
+TAILSCALE_IP=100.80.90.100 ENABLE_PIHOLE=yes \
+  /work/vps/install.sh --phase 3 --only pihole --non-interactive >/tmp/out_h2_pi_idem.log 2>&1
+assert_grep "Pi-hole subsequent re-run logs [OK] idempotently" '\[OK\] Pi-hole DNS .* — already configured\.' /tmp/out_h2_pi_idem.log
 
 # Test Case 4.3 (Negative): Pi-hole must abort when TAILSCALE_IP is unset/invalid
 OUT_H_PI_FAIL="/tmp/out_h_pihole_fail.log"

@@ -8,11 +8,44 @@ pihole_dir() {
   printf '%s/infra/pihole\n' "${SRV_ROOT:-/srv}"
 }
 
+_pihole_expected_domain() {
+  resolve_service_domain "${PIHOLE_DOMAIN:-}" "pihole"
+}
+
+_pihole_expected_cert_resolver() {
+  local dom="$1"
+  resolve_traefik_cert_resolver "$dom"
+}
+
+_pihole_expected_entrypoint() {
+  local dom="$1"
+  local dmode="${TRAEFIK_DOMAIN_MODE:-}"
+  if [[ "${dmode,,}" == "tailscale" ]] || is_tailscale_dns_domain "$dom"; then
+    printf 'pihole\n'
+  else
+    printf 'websecure\n'
+  fi
+}
+
 pihole_check() {
   local dir
   dir="$(pihole_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+
+  local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
+  exp_dom="$(_pihole_expected_domain)"
+  exp_res="$(_pihole_expected_cert_resolver "$exp_dom")"
+  exp_ep="$(_pihole_expected_entrypoint "$exp_dom")"
+
+  cur_dom="$(load_env_var "PIHOLE_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+  cur_res="$(load_env_var "TRAEFIK_CERT_RESOLVER" "${dir}/.env" 2>/dev/null || printf 'letsencrypt')"
+  cur_ep="$(load_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" 2>/dev/null || printf 'websecure')"
+
+  [[ "$cur_dom" == "$exp_dom" ]] || return 1
+  [[ "$cur_res" == "$exp_res" ]] || return 1
+  [[ "$cur_ep" == "$exp_ep" ]] || return 1
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'pihole' || return 1
   fi
@@ -22,6 +55,15 @@ pihole_check() {
 pihole_status() {
   local dir
   dir="$(pihole_dir)"
+  if [[ -f "${dir}/docker-compose.yml" && -f "${dir}/.env" ]]; then
+    local cur_dom="" exp_dom=""
+    cur_dom="$(load_env_var "PIHOLE_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+    exp_dom="$(_pihole_expected_domain)"
+    if [[ "$cur_dom" != "$exp_dom" ]]; then
+      log_info "Pi-hole domain/TLS settings in ${dir}/.env need update ('${cur_dom:-unset}' -> '${exp_dom}')."
+      return 0
+    fi
+  fi
   log_info "Pi-hole DNS stack is not yet deployed in ${dir}."
 }
 
@@ -47,7 +89,12 @@ pihole_apply() {
   export PIHOLE_MEMSWAP_LIMIT
   PIHOLE_MEMSWAP_LIMIT="$(calc_memswap_limit "$PIHOLE_MEM_LIMIT" "$PIHOLE_SWAP_ADD")" || return 1
 
-  export PIHOLE_DOMAIN="${PIHOLE_DOMAIN:-pihole.${BASE_DOMAIN:-example.com}}"
+  export PIHOLE_DOMAIN
+  PIHOLE_DOMAIN="$(_pihole_expected_domain)"
+  export TRAEFIK_CERT_RESOLVER
+  TRAEFIK_CERT_RESOLVER="$(_pihole_expected_cert_resolver "$PIHOLE_DOMAIN")"
+  export PIHOLE_TRAEFIK_ENTRYPOINT
+  PIHOLE_TRAEFIK_ENTRYPOINT="$(_pihole_expected_entrypoint "$PIHOLE_DOMAIN")"
   export PIHOLE_WEBPASSWORD="${PIHOLE_WEBPASSWORD:-$(generate_secret_hex24)}"
   export PIHOLE_UPSTREAM_DNS_1="${PIHOLE_UPSTREAM_DNS_1:-1.1.1.1}"
   export PIHOLE_UPSTREAM_DNS_2="${PIHOLE_UPSTREAM_DNS_2:-9.9.9.9}"
@@ -55,7 +102,12 @@ pihole_apply() {
   render_env_file "${dir}/.env" \
     TAILSCALE_IP VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
     PIHOLE_IMAGE PIHOLE_MEM_LIMIT PIHOLE_MEMSWAP_LIMIT \
-    PIHOLE_DOMAIN PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 || return 1
+    PIHOLE_DOMAIN TRAEFIK_CERT_RESOLVER PIHOLE_TRAEFIK_ENTRYPOINT \
+    PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 || return 1
+
+  set_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
+  set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+  set_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:
@@ -83,8 +135,8 @@ services:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
       - "traefik.http.routers.pihole.rule=Host(`${PIHOLE_DOMAIN}`)"
-      - "traefik.http.routers.pihole.entrypoints=websecure"
-      - "traefik.http.routers.pihole.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.pihole.entrypoints=${PIHOLE_TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.pihole.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file"
       - "traefik.http.services.pihole.loadbalancer.server.port=80"
 
@@ -99,6 +151,11 @@ EOF
   chmod 644 "${dir}/docker-compose.yml"
 
   compose_up_stack "$dir" "Pi-hole DNS" || return 1
+  if [[ "$PIHOLE_TRAEFIK_ENTRYPOINT" == "pihole" ]]; then
+    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}:8443/admin"
+  else
+    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}/admin"
+  fi
   return 0
 }
 

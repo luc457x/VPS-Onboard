@@ -11,12 +11,41 @@ openbot_dir() {
   printf '%s/openbot\n' "${SRV_ROOT:-/srv}"
 }
 
+_openbot_expected_domain() {
+  resolve_service_domain "${OPENBOT_DOMAIN:-}" "openbot"
+}
+
+_openbot_expected_cert_resolver() {
+  local dom="$1"
+  resolve_traefik_cert_resolver "$dom"
+}
+
+_openbot_expected_entrypoint() {
+  local dom="$1"
+  local dmode="${TRAEFIK_DOMAIN_MODE:-}"
+  if [[ "${dmode,,}" == "tailscale" ]] || is_tailscale_dns_domain "$dom"; then
+    printf 'openbot\n'
+  else
+    printf 'websecure\n'
+  fi
+}
+
 openbot_check() {
   local dir
   dir="$(openbot_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
   [[ -s "${dir}/seccomp.json" ]] || return 1
+  if [[ "${OPENBOT_EXPOSE_TRAEFIK:-false}" == "true" ]]; then
+    local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
+    exp_dom="$(_openbot_expected_domain)"
+    exp_res="$(_openbot_expected_cert_resolver "$exp_dom")"
+    exp_ep="$(_openbot_expected_entrypoint "$exp_dom")"
+    cur_dom="$(load_env_var "OPENBOT_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+    cur_res="$(load_env_var "TRAEFIK_CERT_RESOLVER" "${dir}/.env" 2>/dev/null || printf 'letsencrypt')"
+    cur_ep="$(load_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" 2>/dev/null || printf 'websecure')"
+    [[ "$cur_dom" == "$exp_dom" && "$cur_res" == "$exp_res" && "$cur_ep" == "$exp_ep" ]] || return 1
+  fi
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot' || return 1
   fi
@@ -137,7 +166,12 @@ openbot_apply() {
   OPENBOT_MEMSWAP_LIMIT="$(calc_memswap_limit "$OPENBOT_MEM_LIMIT" "$OPENBOT_SWAP_ADD")" || return 1
   export OPENBOT_CPUS="${OPENBOT_CPUS:-}"
   export OPENBOT_EXPOSE_TRAEFIK="${OPENBOT_EXPOSE_TRAEFIK:-false}"
-  export OPENBOT_DOMAIN="${OPENBOT_DOMAIN:-openbot.${BASE_DOMAIN:-example.com}}"
+  export OPENBOT_DOMAIN
+  OPENBOT_DOMAIN="$(_openbot_expected_domain)"
+  export TRAEFIK_CERT_RESOLVER
+  TRAEFIK_CERT_RESOLVER="$(_openbot_expected_cert_resolver "$OPENBOT_DOMAIN")"
+  export OPENBOT_TRAEFIK_ENTRYPOINT
+  OPENBOT_TRAEFIK_ENTRYPOINT="$(_openbot_expected_entrypoint "$OPENBOT_DOMAIN")"
 
   openbot_fetch_seccomp "$dir" || return 1
 
@@ -147,7 +181,14 @@ openbot_apply() {
     OPENBOT_GIT_NAME OPENBOT_GIT_EMAIL \
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD REDIS_PASSWORD \
     JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM \
-    OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS OPENBOT_DOMAIN || return 1
+    OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS \
+    OPENBOT_DOMAIN TRAEFIK_CERT_RESOLVER OPENBOT_TRAEFIK_ENTRYPOINT || return 1
+
+  if [[ "$OPENBOT_EXPOSE_TRAEFIK" == "true" ]]; then
+    set_env_var "OPENBOT_DOMAIN" "$OPENBOT_DOMAIN" "${dir}/.env" || return 1
+    set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+    set_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "$OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+  fi
 
   if [[ -f "${dir}/.env" && "$OPENBOT_IMAGE" != "openbot:latest" ]] && grep -Eq '^[[:space:]]*OPENBOT_IMAGE=openbot:latest([[:space:]]|$)' "${dir}/.env"; then
     set_env_var "OPENBOT_IMAGE" "$OPENBOT_IMAGE" "${dir}/.env" || return 1
@@ -199,8 +240,8 @@ EOF
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
       - "traefik.http.routers.openbot.rule=Host(`${OPENBOT_DOMAIN}`)"
-      - "traefik.http.routers.openbot.entrypoints=websecure"
-      - "traefik.http.routers.openbot.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.openbot.entrypoints=${OPENBOT_TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.openbot.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.routers.openbot.middlewares=tailscale-only@file,sec-headers@file"
       - "traefik.http.services.openbot.loadbalancer.server.port=8000"
 EOF
