@@ -113,23 +113,24 @@ run_phase2_docker_engine() {
 # ---------------------------------------------------------------------------
 daemon_json_has_local_driver() {
   [[ -f "$DOCKER_DAEMON_JSON" ]] || return 1
+  local desired_driver="${DOCKER_LOG_DRIVER:-local}"
 
   if cmd_exists python3; then
-    python3 - "$DOCKER_DAEMON_JSON" <<'PY' >/dev/null 2>&1
+    python3 - "$DOCKER_DAEMON_JSON" "$desired_driver" <<'PY' >/dev/null 2>&1
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
-sys.exit(0 if data.get("log-driver") == "local" else 1)
+sys.exit(0 if data.get("log-driver") == sys.argv[2] else 1)
 PY
     return $?
   fi
 
   if cmd_exists jq; then
-    [[ "$(jq -r '."log-driver" // empty' "$DOCKER_DAEMON_JSON" 2>/dev/null)" == "local" ]]
+    [[ "$(jq -r '."log-driver" // empty' "$DOCKER_DAEMON_JSON" 2>/dev/null)" == "$desired_driver" ]]
     return $?
   fi
 
-  grep -Eq '"log-driver"[[:space:]]*:[[:space:]]*"local"' "$DOCKER_DAEMON_JSON"
+  grep -Eq "\"log-driver\"[[:space:]]*:[[:space:]]*\"${desired_driver}\"" "$DOCKER_DAEMON_JSON"
 }
 
 daemon_json_status() {
@@ -157,11 +158,13 @@ daemon_json_apply() {
     log_info "Backed up existing $DOCKER_DAEMON_JSON to $bak"
   fi
 
+  local desired_driver="${DOCKER_LOG_DRIVER:-local}"
   if cmd_exists python3; then
-    python3 - "$DOCKER_DAEMON_JSON" <<'PY' || return 1
+    python3 - "$DOCKER_DAEMON_JSON" "$desired_driver" <<'PY' || return 1
 import json, os, sys
 
 path = sys.argv[1]
+driver = sys.argv[2]
 data = {}
 if os.path.exists(path) and os.path.getsize(path) > 0:
     with open(path, "r", encoding="utf-8") as f:
@@ -169,7 +172,7 @@ if os.path.exists(path) and os.path.getsize(path) > 0:
     if not isinstance(data, dict):
         raise ValueError("daemon.json root must be a JSON object")
 
-data["log-driver"] = "local"
+data["log-driver"] = driver
 opts = data.get("log-opts")
 if not isinstance(opts, dict):
     opts = {}
@@ -185,12 +188,12 @@ PY
     local tmp_json
     tmp_json="$(mktemp)"
     if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
-      jq '. + {"log-driver": "local", "log-opts": ((."log-opts" // {}) + {"max-size": ((."log-opts"."max-size") // "10m"), "max-file": ((."log-opts"."max-file") // "3")})}' "$DOCKER_DAEMON_JSON" > "$tmp_json" || {
+      jq --arg drv "$desired_driver" '. + {"log-driver": $drv, "log-opts": ((."log-opts" // {}) + {"max-size": ((."log-opts"."max-size") // "10m"), "max-file": ((."log-opts"."max-file") // "3")})}' "$DOCKER_DAEMON_JSON" > "$tmp_json" || {
         rm -f "$tmp_json"
         return 1
       }
     else
-      printf '{\n  "log-driver": "local",\n  "log-opts": {\n    "max-size": "10m",\n    "max-file": "3"\n  }\n}\n' > "$tmp_json"
+      printf '{\n  "log-driver": "%s",\n  "log-opts": {\n    "max-size": "10m",\n    "max-file": "3"\n  }\n}\n' "$desired_driver" > "$tmp_json"
     fi
     mv "$tmp_json" "$DOCKER_DAEMON_JSON"
   else
@@ -198,9 +201,9 @@ PY
       log_err "Existing $DOCKER_DAEMON_JSON found, but neither python3 nor jq is available to merge JSON safely."
       return 1
     fi
-    cat > "$DOCKER_DAEMON_JSON" <<'EOF'
+    cat > "$DOCKER_DAEMON_JSON" <<EOF
 {
-  "log-driver": "local",
+  "log-driver": "${desired_driver}",
   "log-opts": {
     "max-size": "10m",
     "max-file": "3"
@@ -247,7 +250,7 @@ docker_single_network_status() {
       log_info "Docker network 'traefik-net' (edge ingress for Traefik) does not exist."
       ;;
     internal-net)
-      log_info "Docker network 'internal-net' (isolated backend services: PostgreSQL/pgvector, Redis, JEV, Windmill, Hermes) does not exist."
+      log_info "Docker network 'internal-net' (isolated backend services: PostgreSQL/pgvector, Redis, JEV, Windmill, OpenBot) does not exist."
       ;;
     *)
       log_info "Docker network '${_CURRENT_DOCKER_NET}' does not exist."
@@ -266,8 +269,9 @@ run_phase2_docker_networks() {
     return 0
   fi
 
+  local networks=("${TRAEFIK_NET_NAME:-traefik-net}" "${INTERNAL_NET_NAME:-internal-net}")
   local net
-  for net in "${DOCKER_SHARED_NETWORKS[@]}"; do
+  for net in "${networks[@]}"; do
     _CURRENT_DOCKER_NET="$net"
     run_check_or_prompt \
       "Docker network '${net}'" \

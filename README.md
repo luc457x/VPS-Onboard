@@ -1,6 +1,6 @@
-# Debian 13 VPS Idempotent Installer
+# Debian 13 VPS Idempotent Installer (`VPS-Onboard`)
 
-An idempotent, check-first, interactive Bash installer for **Debian 13 (`trixie`)**, organized into modular phases with a single entrypoint (`install.sh`).
+An idempotent, check-first, interactive Bash installer for **Debian 13 (`trixie`)** (8 GB RAM / 100 GB disk target), organized into modular phases (Phases 1, 1.5, 2, 3, 4, 5, and 6) with a single entrypoint (`install.sh`). See [SPEC.md](SPEC.md) for the full technical specification.
 
 ## 1. How to Use (Quick Start on a Fresh VPS)
 
@@ -45,22 +45,50 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 
 ```text
 /home/luc45/vps/
-├── install.sh                       # Single main orchestrator entrypoint
+├── .env.example                            # Master config & prompt-override schema
+├── install.sh                              # Single main orchestrator entrypoint
 ├── lib/
-│   └── common.sh                    # Shared logging, prompting, fstab & .env helpers
+│   ├── common.sh                           # Safe .env parser, prompts, tz resolver, swap & CGNAT helpers
+│   └── compose.sh                          # Compose rendering, validation & health-wait helpers
 ├── phases/
-│   ├── phase1/                      # Phase 1: Base VPS Setup
+│   ├── phase1/                             # Phase 1: Base VPS Setup
 │   │   ├── run.sh
-│   │   ├── 01_ssh.sh                # GitHub SSH key import, anti-lockout guard & hardening
-│   │   ├── 02_network_firewall.sh   # Tailscale, Tailscale DNS & UFW allow-list
-│   │   ├── 03_swap.sh               # Dynamic RAM-based swap (1/2 or 1/4 RAM) & swappiness
-│   │   └── 04_disk_layout.sh        # Hermes loop images (3x10G), /srv layout & .env
-│   └── phase2/                      # Phase 2: Docker & Traefik
+│   │   ├── 01_ssh.sh                       # Admin user (sudo/docker) -> SSH keys -> hardening -> root lock
+│   │   ├── 02_network_firewall.sh          # Tailscale, Tailscale DNS & UFW allow-list
+│   │   ├── 03_swap.sh                      # Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM) & swappiness
+│   │   └── 04_disk_layout.sh               # OpenBot loop image (45G Linux reserve + auto remainder), /srv layout & .env
+│   ├── phase1_5/                           # Phase 1.5: OS Hygiene & Host Hardening
+│   │   ├── run.sh
+│   │   ├── 02_unattended_upgrades.sh       # Debian 13 trixie-security unattended-upgrades
+│   │   ├── 03_timezone_ntp.sh              # VPS_TIMEZONE resolution + systemd-timesyncd
+│   │   └── 04_fail2ban.sh                  # systemd-backend sshd jail ignoring 100.64.0.0/10
+│   ├── phase2/                             # Phase 2: Docker & Traefik
+│   │   ├── run.sh
+│   │   ├── 01_docker.sh                    # Docker CE + Compose, daemon.json local log driver, networks
+│   │   ├── 02_traefik.sh                   # Traefik v3 multi-signal detection & /srv/traefik scaffold
+│   │   └── 03_traefik_hardening.sh         # Dynamic middlewares (tailscale-only@file, sec-headers@file) & DNS-01
+│   ├── phase3/                             # Phase 3: Core Data, DNS & Observability
+│   │   ├── run.sh
+│   │   ├── 01_postgres_pgvector.sh         # PostgreSQL 16 + pgvector + pg_monitor role (internal-net)
+│   │   ├── 02_redis.sh                     # Redis 7 with password auth & maxmemory guard (internal-net)
+│   │   ├── 03_pihole.sh                    # Pi-hole DNS bound strictly to ${TAILSCALE_IP}:53
+│   │   └── 04_prometheus_observability.sh  # Lean Prometheus (3d/2GB, 60s) + exporters + Tailscale remote_write
+│   ├── phase4/                             # Phase 4: Application & AI Stack
+│   │   ├── run.sh
+│   │   ├── 01_windmill.sh                  # Windmill server + 1 worker + LSP (tailscale-only UI)
+│   │   ├── 02_jev_embeddings.sh            # JEV local embeddings engine (internal-net only)
+│   │   └── 03_openbot.sh                   # OpenBot container (4 GB max RAM + 2 GB max swap)
+│   ├── phase5/                             # Phase 5: Automated Encrypted Cloudflare R2 Backups
+│   │   ├── run.sh
+│   │   ├── 01_restic_setup.sh              # Restic install, R2 repo init, backup & restore scripts
+│   │   └── 02_backup_timer.sh              # systemd service & daily randomized timer + 8 GB cap guard
+│   └── phase6/                             # Phase 6: Optional Interactive Agents CLI & Developer Tools
 │       ├── run.sh
-│       ├── 01_docker.sh             # Docker CE + Compose, daemon.json local log driver, networks
-│       └── 02_traefik.sh            # Traefik v3 multi-signal detection & /srv/traefik scaffold
+│       └── 01_agents_cli.sh                # Per-tool interactive install/skip: Agy, Codex, ClaudeCode, herdr, tokless
+├── examples/
+│   └── local-observability-receiver/       # Local PC Prometheus remote_write receiver + Grafana stack
 └── tests/
-    └── test_in_docker.sh            # Automated Debian 13 container test suite
+    └── test_in_docker.sh                   # Automated Debian 13 container test suite (Phases 1-5)
 ```
 
 ## 3. Usage
@@ -75,43 +103,52 @@ sudo ./install.sh --dry-run
 # Interactive run (all phases)
 sudo ./install.sh
 
-# Run a single phase
+# Run a single phase (1, 1.5, 2, 3, 4, 5, 6)
 sudo ./install.sh --phase 1
+sudo ./install.sh --phase 1.5
 sudo ./install.sh --phase 2
+sudo ./install.sh --phase 3
+sudo ./install.sh --phase 4
+sudo ./install.sh --phase 5
+sudo ./install.sh --phase 6
 
 # Run specific modules (across any phase)
 sudo ./install.sh --only ssh,swap
-sudo ./install.sh --only docker,traefik
-sudo ./install.sh --only log-driver,networks
+sudo ./install.sh --only docker,traefik,traefik-hardening
+sudo ./install.sh --only postgres,redis,pihole,prometheus
+sudo ./install.sh --only windmill,jev,openbot
+sudo ./install.sh --only backup,backup-timer
+sudo ./install.sh --only agents-cli
 
-# Non-interactive check-only run (declines all unconfigured prompts safely)
-sudo ./install.sh --non-interactive
+# Pure automated / unattended run (honors /srv/infra/.env; auto-skips Phase 6 Agents CLI)
+sudo ./install.sh --non-interactive --skip-agents-cli
 ```
 
 ## 4. Secrets & `.env`
 
 No secrets are embedded in any script:
-- Phase 1 (`04_disk_layout.sh`) creates `/srv/infra/.env` with `chmod 600` only if missing (`TRAEFIK_ACME_EMAIL`, `TRAEFIK_DOMAIN`, `TAILSCALE_AUTHKEY`, `POSTGRES_PASSWORD`, `WINDMILL_SECRET`).
-- Phase 2 (`02_traefik.sh`) creates `/srv/traefik/.env` with `chmod 600` only if missing (`ACME_EMAIL=`).
+- On first run, `install.sh` copies `.env.example` to `/srv/infra/.env` (`chmod 600`) and replaces every `CHANGE_ME_*` placeholder with a cryptographic random hex secret (`openssl rand -hex 24`). Subsequent runs append newly added keys from `.env.example` without overwriting existing values.
+- Service modules generate scoped `.env` files (`chmod 600`) under `/srv/traefik/.env`, `/srv/data/postgres/.env`, `/srv/data/redis/.env`, `/srv/infra/pihole/.env`, `/srv/infra/prometheus/.env`, `/srv/windmill/.env`, `/srv/data/jev/.env`, and `/srv/openbot/.env`.
+- Observability uses split retention: lean Prometheus (`3d` / `2GB` local TSDB, `60s` scrape, no Grafana on VPS) pushes via `remote_write` over Tailscale to a local PC receiver (see `examples/local-observability-receiver/`).
 
 ## 5. Post-Run Verification Checklist
 
 ```bash
-# Phase 1: SSH, Tailscale, UFW, Swap, Disk
-sudo sshd -t && sudo sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication) '
+# Phase 1 & 1.5: SSH, Admin User, Tailscale, UFW, Swap, Disk, Hardening
+sudo sshd -t && sudo sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication|permitrootlogin) '
 tailscale status
 sudo ufw status verbose
 swapon --show && free -h
 df -h && ls -la /srv
+sudo fail2ban-client status sshd
 
-# Phase 2: Docker service, log-driver, networks, Traefik & ports 80/443
+# Phase 2, 3, 4 & 5: Docker, Traefik, Data, Observability, Apps & Backups
 systemctl is-active docker
 docker info --format '{{.LoggingDriver}}'
-cat /etc/docker/daemon.json
 docker network ls | grep -E 'traefik-net|internal-net'
-docker ps -a --filter name=traefik
-ls -la /srv/traefik /srv/traefik/conf /srv/traefik/acme
-ss -tulpn | grep -E ':(80|443)\b'
+docker ps --format 'table {{.Names}}\t{{.Status}}'
+ss -tulpn | grep -E ':(53|80|443|9090)\b'
+systemctl list-timers vps-backup.timer
 ```
 
 ## 6. Automated Container Test Suite

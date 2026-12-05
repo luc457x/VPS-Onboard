@@ -7,10 +7,13 @@ PHASE2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${PHASE2_DIR}/01_docker.sh"
 # shellcheck source=02_traefik.sh
 source "${PHASE2_DIR}/02_traefik.sh"
+# shellcheck source=03_traefik_hardening.sh
+source "${PHASE2_DIR}/03_traefik_hardening.sh"
 
 phase2_has_selected_modules() {
   should_run_module "5" "docker" "docker-engine" "log-driver" "networks" \
-    || should_run_module "6" "traefik"
+    || should_run_module "6" "traefik" \
+    || should_run_module "traefik-hardening"
 }
 
 run_phase2() {
@@ -37,5 +40,9 @@ run_phase2() {
 
   if should_run_module "6" "traefik"; then
     run_block_traefik
+  fi
+
+  if [[ -z "${ONLY_MODULES:-}" ]] || should_run_module "traefik-hardening"; then
+    run_block_traefik_hardening
   fi
 }

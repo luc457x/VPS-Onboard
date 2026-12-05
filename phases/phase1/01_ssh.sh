@@ -76,17 +76,12 @@ ssh_list_authorized_keys() {
   done
 }
 
-ssh_add_pubkey_apply() {
-  local mode="${1:-append}"
+ssh_import_github_keys_for_user() {
+  local gh_user="$1"
+  local target_user="${2:-root}"
+  local mode="${3:-append}"
 
-  local gh_user=""
-  printf 'GitHub username (fetches %s/<username>.keys): ' "$GITHUB_KEYS_BASE_URL"
-  if ! IFS= read -r gh_user; then
-    printf '\n'
-    return 1
-  fi
   gh_user="$(printf '%s' "$gh_user" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-
   if ! ssh_is_valid_github_user "$gh_user"; then
     log_err "Invalid GitHub username '$gh_user'. Nothing was written."
     return 1
@@ -129,17 +124,6 @@ ssh_add_pubkey_apply() {
   fi
 
   log_info "Found ${#valid_keys[@]} valid SSH public key(s) for GitHub user '${gh_user}'."
-
-  local default_user="${SUDO_USER:-root}"
-  local default_home=""
-  default_home="$(getent passwd "$default_user" 2>/dev/null | cut -d: -f6 || printf '/root')"
-  local target_user=""
-  printf 'Local Linux user on this VPS [%s] (Enter for %s/.ssh/authorized_keys): ' "$default_user" "$default_home"
-  if ! IFS= read -r target_user; then
-    printf '\n'
-    return 1
-  fi
-  target_user="${target_user:-$default_user}"
 
   local passwd_entry=""
   passwd_entry="$(getent passwd "$target_user" 2>/dev/null || true)"
@@ -209,6 +193,65 @@ ssh_add_pubkey_apply() {
   chown -R "${target_user}:${target_group}" "$ssh_dir" || return 1
   log_ok "Imported ${added} new SSH public key(s) (${#valid_keys[@]} total valid) from GitHub user '${gh_user}' into ${auth_file} (chmod 600)."
   return 0
+}
+
+ssh_add_pubkey_apply() {
+  local mode="${1:-append}"
+  local preset_target_user="${2:-}"
+
+  local gh_user=""
+  printf 'GitHub username (fetches %s/<username>.keys): ' "$GITHUB_KEYS_BASE_URL"
+  if ! IFS= read -r gh_user; then
+    printf '\n'
+    return 1
+  fi
+  gh_user="$(printf '%s' "$gh_user" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+
+  if ! ssh_is_valid_github_user "$gh_user"; then
+    log_err "Invalid GitHub username '$gh_user'. Nothing was written."
+    return 1
+  fi
+
+  # Admin user already selected: import straight into that user's authorized_keys.
+  if [[ -n "$preset_target_user" ]]; then
+    ssh_import_github_keys_for_user "$gh_user" "$preset_target_user" "$mode"
+    return $?
+  fi
+
+  local default_user="${SUDO_USER:-root}"
+  local default_home=""
+  default_home="$(getent passwd "$default_user" 2>/dev/null | cut -d: -f6 || printf '/root')"
+
+  # Fetch and validate first by calling helper after target user prompt, or validate user first
+  local target_user=""
+  # Keep original prompt flow: fetch keys first, then prompt local user
+  local keys_url="${GITHUB_KEYS_BASE_URL}/${gh_user}.keys"
+  if (! cmd_exists curl && ! cmd_exists wget) || ([[ "$keys_url" == https://* ]] && [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]); then
+    log_info "Installing curl and ca-certificates to fetch GitHub keys..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || return 1
+  fi
+
+  log_info "Fetching ${keys_url}..."
+  local raw_keys=""
+  if cmd_exists curl; then
+    raw_keys="$(curl -fsSL --max-time 15 "$keys_url" 2>/dev/null || true)"
+  else
+    raw_keys="$(wget -qO- --timeout=15 "$keys_url" 2>/dev/null || true)"
+  fi
+  if [[ -z "$raw_keys" ]]; then
+    log_err "Failed to fetch keys from $keys_url (user not found, no keys published, or network error)."
+    return 1
+  fi
+
+  printf 'Local Linux user on this VPS [%s] (Enter for %s/.ssh/authorized_keys): ' "$default_user" "$default_home"
+  if ! IFS= read -r target_user; then
+    printf '\n'
+    return 1
+  fi
+  target_user="${target_user:-$default_user}"
+
+  ssh_import_github_keys_for_user "$gh_user" "$target_user" "$mode"
 }
 
 ssh_check() {
@@ -301,6 +344,9 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 EOF
+  if [[ -n "${SSH_PORT:-}" && "${SSH_PORT}" != "22" && "${SSH_PORT}" =~ ^[0-9]+$ ]]; then
+    printf 'Port %s\n' "${SSH_PORT}" >> "$SSH_HARDENING_CONF"
+  fi
   chmod 644 "$SSH_HARDENING_CONF"
 
   if ! sshd -t; then
@@ -323,19 +369,305 @@ EOF
   return 0
 }
 
-run_block_ssh() {
-  log_section "Block 1: SSH Access & Hardening"
+# ---------------------------------------------------------------------------
+# Unified Phase 1 SSH flow (admin user first):
+#   1A. Create non-root admin user (sudo + docker)
+#   1B. Import SSH public keys directly into that user's authorized_keys
+#   1C. Key-only SSH hardening (PasswordAuthentication no)
+#   1D. Guarded root SSH lockdown (PermitRootLogin no)
+# ---------------------------------------------------------------------------
+SSH_ROOT_LOCK_CONF="${SSH_ROOT_LOCK_CONF:-/etc/ssh/sshd_config.d/99-vps-onboard-root.conf}"
+SUDOERS_DIR="${SUDOERS_DIR:-/etc/sudoers.d}"
 
-  # Sub-step 1A: Ensure at least one valid SSH public key exists in authorized_keys
-  if ssh_has_authorized_keys; then
-    log_ok "SSH public key(s) already present in authorized_keys."
+_SSH_TARGET_USER="${SUDO_USER:-root}"
+_SSH_ADMIN_SELECTED=0
+_NONROOT_LOCK_USER=""
+
+admin_user_check() {
+  local user="${ADMIN_USER:-deploy}"
+  id -u "$user" >/dev/null 2>&1 || return 1
+
+  local groups=""
+  groups=" $(id -nG "$user" 2>/dev/null || true) "
+  [[ "$groups" == *" sudo "* && "$groups" == *" docker "* ]] || return 1
+
+  [[ -f "${SUDOERS_DIR}/90-vps-onboard-${user}" ]] || return 1
+
+  local home_dir=""
+  home_dir="$(getent passwd "$user" | cut -d: -f6)"
+  [[ -d "${home_dir}/.ssh" ]] || return 1
+  return 0
+}
+
+admin_user_status() {
+  local user="${ADMIN_USER:-deploy}"
+  if ! id -u "$user" >/dev/null 2>&1; then
+    log_info "Admin user '${user}' does not exist."
+  else
+    log_info "Admin user '${user}' exists; groups: $(id -nG "$user" 2>/dev/null || true)"
+  fi
+}
+
+admin_user_apply() {
+  local user="${ADMIN_USER:-deploy}"
+  if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    log_err "Invalid ADMIN_USER='${user}'."
+    return 1
+  fi
+
+  getent group sudo >/dev/null 2>&1 || groupadd sudo || return 1
+  getent group docker >/dev/null 2>&1 || groupadd docker || return 1
+
+  if ! id -u "$user" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -G sudo,docker "$user" || return 1
+    log_info "Created user '${user}' with groups sudo, docker."
+  else
+    usermod -aG sudo,docker "$user" || return 1
+    log_info "Added '${user}' to groups sudo, docker."
+  fi
+
+  mkdir -p "$SUDOERS_DIR" || return 1
+  local sudoers_file="${SUDOERS_DIR}/90-vps-onboard-${user}"
+  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > "$sudoers_file" || return 1
+  chmod 0440 "$sudoers_file" || return 1
+  if cmd_exists visudo; then
+    if ! visudo -cf "$sudoers_file" >/dev/null 2>&1; then
+      log_err "visudo validation failed for ${sudoers_file}; removing."
+      rm -f "$sudoers_file"
+      return 1
+    fi
+  fi
+
+  local home_dir target_group ssh_dir auth_file
+  home_dir="$(getent passwd "$user" | cut -d: -f6)"
+  target_group="$(id -gn "$user" 2>/dev/null || printf '%s' "$user")"
+  ssh_dir="${home_dir}/.ssh"
+  auth_file="${ssh_dir}/authorized_keys"
+
+  mkdir -p "$ssh_dir" || return 1
+  chmod 700 "$ssh_dir" || return 1
+  touch "$auth_file" || return 1
+  chmod 600 "$auth_file" || return 1
+
+  # Transfer valid keys already present in /root/.ssh/authorized_keys (e.g. cloud-init), if any
+  if [[ -s /root/.ssh/authorized_keys ]]; then
+    local line=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+      if ssh_is_valid_pubkey "$line" && ! grep -Fqx "$line" "$auth_file" 2>/dev/null; then
+        printf '%s\n' "$line" >> "$auth_file" || return 1
+      fi
+    done < /root/.ssh/authorized_keys
+  fi
+
+  # Fetch GitHub public keys if GITHUB_USER is configured
+  if [[ -n "${GITHUB_USER:-}" ]]; then
+    ssh_import_github_keys_for_user "$GITHUB_USER" "$user" append || log_warn "Could not import GitHub keys for ${GITHUB_USER} into ${user}."
+  fi
+
+  chown -R "${user}:${target_group}" "$ssh_dir" || return 1
+
+  if [[ "$DRY_RUN" != "1" && -f "$ENV_FILE" ]]; then
+    set_env_var "ADMIN_USER" "$user" "$ENV_FILE" || true
+  fi
+  return 0
+}
+
+root_ssh_lock_check() {
+  [[ -f "$SSH_ROOT_LOCK_CONF" ]] || return 1
+  cmd_exists sshd || return 1
+  sshd -t >/dev/null 2>&1 || return 1
+  local cfg=""
+  cfg="$(sshd -T 2>/dev/null)" || return 1
+  printf '%s\n' "$cfg" | grep -qx 'permitrootlogin no'
+}
+
+root_ssh_lock_status() {
+  local user="${_NONROOT_LOCK_USER:-${ADMIN_USER:-deploy}}"
+  log_info "Root SSH login is not locked via ${SSH_ROOT_LOCK_CONF} (verified admin user: ${user})."
+}
+
+# _has_nonroot_verified_keys
+# Sets _NONROOT_LOCK_USER and returns 0 if a non-root user exists with >= 1 valid SSH key.
+_has_nonroot_verified_keys() {
+  local user="${ADMIN_USER:-deploy}"
+  if [[ -n "${_SSH_TARGET_USER:-}" && "${_SSH_TARGET_USER}" != "root" ]]; then
+    user="$_SSH_TARGET_USER"
+  fi
+  id -u "$user" >/dev/null 2>&1 || return 1
+
+  local home_dir count=""
+  home_dir="$(getent passwd "$user" | cut -d: -f6)"
+  count="$(ssh_count_valid_keys_in_file "${home_dir}/.ssh/authorized_keys" 2>/dev/null || true)"
+  count="${count:-0}"
+  if [[ "$count" -ge 1 ]]; then
+    _NONROOT_LOCK_USER="$user"
+    return 0
+  fi
+  return 1
+}
+
+root_ssh_lock_apply() {
+  local user="${_NONROOT_LOCK_USER:-${ADMIN_USER:-deploy}}"
+  if ! id -u "$user" >/dev/null 2>&1; then
+    log_err "Refusing to lock root SSH: admin user '${user}' does not exist."
+    return 1
+  fi
+
+  local home_dir auth_file key_count=""
+  home_dir="$(getent passwd "$user" | cut -d: -f6)"
+  auth_file="${home_dir}/.ssh/authorized_keys"
+  key_count="$(ssh_count_valid_keys_in_file "$auth_file" 2>/dev/null || true)"
+  key_count="${key_count:-0}"
+  if [[ "$key_count" -lt 1 ]]; then
+    log_err "Refusing to lock root SSH: ${auth_file} has no valid SSH public keys (anti-lockout guard)."
+    return 1
+  fi
+
+  if ! cmd_exists sshd; then
+    log_err "openssh-server (sshd) is not installed; cannot lock root SSH."
+    return 1
+  fi
+
+  mkdir -p /run/sshd
+  if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+    ssh-keygen -A || return 1
+  fi
+
+  local conf_dir
+  conf_dir="$(dirname "$SSH_ROOT_LOCK_CONF")"
+  mkdir -p "$conf_dir" || return 1
+
+  if [[ -f "$SSH_MAIN_CONF" ]] && ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$SSH_MAIN_CONF"; then
+    cp -a "$SSH_MAIN_CONF" "${SSH_MAIN_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    local tmp_main
+    tmp_main="$(mktemp)"
+    {
+      printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
+      cat "$SSH_MAIN_CONF"
+    } > "$tmp_main"
+    mv "$tmp_main" "$SSH_MAIN_CONF"
+  fi
+
+  local backup_file=""
+  if [[ -f "$SSH_ROOT_LOCK_CONF" ]]; then
+    backup_file="${SSH_ROOT_LOCK_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "$SSH_ROOT_LOCK_CONF" "$backup_file"
+  fi
+
+  cat > "$SSH_ROOT_LOCK_CONF" <<'EOF'
+# Managed by VPS-Onboard
+PermitRootLogin no
+EOF
+  chmod 644 "$SSH_ROOT_LOCK_CONF"
+
+  if ! sshd -t; then
+    log_err "sshd -t failed! Reverting ${SSH_ROOT_LOCK_CONF}."
+    if [[ -n "$backup_file" && -f "$backup_file" ]]; then
+      mv "$backup_file" "$SSH_ROOT_LOCK_CONF"
+    else
+      rm -f "$SSH_ROOT_LOCK_CONF"
+    fi
+    return 1
+  fi
+
+  service_reload_or_restart ssh || service_reload_or_restart sshd || return 1
+
+  local post_cfg=""
+  post_cfg="$(sshd -T 2>/dev/null)" || return 1
+  printf '%s\n' "$post_cfg" | grep -qx 'permitrootlogin no' || return 1
+  return 0
+}
+
+_ssh_prompt_admin_username() {
+  local default_user="${ADMIN_USER:-deploy}" ans=""
+  printf 'Admin username to create [%s]: ' "$default_user"
+  if ! IFS= read -r ans; then
+    printf '\n'
+    ans=""
+  fi
+  ans="$(printf '%s' "$ans" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  ans="${ans:-$default_user}"
+  if ! [[ "$ans" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    log_err "Invalid admin username '${ans}'."
+    return 1
+  fi
+  export ADMIN_USER="$ans"
+  return 0
+}
+
+# 1A. Non-root admin user
+_ssh_step_admin_user() {
+  _SSH_TARGET_USER="${SUDO_USER:-root}"
+  _SSH_ADMIN_SELECTED=0
+  local user="${ADMIN_USER:-deploy}"
+
+  if admin_user_check; then
+    log_ok "Admin user '${user}' (sudo, docker) — already configured."
+    COUNT_OK=$((COUNT_OK + 1))
+    _SSH_TARGET_USER="$user"
+    _SSH_ADMIN_SELECTED=1
+    return 0
+  fi
+
+  admin_user_status
+  if prompt_yn_or_env \
+    "ENABLE_ADMIN_USER" \
+    "Create a non-root login user (sudo + docker) BEFORE adding SSH keys?" \
+    "Skip to keep using '${SUDO_USER:-root}' or if you manage users externally."; then
+    local ev="${ENABLE_ADMIN_USER:-ask}"
+    if is_interactive && { [[ -z "$ev" ]] || [[ "${ev,,}" == "ask" ]]; }; then
+      if ! run_with_retry "Admin username" _ssh_prompt_admin_username; then
+        COUNT_WARN=$((COUNT_WARN + 1))
+        return 0
+      fi
+    fi
+    user="${ADMIN_USER:-deploy}"
+    log_run "Admin user provisioning (${user})"
+    if run_with_retry "Admin user provisioning (${user})" admin_user_apply; then
+      log_ok "Admin user '${user}' — applied."
+      COUNT_RUN=$((COUNT_RUN + 1))
+      _SSH_TARGET_USER="$user"
+      _SSH_ADMIN_SELECTED=1
+    else
+      log_warn "Admin user provisioning (${user}) — failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
+  else
+    log_skip "Admin user provisioning (SSH keys will target '${_SSH_TARGET_USER}')"
+    COUNT_SKIP=$((COUNT_SKIP + 1))
+  fi
+  return 0
+}
+
+# 1B. SSH keys for the selected target user
+_ssh_step_keys() {
+  local target="$_SSH_TARGET_USER" preset="" home_dir="" auth_file="" count=""
+  if [[ "$_SSH_ADMIN_SELECTED" == "1" ]]; then
+    preset="$target"
+  fi
+
+  home_dir="$(getent passwd "$target" 2>/dev/null | cut -d: -f6)"
+  if [[ -z "$home_dir" ]]; then
+    log_warn "Cannot resolve home directory for '${target}'; skipping SSH key import."
+    COUNT_WARN=$((COUNT_WARN + 1))
+    return 0
+  fi
+  auth_file="${home_dir}/.ssh/authorized_keys"
+
+  count="$(ssh_count_valid_keys_in_file "$auth_file" 2>/dev/null || true)"
+  count="${count:-0}"
+
+  if [[ "$count" -gt 0 ]]; then
+    log_ok "SSH public key(s) already present in ${auth_file}."
     ssh_list_authorized_keys
     COUNT_OK=$((COUNT_OK + 1))
     if prompt_yes_no \
-      "Overwrite existing authorized_keys with SSH public keys from a GitHub account?" \
+      "Overwrite existing ${auth_file} with SSH public keys from a GitHub account?" \
       "Skip to keep your existing authorized_keys untouched."; then
-      log_run "Overwriting authorized_keys from GitHub"
-      if ssh_add_pubkey_apply overwrite; then
+      log_run "Overwriting ${auth_file} from GitHub"
+      if run_with_retry "GitHub SSH public key overwrite" ssh_add_pubkey_apply overwrite "$preset"; then
         COUNT_RUN=$((COUNT_RUN + 1))
       else
         log_warn "GitHub SSH public key overwrite failed (existing authorized_keys preserved)."
@@ -345,25 +677,37 @@ run_block_ssh() {
       log_skip "Keep existing authorized_keys"
       COUNT_SKIP=$((COUNT_SKIP + 1))
     fi
-  else
-    log_warn "No valid SSH public key found in /root/.ssh/authorized_keys or /home/*/.ssh/authorized_keys."
-    if prompt_yes_no \
-      "Import SSH public keys from a GitHub account into authorized_keys now?" \
-      "Skip if you manage SSH keys externally via cloud-init, Hostinger panel, or Tailscale SSH."; then
-      log_run "Importing SSH public keys from GitHub"
-      if ssh_add_pubkey_apply append; then
-        COUNT_RUN=$((COUNT_RUN + 1))
-      else
-        log_warn "GitHub SSH public key import failed (continuing)."
-        COUNT_WARN=$((COUNT_WARN + 1))
-      fi
-    else
-      log_skip "GitHub SSH public key import"
-      COUNT_SKIP=$((COUNT_SKIP + 1))
-    fi
+    return 0
   fi
 
-  # Sub-step 1B: SSH hardening with hard anti-lockout guard
+  log_warn "No valid SSH public key found in ${auth_file}."
+  if [[ -n "${GITHUB_USER:-}" && "$DRY_RUN" != "1" ]] && { [[ "$NON_INTERACTIVE" == "1" ]] || [[ "${SSH_IMPORT_GITHUB_KEYS:-}" == "yes" ]]; }; then
+    log_run "Importing SSH public keys from GitHub (${GITHUB_USER}) into ${auth_file}"
+    if ssh_import_github_keys_for_user "$GITHUB_USER" "$target" append; then
+      COUNT_RUN=$((COUNT_RUN + 1))
+    else
+      log_warn "GitHub SSH public key import failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
+  elif prompt_yes_no \
+    "Import SSH public keys from a GitHub account into ${auth_file} now?" \
+    "Skip if you manage SSH keys externally via cloud-init, Hostinger panel, or Tailscale SSH."; then
+    log_run "Importing SSH public keys from GitHub"
+    if run_with_retry "GitHub SSH public key import" ssh_add_pubkey_apply append "$preset"; then
+      COUNT_RUN=$((COUNT_RUN + 1))
+    else
+      log_warn "GitHub SSH public key import failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
+  else
+    log_skip "GitHub SSH public key import"
+    COUNT_SKIP=$((COUNT_SKIP + 1))
+  fi
+  return 0
+}
+
+# 1C. Key-only SSH hardening with anti-lockout guard
+_ssh_step_hardening() {
   if ssh_check; then
     log_ok "SSH access & key-only hardening — already configured."
     COUNT_OK=$((COUNT_OK + 1))
@@ -376,11 +720,62 @@ run_block_ssh() {
     return 0
   fi
 
-  run_check_or_prompt \
+  run_check_or_prompt_env \
+    "ENABLE_SSH_HARDENING" \
     "SSH access & key-only hardening" \
     ssh_check \
     ssh_show_status \
     "Harden SSH (disable password auth, enable pubkey auth, validate & reload)?" \
     "Skip if SSH is already customized/managed elsewhere." \
     ssh_apply
+  return 0
+}
+
+# 1D. Guarded root SSH lockdown
+_ssh_step_root_lock() {
+  if root_ssh_lock_check; then
+    log_ok "Root SSH login lockdown (PermitRootLogin no) — already configured."
+    COUNT_OK=$((COUNT_OK + 1))
+    return 0
+  fi
+
+  if ! _has_nonroot_verified_keys; then
+    local lv="${LOCK_ROOT_SSH:-ask}"
+    case "${lv,,}" in
+      yes|y|true|1)
+        log_err "Refusing to lock root SSH: no valid SSH public keys found for a non-root admin user (anti-lockout guard)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+        ;;
+      *)
+        log_skip "Root SSH login lockdown — skipped (no non-root user with verified SSH keys)."
+        COUNT_SKIP=$((COUNT_SKIP + 1))
+        ;;
+    esac
+    return 0
+  fi
+
+  run_check_or_prompt_env \
+    "LOCK_ROOT_SSH" \
+    "Root SSH login lockdown (PermitRootLogin no)" \
+    root_ssh_lock_check \
+    root_ssh_lock_status \
+    "Disable root SSH login (PermitRootLogin no) now that '${_NONROOT_LOCK_USER}' has verified SSH key(s)?" \
+    "Skip to keep root SSH login enabled." \
+    root_ssh_lock_apply
+  return 0
+}
+
+run_block_ssh() {
+  log_section "Block 1: Admin User, SSH Keys & Hardening"
+  _ssh_step_admin_user
+  _ssh_step_keys
+  _ssh_step_hardening
+  _ssh_step_root_lock
+}
+
+# Standalone: --only admin-user (admin user provisioning + guarded root lockdown)
+run_block_admin_user() {
+  log_section "Admin User & Guarded Root SSH Lock"
+  _ssh_step_admin_user
+  _ssh_step_root_lock
 }

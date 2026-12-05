@@ -42,10 +42,12 @@ tailscale_connected_status() {
 }
 
 tailscale_connected_apply() {
-  local authkey=""
-  authkey="$(load_env_var "TAILSCALE_AUTHKEY" 2>/dev/null || true)"
+  local authkey="${TAILSCALE_AUTHKEY:-}"
+  if [[ -z "$authkey" ]]; then
+    authkey="$(load_env_var "TAILSCALE_AUTHKEY" 2>/dev/null || true)"
+  fi
   if [[ -n "$authkey" ]]; then
-    log_info "Using TAILSCALE_AUTHKEY from $ENV_FILE..."
+    log_info "Using TAILSCALE_AUTHKEY..."
     tailscale up --authkey="$authkey"
   else
     tailscale up
@@ -88,6 +90,9 @@ detect_ssh_ports() {
   fi
   if [[ -z "$ports" ]]; then
     ports="22"
+  fi
+  if [[ -n "${SSH_PORT:-}" && "${SSH_PORT}" =~ ^[0-9]+$ ]]; then
+    ports="$(printf '%s\n%s\n' "$ports" "$SSH_PORT" | sort -u)"
   fi
   printf '%s\n' "$ports"
 }
@@ -170,7 +175,8 @@ run_block_network_firewall() {
       fi
     else
       tailscale_dns_status
-      if prompt_yes_no \
+      if prompt_yn_or_env \
+        "TAILSCALE_ACCEPT_DNS" \
         "Enable Tailscale DNS (tailscale set --accept-dns=true)?" \
         "Skip if you intentionally use host/ISP DNS or have not yet configured Pi-hole in Tailscale DNS."; then
         log_run "Tailscale DNS (--accept-dns=true)"
@@ -192,7 +198,8 @@ run_block_network_firewall() {
   fi
 
   # 2C. Firewall (UFW)
-  run_check_or_prompt \
+  run_check_or_prompt_env \
+    "ENABLE_UFW" \
     "Firewall (UFW allow-list)" \
     ufw_check \
     ufw_show_status \

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Block 3: Swap Configuration (Half or Quarter of Total RAM)
-# - Detects total RAM from /proc/meminfo and computes 1/2 RAM and 1/4 RAM targets.
-# - If active swap already matches ~1/2 total RAM (within tolerance), logs [OK] and skips.
-# - Otherwise shows current state and prompts user to choose 1/2 RAM, 1/4 RAM, or skip.
+# Block 3: Swap Configuration (Full 1x, Half 1/2, or Quarter 1/4 of Total RAM)
+# - Detects total RAM from /proc/meminfo and computes 1x (recommended), 1/2, and 1/4 RAM targets.
+# - If active swap already matches the target (default 1x RAM, within tolerance), logs [OK] and skips.
+# - Otherwise shows current state and prompts user to choose 1x RAM, 1/2 RAM, 1/4 RAM, or skip.
 # - Uses fallocate (with dd fallback), chmod 600, mkswap, swapon, idempotent /etc/fstab,
 #   and idempotent vm.swappiness sysctl tuning.
 
@@ -45,11 +45,10 @@ get_active_swap_mib() {
   printf '%s\n' $((total_bytes / 1024 / 1024))
 }
 
-# Returns 0 if current_mib is within ±10% (or ±256 MiB, whichever is larger) of ram_mib / 2.
-swap_matches_half_ram() {
+# Returns 0 if current_mib is within ±10% (or ±256 MiB, whichever is larger) of target_mib.
+swap_matches_target_mib() {
   local current_mib="$1"
-  local ram_mib="$2"
-  local target=$((ram_mib / 2))
+  local target="$2"
   local tol=$((target / 10))
   if [[ "$tol" -lt 256 ]]; then
     tol=256
@@ -62,20 +61,21 @@ swap_matches_half_ram() {
 }
 
 configure_swappiness() {
+  local eff_swappiness="${SWAPPINESS:-$SWAP_SWAPPINESS}"
   local sysctl_dir
   sysctl_dir="$(dirname "$SYSCTL_SWAP_FILE")"
   mkdir -p "$sysctl_dir"
 
-  if [[ -f "$SYSCTL_SWAP_FILE" ]] && grep -Eq "^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*${SWAP_SWAPPINESS}[[:space:]]*$" "$SYSCTL_SWAP_FILE"; then
-    log_ok "Sysctl vm.swappiness=${SWAP_SWAPPINESS} already set in $SYSCTL_SWAP_FILE."
+  if [[ -f "$SYSCTL_SWAP_FILE" ]] && grep -Eq "^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*${eff_swappiness}[[:space:]]*$" "$SYSCTL_SWAP_FILE"; then
+    log_ok "Sysctl vm.swappiness=${eff_swappiness} already set in $SYSCTL_SWAP_FILE."
   else
-    printf '# Managed by Debian 13 VPS bootstrap script\nvm.swappiness=%s\n' "$SWAP_SWAPPINESS" > "$SYSCTL_SWAP_FILE"
-    log_ok "Set vm.swappiness=${SWAP_SWAPPINESS} in $SYSCTL_SWAP_FILE."
+    printf '# Managed by Debian 13 VPS bootstrap script\nvm.swappiness=%s\n' "$eff_swappiness" > "$SYSCTL_SWAP_FILE"
+    log_ok "Set vm.swappiness=${eff_swappiness} in $SYSCTL_SWAP_FILE."
   fi
 
   if cmd_exists sysctl; then
-    if ! sysctl -w "vm.swappiness=${SWAP_SWAPPINESS}" >/dev/null 2>&1; then
-      log_warn "Could not apply sysctl vm.swappiness=${SWAP_SWAPPINESS} live (normal inside unprivileged containers)."
+    if ! sysctl -w "vm.swappiness=${eff_swappiness}" >/dev/null 2>&1; then
+      log_warn "Could not apply sysctl vm.swappiness=${eff_swappiness} live (normal inside unprivileged containers)."
     fi
   fi
 }
@@ -140,33 +140,89 @@ run_block_swap() {
     return 0
   }
 
-  local half_mib quarter_mib current_swap_mib
+  local full_mib half_mib quarter_mib current_swap_mib
+  full_mib="$(align_64_mib "$ram_mib" 512)"
   half_mib="$(align_64_mib $((ram_mib / 2)) 256)"
   quarter_mib="$(align_64_mib $((ram_mib / 4)) 128)"
   current_swap_mib="$(get_active_swap_mib)"
 
-  if [[ "$current_swap_mib" -gt 0 ]] && swap_matches_half_ram "$current_swap_mib" "$ram_mib"; then
-    log_ok "Swap is already active (${current_swap_mib} MiB ≈ 1/2 of ${ram_mib} MiB total RAM) — skipping."
+  local swap_mode="${SWAP_MODE:-ask}"
+  local expected_mib="$full_mib"
+  local expected_label="1x"
+  case "${swap_mode,,}" in
+    half)
+      expected_mib="$half_mib"
+      expected_label="1/2"
+      ;;
+    quarter)
+      expected_mib="$quarter_mib"
+      expected_label="1/4"
+      ;;
+  esac
+
+  if [[ "$current_swap_mib" -gt 0 ]] && swap_matches_target_mib "$current_swap_mib" "$expected_mib"; then
+    log_ok "Swap is already active (${current_swap_mib} MiB ≈ ${expected_label} of ${ram_mib} MiB total RAM) — skipping."
     COUNT_OK=$((COUNT_OK + 1))
     return 0
   fi
 
   local header=""
   if [[ "$current_swap_mib" -gt 0 ]]; then
-    header="$(printf 'Total RAM: %s MiB | Current active swap: %s MiB (does not match 1/2 RAM: %s MiB)\n  [1] Half RAM (1/2):    %s MiB\n  [2] Quarter RAM (1/4): %s MiB (conserves space on 100 GB disk)\n  [3] Skip / keep current swap (default)' \
-      "$ram_mib" "$current_swap_mib" "$half_mib" "$half_mib" "$quarter_mib")"
+    header="$(printf 'Total RAM: %s MiB | Current active swap: %s MiB (does not match %s RAM: %s MiB)\n  [1] Full RAM (1x, recommended): %s MiB\n  [2] Half RAM (1/2):             %s MiB\n  [3] Quarter RAM (1/4):          %s MiB (conserves space on 100 GB disk)\n  [4] Skip / keep current swap (default)' \
+      "$ram_mib" "$current_swap_mib" "$expected_label" "$expected_mib" "$full_mib" "$half_mib" "$quarter_mib")"
   else
-    header="$(printf 'Total RAM: %s MiB | Swap is currently OFF\n  [1] Half RAM (1/2):    %s MiB\n  [2] Quarter RAM (1/4): %s MiB (conserves space on 100 GB disk)\n  [3] Skip / leave swap off (default)' \
-      "$ram_mib" "$half_mib" "$quarter_mib")"
+    header="$(printf 'Total RAM: %s MiB | Swap is currently OFF\n  [1] Full RAM (1x, recommended): %s MiB\n  [2] Half RAM (1/2):             %s MiB\n  [3] Quarter RAM (1/4):          %s MiB (conserves space on 100 GB disk)\n  [4] Skip / leave swap off (default)' \
+      "$ram_mib" "$full_mib" "$half_mib" "$quarter_mib")"
   fi
 
   local choice=""
-  choice="$(prompt_choice "$header" "Select swap option [1/2/3]" "Skip if swap is managed at the hypervisor/host level or you want no changes.")"
+  case "${swap_mode,,}" in
+    full)
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log_skip "[dry-run] Would configure swap via SWAP_MODE=full (${full_mib} MiB)."
+        COUNT_SKIP=$((COUNT_SKIP + 1))
+        return 0
+      fi
+      log_info "SWAP_MODE=full — configuring ${full_mib} MiB swap without prompt."
+      choice="full"
+      ;;
+    half)
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log_skip "[dry-run] Would configure swap via SWAP_MODE=half (${half_mib} MiB)."
+        COUNT_SKIP=$((COUNT_SKIP + 1))
+        return 0
+      fi
+      log_info "SWAP_MODE=half — configuring ${half_mib} MiB swap without prompt."
+      choice="half"
+      ;;
+    quarter)
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log_skip "[dry-run] Would configure swap via SWAP_MODE=quarter (${quarter_mib} MiB)."
+        COUNT_SKIP=$((COUNT_SKIP + 1))
+        return 0
+      fi
+      log_info "SWAP_MODE=quarter — configuring ${quarter_mib} MiB swap without prompt."
+      choice="quarter"
+      ;;
+    skip|no|false|0)
+      log_skip "SWAP_MODE=${swap_mode} — skipping swap configuration."
+      COUNT_SKIP=$((COUNT_SKIP + 1))
+      return 0
+      ;;
+    ask|"")
+      choice="$(prompt_choice "$header" "Select swap option [1/2/3/4]" "Skip if swap is managed at the hypervisor/host level or you want no changes.")"
+      ;;
+    *)
+      log_warn "Unknown SWAP_MODE='${swap_mode}'; falling back to prompt."
+      choice="$(prompt_choice "$header" "Select swap option [1/2/3/4]" "Skip if swap is managed at the hypervisor/host level or you want no changes.")"
+      ;;
+  esac
 
   local target_mib=""
   case "$choice" in
-    1|half|HALF) target_mib="$half_mib" ;;
-    2|quarter|QUARTER) target_mib="$quarter_mib" ;;
+    1|full|FULL) target_mib="$full_mib" ;;
+    2|half|HALF) target_mib="$half_mib" ;;
+    3|quarter|QUARTER) target_mib="$quarter_mib" ;;
     *)
       log_skip "Swap configuration"
       COUNT_SKIP=$((COUNT_SKIP + 1))

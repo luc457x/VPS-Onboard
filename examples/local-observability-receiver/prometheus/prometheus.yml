@@ -1,0 +1,10 @@
+# Local PC Prometheus Receiver
+# Accepts remote_write pushes from the VPS at /api/v1/write (--web.enable-remote-write-receiver).
+global:
+  scrape_interval: 60s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: "prometheus_local"
+    static_configs:
+      - targets: ["localhost:9090"]

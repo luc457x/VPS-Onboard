@@ -59,7 +59,7 @@ assert_not_grep() {
 echo "=== Preparing Debian 13 test environment ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq openssh-server e2fsprogs util-linux python3 iproute2 procps curl ca-certificates >/dev/null
+apt-get install -y -qq openssh-server e2fsprogs util-linux python3 python3-yaml openssl iproute2 procps curl ca-certificates >/dev/null
 
 rm -rf /work/vps
 mkdir -p /work
@@ -71,7 +71,7 @@ chmod +x /work/vps/install.sh
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== Suite 0: bash -n syntax checks ==="
-for f in /work/vps/install.sh /work/vps/lib/common.sh /work/vps/phases/phase1/*.sh /work/vps/phases/phase2/*.sh; do
+for f in /work/vps/install.sh /work/vps/lib/*.sh /work/vps/phases/*/*.sh; do
   assert_ok "bash -n $f" bash -n "$f"
 done
 
@@ -91,7 +91,7 @@ assert_grep "Suite A logs [SKIP] for unconfigured prompts" '\[SKIP\]' "$OUT_A"
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== Suite B: Dry-run mode ==="
-rm -rf /srv/infra /srv/data /srv/windmill /srv/hermes /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf /root/.ssh/authorized_keys
+rm -rf /srv/infra /srv/data /srv/windmill /srv/openbot /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf /root/.ssh/authorized_keys
 OUT_B="/tmp/out_b.log"
 /work/vps/install.sh --dry-run >"$OUT_B" 2>&1
 RC_B=$?
@@ -100,70 +100,99 @@ assert_ok "dry-run did not create /srv/infra" test ! -d /srv/infra
 assert_ok "dry-run did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
 
 # ---------------------------------------------------------------------------
-# Suite C1: Block 1 (SSH) anti-lockout guard + GitHub key import + idempotent re-run
+# Suite C1: Block 1 (Admin user → SSH keys → hardening → root lock) + idempotent re-run
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite C1: Block 1 (SSH) ==="
-rm -f /root/.ssh/authorized_keys /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
-service ssh restart >/dev/null 2>&1 || true
+echo "=== Suite C1: Block 1 (Admin User, SSH Keys & Hardening) ==="
+cleanup_ssh_state() {
+  userdel -r deploy >/dev/null 2>&1 || true
+  rm -f /etc/sudoers.d/90-vps-onboard-deploy \
+        /etc/ssh/sshd_config.d/99-vps-onboard-root.conf \
+        /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf \
+        /root/.ssh/authorized_keys
+  service ssh restart >/dev/null 2>&1 || true
+}
+cleanup_ssh_state
 
-# 1) Anti-lockout guard: decline GitHub key import -> must refuse PasswordAuthentication no
-OUT_C1_GUARD="/tmp/out_c1_guard.log"
-printf 'n\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_GUARD" 2>&1
-assert_grep "Anti-lockout guard refuses disabling PasswordAuthentication" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_GUARD"
-assert_ok "Anti-lockout guard did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
-
-# 2) Invalid GitHub username guard
-OUT_C1_BAD="/tmp/out_c1_bad.log"
-printf 'y\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_BAD" 2>&1
-assert_grep "Invalid GitHub username rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_BAD"
-assert_grep "Anti-lockout guard still blocks hardening after failed import" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_BAD"
-
-# 3) GitHub multi-key import + SSH hardening
-rm -rf /tmp/mock_github /tmp/test_id_ed25519_1* /tmp/test_id_ed25519_2*
+rm -rf /tmp/mock_github /tmp/test_id_ed25519_1* /tmp/test_id_ed25519_2* /tmp/test_id_ed25519_3*
 mkdir -p /tmp/mock_github
 ssh-keygen -q -t ed25519 -N "" -f /tmp/test_id_ed25519_1
 ssh-keygen -q -t ed25519 -N "" -f /tmp/test_id_ed25519_2
+ssh-keygen -q -t ed25519 -N "" -f /tmp/test_id_ed25519_3
 cat /tmp/test_id_ed25519_1.pub /tmp/test_id_ed25519_2.pub > /tmp/mock_github/octocat.keys
+cat /tmp/test_id_ed25519_3.pub > /tmp/mock_github/newuser.keys
 
+# 1) Anti-lockout guard: decline admin user + GitHub key import -> refuse PasswordAuthentication no, skip root lock
+OUT_C1_GUARD="/tmp/out_c1_guard.log"
+printf 'n\nn\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_GUARD" 2>&1
+assert_grep "Anti-lockout guard refuses disabling PasswordAuthentication" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_GUARD"
+assert_ok "Anti-lockout guard did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
+assert_ok "Root lock skipped without non-root user (no 99 conf)" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "Admin user not created when declined" bash -c '! id -u deploy >/dev/null 2>&1'
+
+# 2) Create admin user (default name) + invalid GitHub username
+OUT_C1_BAD="/tmp/out_c1_bad.log"
+printf 'y\n\ny\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_BAD" 2>&1
+assert_ok "Admin user deploy created before keys" id -u deploy >/dev/null 2>&1
+assert_ok "Admin user deploy in sudo and docker groups" bash -c 'id -nG deploy | grep -qw sudo && id -nG deploy | grep -qw docker'
+assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
+assert_grep "Invalid GitHub username rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_BAD"
+assert_grep "Anti-lockout guard still blocks hardening after failed import" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_BAD"
+assert_ok "Root lock skipped while admin user has no keys" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+
+# 3) Admin user exists -> misspelled GitHub user -> interactive retry -> octocat import + hardening + root lock
 OUT_C1="/tmp/out_c1.log"
 GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
-  bash -c 'printf "y\noctocat\n\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1" 2>&1
+  bash -c 'printf "y\nnonexistent_typo_user\ny\noctocat\ny\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1" 2>&1
 RC_C1=$?
 assert_ok "SSH block exits 0" test "$RC_C1" -eq 0
-assert_ok "/root/.ssh/authorized_keys exists" test -f /root/.ssh/authorized_keys
-assert_ok "/root/.ssh/authorized_keys has chmod 600" test "$(stat -c '%a' /root/.ssh/authorized_keys)" = "600"
-assert_ok "authorized_keys has 2 imported keys" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 2
+assert_grep "Misspelled GitHub user prompted for retry" 'GitHub SSH public key import failed\. Retry\?' "$OUT_C1"
+assert_grep "Retry succeeded after re-entering valid GitHub user" '\[RUN\] Retrying: GitHub SSH public key import' "$OUT_C1"
+assert_ok "/home/deploy/.ssh/authorized_keys exists" test -f /home/deploy/.ssh/authorized_keys
+assert_ok "deploy authorized_keys has chmod 600" test "$(stat -c '%a' /home/deploy/.ssh/authorized_keys)" = "600"
+assert_ok "deploy authorized_keys owned by deploy" test "$(stat -c '%U' /home/deploy/.ssh/authorized_keys)" = "deploy"
+assert_ok "deploy authorized_keys has 2 imported keys" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 2
+assert_ok "Keys were NOT written to /root/.ssh/authorized_keys" test ! -f /root/.ssh/authorized_keys
 assert_ok "sshd -t passes" sshd -t
 assert_ok "sshd -T reports passwordauthentication no" bash -c "sshd -T | grep -qx 'passwordauthentication no'"
 assert_ok "sshd -T reports pubkeyauthentication yes" bash -c "sshd -T | grep -qx 'pubkeyauthentication yes'"
+assert_ok "99-vps-onboard-root.conf created after keys verified" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
 
 # 4) Idempotent re-run
 OUT_C1_RE="/tmp/out_c1_re.log"
 /work/vps/install.sh --only ssh --non-interactive >"$OUT_C1_RE" 2>&1
-assert_grep "SSH re-run logs [OK] authorized_keys" '\[OK\] SSH public key\(s\) already present in authorized_keys\.' "$OUT_C1_RE"
+assert_grep "SSH re-run logs [OK] admin user" "\[OK\] Admin user 'deploy'" "$OUT_C1_RE"
+assert_grep "SSH re-run logs [OK] authorized_keys" '\[OK\] SSH public key\(s\) already present in /home/deploy/\.ssh/authorized_keys\.' "$OUT_C1_RE"
 assert_grep "SSH re-run logs [OK] hardening already configured" '\[OK\] SSH access & key-only hardening' "$OUT_C1_RE"
-assert_ok "authorized_keys still has exactly 2 keys" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 2
+assert_grep "SSH re-run logs [OK] root lock already configured" '\[OK\] Root SSH login lockdown' "$OUT_C1_RE"
+assert_ok "deploy authorized_keys still has exactly 2 keys" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 2
 
 # 5) Overwrite failure safety: bad GitHub user preserves existing 2 keys
 OUT_C1_OW_BAD="/tmp/out_c1_ow_bad.log"
 printf 'y\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_OW_BAD" 2>&1
 assert_grep "Overwrite with invalid GitHub user rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_OW_BAD"
-assert_ok "Existing 2 keys preserved after failed overwrite" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 2
+assert_ok "Existing 2 keys preserved after failed overwrite" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 2
 
-# 6) Overwrite success: replaces existing keys with new GitHub user's keys + backup
-rm -f /root/.ssh/authorized_keys.bak.* /tmp/test_id_ed25519_3*
-ssh-keygen -q -t ed25519 -N "" -f /tmp/test_id_ed25519_3
-cat /tmp/test_id_ed25519_3.pub > /tmp/mock_github/newuser.keys
-
+# 6) Overwrite success: replaces deploy's keys with the new GitHub user's keys + backup
+rm -f /home/deploy/.ssh/authorized_keys.bak.*
 OUT_C1_OW="/tmp/out_c1_ow.log"
 GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
-  bash -c 'printf "y\nnewuser\n\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_OW" 2>&1
-assert_grep "Overwrite success logged" '\[OK\] Overwrote /root/\.ssh/authorized_keys with 1 SSH public key' "$OUT_C1_OW"
-assert_ok "authorized_keys has chmod 600 after overwrite" test "$(stat -c '%a' /root/.ssh/authorized_keys)" = "600"
-assert_ok "authorized_keys now has exactly 1 key" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 1
-assert_ok "authorized_keys matches newuser key" grep -Fqx "$(cat /tmp/test_id_ed25519_3.pub)" /root/.ssh/authorized_keys
-assert_ok "Backup file authorized_keys.bak.* created" bash -c 'ls /root/.ssh/authorized_keys.bak.* >/dev/null 2>&1'
+  bash -c 'printf "y\nnewuser\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_OW" 2>&1
+assert_grep "Overwrite success logged" '\[OK\] Overwrote /home/deploy/\.ssh/authorized_keys with 1 SSH public key' "$OUT_C1_OW"
+assert_ok "authorized_keys has chmod 600 after overwrite" test "$(stat -c '%a' /home/deploy/.ssh/authorized_keys)" = "600"
+assert_ok "authorized_keys now has exactly 1 key" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 1
+assert_ok "authorized_keys matches newuser key" grep -Fqx "$(cat /tmp/test_id_ed25519_3.pub)" /home/deploy/.ssh/authorized_keys
+assert_ok "Backup file authorized_keys.bak.* created" bash -c 'ls /home/deploy/.ssh/authorized_keys.bak.* >/dev/null 2>&1'
+
+# 7) Root-only fallback: declining the non-root user imports keys into root, hardens SSH, but never locks root
+cleanup_ssh_state
+OUT_C1_ROOT="/tmp/out_c1_root.log"
+GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
+  bash -c 'printf "n\ny\noctocat\n\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_ROOT" 2>&1
+assert_ok "Root fallback imports 2 keys into /root/.ssh/authorized_keys" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 2
+assert_ok "Root fallback still sets passwordauthentication no" bash -c "sshd -T | grep -qx 'passwordauthentication no'"
+assert_ok "Root fallback never writes PermitRootLogin no conf" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 
 # ---------------------------------------------------------------------------
 # Suite C2: Block 2 (Tailscale + DNS + UFW) with mocked binaries
@@ -297,7 +326,7 @@ truncate -s "${size_arg}M" "$3"
 EOF
 chmod +x "${MOCK_SWAP}/swapon" "${MOCK_SWAP}/swapoff" "${MOCK_SWAP}/mkswap" "${MOCK_SWAP}/fallocate"
 
-# Quarter RAM (2048M)
+# Quarter RAM (2048M) -> menu option 3
 OUT_C3_Q="/tmp/out_c3_q.log"
 PATH="${MOCK_SWAP}:${PATH}" \
 MEMINFO_FILE=/tmp/test_meminfo \
@@ -305,12 +334,12 @@ SWAPFILE_PATH=/tmp/test_swapfile \
 FSTAB_FILE=/tmp/test_fstab_swap \
 SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
 SWAP_SKIP_SPACE_CHECK=1 \
-  bash -c 'printf "2\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_C3_Q" 2>&1
+  bash -c 'printf "3\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_C3_Q" 2>&1
 assert_grep "Quarter RAM swap sets 2048 MiB" '2048 MiB' "$OUT_C3_Q"
 assert_grep "Sysctl swappiness=10 written" '^vm\.swappiness=10$' /tmp/test_sysctl_swap.conf
 assert_ok "fstab has exactly 1 swap entry" test "$(grep -c '/tmp/test_swapfile' /tmp/test_fstab_swap)" -eq 1
 
-# Upgrade to Half RAM (4096M)
+# Upgrade to Half RAM (4096M) -> menu option 2
 OUT_C3_H="/tmp/out_c3_h.log"
 PATH="${MOCK_SWAP}:${PATH}" \
 MEMINFO_FILE=/tmp/test_meminfo \
@@ -318,11 +347,23 @@ SWAPFILE_PATH=/tmp/test_swapfile \
 FSTAB_FILE=/tmp/test_fstab_swap \
 SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
 SWAP_SKIP_SPACE_CHECK=1 \
-  bash -c 'printf "1\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_C3_H" 2>&1
+  bash -c 'printf "2\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_C3_H" 2>&1
 assert_grep "Half RAM swap sets 4096 MiB" '4096 MiB' "$OUT_C3_H"
 assert_ok "fstab still has exactly 1 swap entry (no duplicate)" test "$(grep -c '/tmp/test_swapfile' /tmp/test_fstab_swap)" -eq 1
 
-# Re-run when already ~1/2 RAM -> [OK] skip
+# Upgrade to Full RAM (8192M = 1x RAM, recommended) -> menu option 1
+OUT_C3_F="/tmp/out_c3_f.log"
+PATH="${MOCK_SWAP}:${PATH}" \
+MEMINFO_FILE=/tmp/test_meminfo \
+SWAPFILE_PATH=/tmp/test_swapfile \
+FSTAB_FILE=/tmp/test_fstab_swap \
+SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
+SWAP_SKIP_SPACE_CHECK=1 \
+  bash -c 'printf "1\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_C3_F" 2>&1
+assert_grep "Full RAM swap sets 8192 MiB" '8192 MiB' "$OUT_C3_F"
+assert_ok "fstab still has exactly 1 swap entry after full swap" test "$(grep -c '/tmp/test_swapfile' /tmp/test_fstab_swap)" -eq 1
+
+# Re-run when already ~1x RAM -> [OK] skip
 OUT_C3_RE="/tmp/out_c3_re.log"
 PATH="${MOCK_SWAP}:${PATH}" \
 MEMINFO_FILE=/tmp/test_meminfo \
@@ -331,7 +372,20 @@ FSTAB_FILE=/tmp/test_fstab_swap \
 SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
 SWAP_SKIP_SPACE_CHECK=1 \
   /work/vps/install.sh --only swap --non-interactive >"$OUT_C3_RE" 2>&1
-assert_grep "Swap re-run at 1/2 RAM logs [OK] and skips" '\[OK\] Swap is already active' "$OUT_C3_RE"
+assert_grep "Swap re-run at 1x RAM logs [OK] and skips" '\[OK\] Swap is already active' "$OUT_C3_RE"
+
+# Non-interactive SWAP_MODE=full override
+rm -f /tmp/active_swap_bytes
+OUT_C3_ENV="/tmp/out_c3_env.log"
+PATH="${MOCK_SWAP}:${PATH}" \
+MEMINFO_FILE=/tmp/test_meminfo \
+SWAPFILE_PATH=/tmp/test_swapfile \
+FSTAB_FILE=/tmp/test_fstab_swap \
+SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
+SWAP_SKIP_SPACE_CHECK=1 \
+SWAP_MODE=full \
+  /work/vps/install.sh --only swap --non-interactive >"$OUT_C3_ENV" 2>&1
+assert_grep "SWAP_MODE=full non-interactive configures 8192 MiB" '8192 MiB' "$OUT_C3_ENV"
 
 # ---------------------------------------------------------------------------
 # Suite C4: Block 4 (Disk Isolation, /srv Layout, .env)
@@ -340,7 +394,7 @@ echo ""
 echo "=== Suite C4: Block 4 (Disk, Dirs & .env) ==="
 MOCK_DISK="/tmp/mock_disk_bin"
 mkdir -p "$MOCK_DISK"
-rm -rf /tmp/srv /tmp/hermes-imgs /tmp/mounted_paths /tmp/test_fstab_disk
+rm -rf /tmp/srv /tmp/openbot-imgs /tmp/mounted_paths /tmp/test_fstab_disk
 : > /tmp/mounted_paths
 : > /tmp/test_fstab_disk
 
@@ -363,17 +417,16 @@ chmod +x "${MOCK_DISK}/mountpoint" "${MOCK_DISK}/mount"
 OUT_C4="/tmp/out_c4.log"
 PATH="${MOCK_DISK}:${PATH}" \
 SRV_ROOT=/tmp/srv \
-HERMES_IMG_DIR=/tmp/hermes-imgs \
-HERMES_DISK_SIZE=16M \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs \
+OPENBOT_DISK_SIZE=16M \
 ENV_FILE=/tmp/srv/infra/.env \
 FSTAB_FILE=/tmp/test_fstab_disk \
-  bash -c 'printf "y\ny\ny\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4" 2>&1
+  bash -c 'printf "y\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4" 2>&1
 
-assert_ok "hermes-1.img created" test -f /tmp/hermes-imgs/hermes-1.img
-assert_ok "hermes-2.img created" test -f /tmp/hermes-imgs/hermes-2.img
-assert_ok "hermes-3.img created" test -f /tmp/hermes-imgs/hermes-3.img
-assert_ok "hermes-1.img formatted as ext4" bash -c "blkid /tmp/hermes-imgs/hermes-1.img | grep -q 'ext4'"
-assert_ok "fstab has 3 hermes entries" test "$(grep -c '/tmp/srv/hermes/' /tmp/test_fstab_disk)" -eq 3
+assert_ok "openbot.img created" test -f /tmp/openbot-imgs/openbot.img
+assert_ok "openbot.img formatted as ext4" bash -c "blkid /tmp/openbot-imgs/openbot.img | grep -q 'ext4'"
+assert_ok "fstab has 1 openbot entry" test "$(grep -c '/tmp/srv/openbot/workspace' /tmp/test_fstab_disk)" -eq 1
+assert_ok "/tmp/srv/openbot/workspace exists" test -d /tmp/srv/openbot/workspace
 assert_ok "/tmp/srv/windmill exists" test -d /tmp/srv/windmill
 assert_ok "/tmp/srv/data/postgres exists" test -d /tmp/srv/data/postgres
 assert_ok ".env created with chmod 600" test "$(stat -c '%a' /tmp/srv/infra/.env)" = "600"
@@ -382,15 +435,49 @@ printf 'CUSTOM_SECRET=keepme\n' >> /tmp/srv/infra/.env
 OUT_C4_RE="/tmp/out_c4_re.log"
 PATH="${MOCK_DISK}:${PATH}" \
 SRV_ROOT=/tmp/srv \
-HERMES_IMG_DIR=/tmp/hermes-imgs \
-HERMES_DISK_SIZE=16M \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs \
+OPENBOT_DISK_SIZE=16M \
 ENV_FILE=/tmp/srv/infra/.env \
 FSTAB_FILE=/tmp/test_fstab_disk \
   /work/vps/install.sh --only disk --non-interactive >"$OUT_C4_RE" 2>&1
 
-assert_grep "Disk re-run logs [OK] hermes-1" '\[OK\] Hermes isolated disk \(hermes-1' "$OUT_C4_RE"
-assert_ok "fstab still has exactly 3 hermes entries" test "$(grep -c '/tmp/srv/hermes/' /tmp/test_fstab_disk)" -eq 3
+assert_grep "Disk re-run logs [OK] openbot" '\[OK\] OpenBot isolated disk' "$OUT_C4_RE"
+assert_ok "fstab still has exactly 1 openbot entry" test "$(grep -c '/tmp/srv/openbot/workspace' /tmp/test_fstab_disk)" -eq 1
 assert_grep "Existing .env content preserved" '^CUSTOM_SECRET=keepme$' /tmp/srv/infra/.env
+
+# Auto remainder calculation (OPENBOT_DISK_GB=auto with LINUX_RESERVE_GB=45) & explicit GB override
+assert_ok "OPENBOT_DISK_GB=auto resolves 92G avail - 45G reserve = 47G" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase1/04_disk_layout.sh
+  OPENBOT_IMG_DIR=/tmp/nonexistent_openbot_imgs
+  OPENBOT_DISK_GB=auto
+  LINUX_RESERVE_GB=45
+  OPENBOT_ROOT_AVAIL_GB=92
+  test "$(_resolve_openbot_disk_size)" = "47G"
+'
+assert_ok "OPENBOT_DISK_GB=30 resolves explicit 30G" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase1/04_disk_layout.sh
+  OPENBOT_IMG_DIR=/tmp/nonexistent_openbot_imgs
+  OPENBOT_DISK_GB=30
+  test "$(_resolve_openbot_disk_size)" = "30G"
+'
+
+# Insufficient space guard: 40G available <= 45G reserve -> skips safely without creating openbot.img
+rm -rf /tmp/srv_low /tmp/openbot-imgs-low /tmp/test_fstab_low
+: > /tmp/test_fstab_low
+OUT_C4_LOW="/tmp/out_c4_low.log"
+PATH="${MOCK_DISK}:${PATH}" \
+SRV_ROOT=/tmp/srv_low \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs-low \
+OPENBOT_DISK_GB=auto \
+LINUX_RESERVE_GB=45 \
+OPENBOT_ROOT_AVAIL_GB=40 \
+ENV_FILE=/tmp/srv_low/infra/.env \
+FSTAB_FILE=/tmp/test_fstab_low \
+  bash -c 'printf "y\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_LOW" 2>&1
+assert_grep "Insufficient space logs warning and refuses to starve /" 'Insufficient free space on /' "$OUT_C4_LOW"
+assert_ok "Insufficient space did NOT create openbot.img" test ! -f /tmp/openbot-imgs-low/openbot.img
 
 # ---------------------------------------------------------------------------
 # Suite C5: Block 5 (Docker daemon.json & networks)
@@ -474,6 +561,9 @@ assert_ok "docker-compose.yml created" test -f /tmp/srv/traefik/docker-compose.y
 assert_ok "acme/acme.json created with chmod 600" test "$(stat -c '%a' /tmp/srv/traefik/acme/acme.json)" = "600"
 assert_ok "traefik .env created with chmod 600" test "$(stat -c '%a' /tmp/srv/traefik/.env)" = "600"
 assert_grep "traefik .env has ACME_EMAIL placeholder" '^ACME_EMAIL=$' /tmp/srv/traefik/.env
+assert_grep "traefik .env defines TRAEFIK_DASHBOARD_DOMAIN" '^TRAEFIK_DASHBOARD_DOMAIN=' /tmp/srv/traefik/.env
+assert_grep "traefik docker-compose defines tailscale-only dashboard router" 'traefik-dashboard\.middlewares=tailscale-only@file,sec-headers@file' /tmp/srv/traefik/docker-compose.yml
+assert_grep "traefik docker-compose routes dashboard to api@internal" 'traefik-dashboard\.service=api@internal' /tmp/srv/traefik/docker-compose.yml
 
 printf '# custom-user-edit\n' >> /tmp/srv/traefik/conf/traefik.yml
 OUT_C6_RE="/tmp/out_c6_re.log"
@@ -528,6 +618,710 @@ assert_not_grep "install.sh --phase 2 skips PHASE 1" 'PHASE 1:' "$OUT_D_P2"
 OUT_D_NONINT="/tmp/out_d_nonint.log"
 /work/vps/install.sh --phase 2 --non-interactive >"$OUT_D_NONINT" 2>&1
 assert_ok "install.sh --phase 2 --non-interactive exits 0" test "$?" -eq 0
+
+assert_grep "install.sh --list shows phase1.5..phase5" 'phase5' "$OUT_D_LIST"
+OUT_D_P3="/tmp/out_d_p3.log"
+/work/vps/install.sh --phase 3 --dry-run >"$OUT_D_P3" 2>&1
+assert_ok "install.sh --phase 3 --dry-run exits 0" test "$?" -eq 0
+assert_grep "install.sh --phase 3 runs PHASE 3" 'PHASE 3:' "$OUT_D_P3"
+assert_not_grep "install.sh --phase 3 skips PHASE 4" 'PHASE 4:' "$OUT_D_P3"
+
+# ---------------------------------------------------------------------------
+# Suite E: Section 7.1 — Safe .env Parser, Auto-Provisioning & Prompt Overrides
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite E: Section 7.1 (.env Parser & Prompt Overrides) ==="
+rm -f /tmp/test_malicious.env /tmp/pwned_marker /tmp/test_gen.env
+cat > /tmp/test_malicious.env <<'EOF'
+# Comment line
+VALID_SIMPLE=hello_world
+VALID_COMMENT=val123 # inline comment should be stripped
+QUOTED_HASH="abc#def" # trailing comment
+SINGLE_QUOTED='keep spaces # and hash'
+ONCALENDAR_VAL=*-*-* 03:30:00
+INJECT_CMD=$(touch /tmp/pwned_marker)
+123_INVALID_KEY=should_ignore
+BAD-KEY=should_ignore
+CALLER_WINS=from_file
+EOF
+
+assert_ok "Safe .env parser does not execute command substitution & respects caller env" bash -c '
+  source /work/vps/lib/common.sh
+  export CALLER_WINS="from_caller"
+  load_env_file /tmp/test_malicious.env
+  test ! -f /tmp/pwned_marker &&
+  test "$VALID_SIMPLE" = "hello_world" &&
+  test "$VALID_COMMENT" = "val123" &&
+  test "$QUOTED_HASH" = "abc#def" &&
+  test "$SINGLE_QUOTED" = "keep spaces # and hash" &&
+  test "$ONCALENDAR_VAL" = "*-*-* 03:30:00" &&
+  test "$CALLER_WINS" = "from_caller" &&
+  test "${INJECT_CMD}" = "\$(touch /tmp/pwned_marker)" &&
+  test -z "${BAD-}"
+'
+
+# Auto-provisioning CHANGE_ME_* replacement + idempotent missing-key append
+assert_ok "ensure_env_file replaces CHANGE_ME_* and appends missing keys idempotently" bash -c '
+  source /work/vps/lib/common.sh
+  DRY_RUN=0
+  ensure_env_file /tmp/test_gen.env
+  test "$(stat -c "%a" /tmp/test_gen.env)" = "600" &&
+  ! grep -q "CHANGE_ME_" /tmp/test_gen.env &&
+  sed -i "/^R2_BUCKET=/d" /tmp/test_gen.env &&
+  ensure_env_file /tmp/test_gen.env &&
+  grep -q "^R2_BUCKET=vps-onboard-backups" /tmp/test_gen.env
+'
+
+# Test Case 1.2: Prompt overrides in --non-interactive mode
+assert_ok "prompt_yn_or_env handles yes/no/ask overrides in non-interactive mode" bash -c '
+  source /work/vps/lib/common.sh
+  NON_INTERACTIVE=1
+  ENABLE_ADMIN_USER=yes
+  LOCK_ROOT_SSH=no
+  ENABLE_FAIL2BAN=ask
+  prompt_yn_or_env ENABLE_ADMIN_USER "q1" >/dev/null &&
+  ! prompt_yn_or_env LOCK_ROOT_SSH "q2" >/dev/null &&
+  ! prompt_yn_or_env ENABLE_FAIL2BAN "q3" >/dev/null
+'
+
+# Test Case 1.3: Interactive retry-on-failure (retries on y, succeeds on 2nd attempt; never loops in non-interactive)
+assert_ok "run_with_retry retries interactively and succeeds on 2nd attempt" bash -c '
+  source /work/vps/lib/common.sh
+  FORCE_INTERACTIVE=1
+  DRY_RUN=0
+  attempts=0
+  flaky_fn() {
+    attempts=$((attempts + 1))
+    test "$attempts" -ge 2
+  }
+  run_with_retry "Flaky step" flaky_fn <<< "y" >/dev/null 2>&1 &&
+  test "$attempts" -eq 2
+'
+assert_ok "run_with_retry does not retry in --non-interactive mode" bash -c '
+  source /work/vps/lib/common.sh
+  NON_INTERACTIVE=1
+  FORCE_INTERACTIVE=0
+  DRY_RUN=0
+  attempts=0
+  always_fail() {
+    attempts=$((attempts + 1))
+    return 1
+  }
+  ! run_with_retry "Fail step" always_fail >/dev/null 2>&1 &&
+  test "$attempts" -eq 1
+'
+
+# ---------------------------------------------------------------------------
+# Suite F: Section 7.2 — Timezone & OS Fallback Verification
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite F: Section 7.2 (Timezone & OS Fallback) ==="
+OUT_F1="/tmp/out_f1.log"
+rm -f /tmp/tz_test.env
+cp /work/vps/.env.example /tmp/tz_test.env
+chmod 600 /tmp/tz_test.env
+VPS_TIMEZONE=America/Sao_Paulo ENV_FILE=/tmp/tz_test.env \
+  /work/vps/install.sh --phase 1.5 --only timezone --non-interactive >"$OUT_F1" 2>&1
+assert_ok "Timezone explicit America/Sao_Paulo exits 0" test "$?" -eq 0
+assert_grep "/etc/timezone set to America/Sao_Paulo" '^America/Sao_Paulo$' /etc/timezone
+assert_ok "/etc/localtime points to America/Sao_Paulo" bash -c 'readlink -f /etc/localtime | grep -q "America/Sao_Paulo$"'
+
+# Fallback logic when VPS_TIMEZONE is unset
+assert_ok "resolve_vps_timezone reads /etc/timezone then falls back to UTC" bash -c '
+  source /work/vps/lib/common.sh
+  unset VPS_TIMEZONE
+  printf "Europe/Berlin\n" > /tmp/mock_etc_tz
+  TIMEZONE_FILE=/tmp/mock_etc_tz LOCALTIME_FILE=/tmp/missing_localtime DRY_RUN=1
+  tz1="$(resolve_vps_timezone /tmp/nonexistent.env)"
+  unset VPS_TIMEZONE
+  TIMEZONE_FILE=/tmp/missing_etc_tz
+  tz2="$(resolve_vps_timezone /tmp/nonexistent.env)"
+  test "$tz1" = "Europe/Berlin" && test "$tz2" = "UTC"
+'
+
+# ---------------------------------------------------------------------------
+# Suite G: Section 7.3 — Phase 1.5 System Hardening Verification
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite G: Section 7.3 (Phase 1.5 Host Hardening) ==="
+# Test Case 3.2 (Guard): refuse PermitRootLogin no when admin user has no authorized_keys
+userdel -r deploy >/dev/null 2>&1 || true
+rm -f /etc/sudoers.d/90-vps-onboard-deploy /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+rm -f /root/.ssh/authorized_keys
+OUT_G_GUARD="/tmp/out_g_guard.log"
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes GITHUB_USER="" \
+  /work/vps/install.sh --phase 1.5 --only admin-user --non-interactive >"$OUT_G_GUARD" 2>&1
+assert_ok "Admin user deploy created" id -u deploy >/dev/null 2>&1
+assert_ok "Admin user deploy in sudo and docker groups" bash -c 'id -nG deploy | grep -qw sudo && id -nG deploy | grep -qw docker'
+assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
+assert_grep "Root SSH lock refused without valid admin key" 'Refusing to lock root SSH' "$OUT_G_GUARD"
+assert_ok "99-vps-onboard-root.conf was NOT created when keys empty" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+
+# Test Case 3.2 (Success): with valid key, root SSH lock succeeds and sshd -t passes
+mkdir -p /home/deploy/.ssh && chmod 700 /home/deploy/.ssh
+cat /tmp/test_id_ed25519_3.pub > /home/deploy/.ssh/authorized_keys
+chmod 600 /home/deploy/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+OUT_G_LOCK="/tmp/out_g_lock.log"
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
+  /work/vps/install.sh --phase 1.5 --only admin-user --non-interactive >"$OUT_G_LOCK" 2>&1
+assert_ok "99-vps-onboard-root.conf created" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "sshd -t passes after root lock" sshd -t
+assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
+
+# Test Case 3.3: Debian 13 unattended-upgrades
+OUT_G_UU="/tmp/out_g_uu.log"
+ENABLE_UNATTENDED_UPGRADES=yes UNATTENDED_AUTO_REBOOT=false \
+  /work/vps/install.sh --phase 1.5 --only unattended-upgrades --non-interactive >"$OUT_G_UU" 2>&1
+assert_ok "unattended-upgrades package installed" dpkg -s unattended-upgrades >/dev/null 2>&1
+assert_grep "52vps-onboard-security uses distro_codename-security" 'codename=\$\{distro_codename\}-security' /etc/apt/apt.conf.d/52vps-onboard-security
+
+# Test Case 3.4: Fail2ban configuration
+OUT_G_F2B="/tmp/out_g_f2b.log"
+ENABLE_FAIL2BAN=yes \
+  /work/vps/install.sh --phase 1.5 --only fail2ban --non-interactive >"$OUT_G_F2B" 2>&1
+assert_grep "sshd.local sets backend = systemd" '^backend = systemd$' /etc/fail2ban/jail.d/sshd.local
+assert_grep "sshd.local whitelists Tailscale CGNAT" '100\.64\.0\.0/10' /etc/fail2ban/jail.d/sshd.local
+assert_ok "fail2ban-client -t passes cleanly" fail2ban-client -t
+
+# ---------------------------------------------------------------------------
+# Suite H: Section 7.4 — Traefik Hardening & Compose Topology / Limits
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite H: Section 7.4 (Compose Topology & Resource Limits) ==="
+rm -rf /tmp/test_srv
+mkdir -p /tmp/test_srv/traefik/conf /tmp/test_srv/traefik/dynamic /tmp/test_srv/traefik/acme
+cat > /tmp/test_srv/traefik/conf/traefik.yml <<'EOF'
+# Base Traefik v3 static configuration (generated by Debian 13 VPS bootstrap)
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      httpChallenge:
+        entryPoint: web
+EOF
+: > /tmp/test_srv/traefik/.env
+chmod 600 /tmp/test_srv/traefik/.env
+
+ENABLE_TRAEFIK_HARDENING=yes \
+TRAEFIK_DIR=/tmp/test_srv/traefik \
+TRAEFIK_ENV_FILE=/tmp/test_srv/traefik/.env \
+TRAEFIK_ACME_MODE=dns01 \
+CF_DNS_API_TOKEN=test_cf_token \
+  /work/vps/install.sh --phase 2 --only traefik-hardening --non-interactive >/tmp/out_h_th.log 2>&1
+assert_grep "middlewares.yml defines tailscale-only" 'tailscale-only:' /tmp/test_srv/traefik/dynamic/middlewares.yml
+assert_grep "middlewares.yml defines sec-headers" 'sec-headers:' /tmp/test_srv/traefik/dynamic/middlewares.yml
+assert_ok "dns01 creates traefik.yml.bak backup" test -f /tmp/test_srv/traefik/conf/traefik.yml.bak
+assert_grep "dns01 injects cloudflare provider" 'provider: cloudflare' /tmp/test_srv/traefik/conf/traefik.yml
+
+# Test Case 4.3 (Negative): Pi-hole must abort when TAILSCALE_IP is unset/invalid
+OUT_H_PI_FAIL="/tmp/out_h_pihole_fail.log"
+SRV_ROOT=/tmp/test_srv ENABLE_PIHOLE=yes TAILSCALE_IP="" \
+  bash -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin /work/vps/install.sh --phase 3 --only pihole --non-interactive' >"$OUT_H_PI_FAIL" 2>&1
+RC_PI_FAIL=$?
+assert_ok "Pi-hole aborts (non-zero exit) when TAILSCALE_IP is unset" test "$RC_PI_FAIL" -ne 0
+assert_ok "Pi-hole did NOT write docker-compose.yml without valid Tailscale IP" test ! -f /tmp/test_srv/infra/pihole/docker-compose.yml
+
+# Deploy Phase 3 & Phase 4 compose blueprints with valid mock TAILSCALE_IP
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+TAILSCALE_IP=100.80.90.100 \
+ENABLE_POSTGRES=yes \
+ENABLE_REDIS=yes \
+ENABLE_PIHOLE=yes \
+ENABLE_PROMETHEUS=yes \
+PROMETHEUS_REMOTE_WRITE_ENABLED=no \
+PROMETHEUS_BIND_TAILSCALE_PORT=false \
+ENABLE_WINDMILL=yes \
+WINDMILL_PUBLIC_WEBHOOKS=true \
+ENABLE_JEV=yes \
+ENABLE_OPENBOT=yes \
+  /work/vps/install.sh --phase 3,4 --non-interactive >/tmp/out_h_p34.log 2>&1
+assert_ok "Phase 3 & 4 blueprint generation exits 0" test "$?" -eq 0
+
+# Test Case 4.1 - 4.6: YAML schema, zero public DB ports, strict Pi-hole binding, memswap math, OpenBot resource caps, Traefik labels
+assert_ok "Phase 3 & 4 YAML schema, ports, memswap math, resource caps, and Traefik labels pass" python3 - <<'PY'
+import os, re, sys, yaml
+
+srv = "/tmp/test_srv"
+stacks = [
+    f"{srv}/data/postgres",
+    f"{srv}/data/redis",
+    f"{srv}/infra/pihole",
+    f"{srv}/infra/prometheus",
+    f"{srv}/windmill",
+    f"{srv}/data/jev",
+    f"{srv}/openbot",
+]
+
+def load_env(path):
+    env = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+def subst(obj, env):
+    if isinstance(obj, dict):
+        return {k: subst(v, env) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [subst(v, env) for v in obj]
+    if isinstance(obj, str):
+        return re.sub(r"\$\{([A-Za-z0-9_]+)\}", lambda m: env.get(m.group(1), m.group(0)), obj)
+    return obj
+
+def to_mib(s):
+    s = str(s).strip().lower()
+    if s.endswith("g"):
+        return int(float(s[:-1]) * 1024 + 0.5)
+    if s.endswith("m"):
+        return int(float(s[:-1]) + 0.5)
+    raise ValueError(f"Unexpected mem unit: {s}")
+
+master_env = load_env(f"{srv}/infra/.env")
+
+compiled = {}
+for sdir in stacks:
+    cfile = f"{sdir}/docker-compose.yml"
+    efile = f"{sdir}/.env"
+    assert os.path.isfile(cfile), f"Missing {cfile}"
+    assert os.path.isfile(efile), f"Missing {efile}"
+    assert (os.stat(efile).st_mode & 0o777) == 0o600, f"{efile} is not chmod 600"
+    with open(cfile, "r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    env = {**master_env, **load_env(efile)}
+    compiled[sdir] = subst(raw, env)
+
+# 4.2 Zero public DB/JEV ports, zero Traefik labels, and no CPU caps on postgres & jev_embeddings
+for sdir, svc in [
+    (f"{srv}/data/postgres", "postgres"),
+    (f"{srv}/data/redis", "redis"),
+    (f"{srv}/data/jev", "jev_embeddings"),
+]:
+    sdef = compiled[sdir]["services"][svc]
+    assert "ports" not in sdef, f"{svc} must not define ports"
+    assert "labels" not in sdef, f"{svc} must not define Traefik labels"
+assert "cpus" not in compiled[f"{srv}/data/postgres"]["services"]["postgres"], "postgres must not define cpus cap"
+assert "cpus" not in compiled[f"{srv}/data/jev"]["services"]["jev_embeddings"], "jev_embeddings must not define cpus cap"
+
+# 4.3 Strict Pi-hole binding
+pi_ports = compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["ports"]
+assert "100.80.90.100:53:53/tcp" in pi_ports and "100.80.90.100:53:53/udp" in pi_ports, f"Bad pihole ports: {pi_ports}"
+
+# 4.4 Memory + swap ceiling math (mem_limit + SWAP_ADD == memswap_limit)
+expected_swap = {
+    "postgres": master_env.get("POSTGRES_SWAP_ADD", "512m"),
+    "redis": master_env.get("REDIS_SWAP_ADD", "128m"),
+    "pihole": master_env.get("PIHOLE_SWAP_ADD", "128m"),
+    "prometheus": master_env.get("PROMETHEUS_SWAP_ADD", "256m"),
+    "node_exporter": master_env.get("NODE_EXPORTER_SWAP_ADD", "64m"),
+    "cadvisor": master_env.get("CADVISOR_SWAP_ADD", "64m"),
+    "postgres_exporter": master_env.get("POSTGRES_EXPORTER_SWAP_ADD", "64m"),
+    "redis_exporter": master_env.get("REDIS_EXPORTER_SWAP_ADD", "64m"),
+    "windmill_server": master_env.get("WINDMILL_SERVER_SWAP_ADD", "512m"),
+    "windmill_worker": master_env.get("WINDMILL_WORKER_SWAP_ADD", "1024m"),
+    "windmill_lsp": master_env.get("WINDMILL_LSP_SWAP_ADD", "256m"),
+    "jev_embeddings": master_env.get("JEV_SWAP_ADD", "512m"),
+    "openbot": master_env.get("OPENBOT_SWAP_ADD", "2g"),
+}
+for sdir, doc in compiled.items():
+    for sname, sdef in doc["services"].items():
+        mem = to_mib(sdef["mem_limit"])
+        memswap = to_mib(sdef["memswap_limit"])
+        add = to_mib(expected_swap[sname])
+        assert memswap == mem + add, f"{sname}: {memswap} != {mem} + {add}"
+
+# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU) & JEV env wiring
+openbot_svcs = compiled[f"{srv}/openbot"]["services"]
+assert set(openbot_svcs.keys()) == {"openbot"}, f"Expected single openbot service, got {set(openbot_svcs.keys())}"
+assert to_mib(openbot_svcs["openbot"]["mem_limit"]) == 4096, "openbot must have 4 GB (4096 MiB) mem_limit"
+assert to_mib(openbot_svcs["openbot"]["memswap_limit"]) == 6144, "openbot must have 6 GB (6144 MiB) memswap_limit"
+assert "cpus" not in openbot_svcs["openbot"], "openbot must have uncapped CPU by default"
+assert f"{srv}/openbot/workspace:/workspace" in openbot_svcs["openbot"]["volumes"]
+ob_env = openbot_svcs["openbot"]["environment"]
+assert ob_env["EMBEDDINGS_URL"] == "http://jev_embeddings:8080/v1/embeddings"
+assert ob_env["EMBEDDINGS_MODEL"] == "jinaai/jina-embeddings-v2-base-code"
+assert str(ob_env["EMBEDDINGS_DIM"]) == "768"
+
+jev_env = compiled[f"{srv}/data/jev"]["services"]["jev_embeddings"]["environment"]
+assert str(jev_env["EMBEDDING_DIM"]) == "768"
+assert str(jev_env["PORT"]) == "8080"
+assert str(jev_env["OMP_NUM_THREADS"]) == "2"
+
+# 4.6 Traefik middleware isolation
+pi_labels = "\n".join(compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["labels"])
+assert "tailscale-only@file" in pi_labels
+wm_labels = "\n".join(compiled[f"{srv}/windmill"]["services"]["windmill_server"]["labels"])
+assert "windmill-admin.middlewares=tailscale-only@file,sec-headers@file" in wm_labels
+assert "windmill-webhooks.rule=" in wm_labels
+
+# 4.7 Prometheus + exporters topology, 60s scrape, 3d/2GB retention, zero public ports, no CPU caps, pg_monitor
+prom_svcs = compiled[f"{srv}/infra/prometheus"]["services"]
+assert set(prom_svcs.keys()) == {"prometheus", "node_exporter", "cadvisor", "postgres_exporter", "redis_exporter"}
+for sname, sdef in prom_svcs.items():
+    assert "ports" not in sdef, f"{sname} must not define ports when PROMETHEUS_BIND_TAILSCALE_PORT=false"
+    assert "cpus" not in sdef, f"{sname} must not define cpus limit"
+    assert "TZ" in sdef.get("environment", {}), f"{sname} must set TZ"
+prom_cmd = " ".join(prom_svcs["prometheus"]["command"])
+assert "--storage.tsdb.retention.time=3d" in prom_cmd
+assert "--storage.tsdb.retention.size=2GB" in prom_cmd
+assert "--storage.tsdb.wal-compression" in prom_cmd
+cadv_cmd = " ".join(prom_svcs["cadvisor"]["command"])
+assert "--housekeeping_interval=60s" in cadv_cmd
+with open(f"{srv}/infra/prometheus/prometheus.yml", "r", encoding="utf-8") as f:
+    prom_cfg = yaml.safe_load(f)
+assert prom_cfg["global"]["scrape_interval"] == "60s"
+assert prom_cfg["global"]["scrape_timeout"] == "15s"
+jobs = {j["job_name"] for j in prom_cfg["scrape_configs"]}
+assert {"prometheus", "node_exporter", "cadvisor", "postgres_exporter", "redis_exporter", "traefik"}.issubset(jobs)
+with open(f"{srv}/data/postgres/initdb/01-init-databases.sh", "r", encoding="utf-8") as f:
+    init_sql = f.read()
+assert "GRANT pg_monitor TO" in init_sql
+hybrid_path = f"{srv}/data/postgres/initdb/02-jev-hybrid-schema.sh"
+assert os.path.isfile(hybrid_path) and os.access(hybrid_path, os.X_OK), "02-jev-hybrid-schema.sh must exist and be executable"
+with open(hybrid_path, "r", encoding="utf-8") as f:
+    hybrid_sql = f.read()
+for token in [
+    "jev_memory_chunks",
+    "model_id TEXT NOT NULL",
+    "embedding_dim INTEGER NOT NULL",
+    "vector_dims(embedding) = embedding_dim",
+    "USING hnsw",
+    "to_tsvector",
+    "USING gin (content_tsv)",
+    "jsonb_path_ops",
+]:
+    assert token in hybrid_sql, f"Missing hybrid schema token: {token}"
+PY
+
+assert_ok "02-jev-hybrid-schema.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/02-jev-hybrid-schema.sh
+
+# Test Case 4.10: JEV .env swappability (zero hardcoded literals + custom overrides propagated)
+rm -rf /tmp/test_jev_swap
+SRV_ROOT=/tmp/test_jev_swap \
+ENV_FILE=/tmp/test_jev_swap/infra/.env \
+ENABLE_POSTGRES=yes \
+ENABLE_JEV=yes \
+ENABLE_OPENBOT=yes \
+JEV_IMAGE=ghcr.io/example/custom-embeddings:cpu-v2 \
+JEV_MODEL_ID=BAAI/bge-m3 \
+JEV_EMBEDDING_DIM=512 \
+JEV_PORT=9080 \
+JEV_THREADS=4 \
+JEV_MEM_LIMIT=768m \
+JEV_SWAP_ADD=256m \
+  /work/vps/install.sh --phase 3,4 --only postgres,jev,openbot --non-interactive >/tmp/out_h_jev_swap.log 2>&1
+assert_ok "JEV swappable override run exits 0" test "$?" -eq 0
+
+assert_ok "Test Case 4.10: JEV .env swappability & zero hardcoded literals pass" python3 - <<'PY'
+import os, re, yaml
+
+# 1. Verify zero hardcoded model/image/dim/port/limit literals in 02_jev_embeddings.sh and raw docker-compose.yml
+for path in [
+    "/work/vps/phases/phase4/02_jev_embeddings.sh",
+    "/tmp/test_jev_swap/data/jev/docker-compose.yml",
+]:
+    with open(path, "r", encoding="utf-8") as f:
+        src = f.read()
+    for forbidden in ["jina-embeddings", "text-embeddings-inference", "768", "8080", "1024m", "512m"]:
+        assert forbidden not in src, f"Hardcoded literal '{forbidden}' found in {path}"
+
+# 2. Verify custom overrides propagated into JEV, OpenBot, and Postgres compiled compose configs
+srv = "/tmp/test_jev_swap"
+def load_env(path):
+    env = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+def subst(obj, env):
+    if isinstance(obj, dict):
+        return {k: subst(v, env) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [subst(v, env) for v in obj]
+    if isinstance(obj, str):
+        return re.sub(r"\$\{([A-Za-z0-9_]+)\}", lambda m: env.get(m.group(1), m.group(0)), obj)
+    return obj
+
+def compile_stack(sdir):
+    with open(f"{sdir}/docker-compose.yml", "r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    return subst(raw, load_env(f"{sdir}/.env"))
+
+jev = compile_stack(f"{srv}/data/jev")["services"]["jev_embeddings"]
+assert jev["image"] == "ghcr.io/example/custom-embeddings:cpu-v2"
+assert jev["environment"]["MODEL_ID"] == "BAAI/bge-m3"
+assert str(jev["environment"]["EMBEDDING_DIM"]) == "512"
+assert str(jev["environment"]["PORT"]) == "9080"
+assert str(jev["environment"]["OMP_NUM_THREADS"]) == "4"
+assert jev["mem_limit"] == "768m"
+assert jev["memswap_limit"] == "1024m"
+assert "ports" not in jev and "labels" not in jev and "cpus" not in jev
+
+ob = compile_stack(f"{srv}/openbot")["services"]["openbot"]
+assert ob["environment"]["EMBEDDINGS_URL"] == "http://jev_embeddings:9080/v1/embeddings"
+assert ob["environment"]["EMBEDDINGS_MODEL"] == "BAAI/bge-m3"
+assert str(ob["environment"]["EMBEDDINGS_DIM"]) == "512"
+
+pg = compile_stack(f"{srv}/data/postgres")["services"]["postgres"]
+assert pg["environment"]["JEV_MODEL_ID"] == "BAAI/bge-m3"
+assert str(pg["environment"]["JEV_EMBEDDING_DIM"]) == "512"
+assert "ports" not in pg and "labels" not in pg and "cpus" not in pg
+PY
+
+# Test Case 4.8: Strict Tailscale 9090 binding guard for Prometheus
+rm -rf /tmp/test_prom_guard
+mkdir -p /tmp/test_prom_guard/infra
+cp /tmp/test_srv/infra/.env /tmp/test_prom_guard/infra/.env
+chmod 600 /tmp/test_prom_guard/infra/.env
+OUT_H_PROM_FAIL="/tmp/out_h_prom_fail.log"
+SRV_ROOT=/tmp/test_prom_guard ENV_FILE=/tmp/test_prom_guard/infra/.env \
+ENABLE_PROMETHEUS=yes PROMETHEUS_BIND_TAILSCALE_PORT=true PROMETHEUS_REMOTE_WRITE_ENABLED=no TAILSCALE_IP="" \
+  bash -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin /work/vps/install.sh --phase 3 --only prometheus --non-interactive' >"$OUT_H_PROM_FAIL" 2>&1
+RC_PROM_FAIL=$?
+assert_ok "Prometheus aborts (non-zero exit) when PROMETHEUS_BIND_TAILSCALE_PORT=true and TAILSCALE_IP is unset" test "$RC_PROM_FAIL" -ne 0
+assert_ok "Prometheus did NOT write docker-compose.yml without valid Tailscale IP" test ! -f /tmp/test_prom_guard/infra/prometheus/docker-compose.yml
+
+SRV_ROOT=/tmp/test_prom_guard ENV_FILE=/tmp/test_prom_guard/infra/.env \
+ENABLE_PROMETHEUS=yes PROMETHEUS_BIND_TAILSCALE_PORT=true PROMETHEUS_REMOTE_WRITE_ENABLED=no TAILSCALE_IP=100.80.90.100 \
+  /work/vps/install.sh --phase 3 --only prometheus --non-interactive >/tmp/out_h_prom_ok.log 2>&1
+assert_ok "Prometheus with valid TAILSCALE_IP=100.80.90.100 exits 0" test "$?" -eq 0
+assert_grep "Prometheus binds strictly to \${TAILSCALE_IP}:9090:9090" '\$\{TAILSCALE_IP\}:9090:9090' /tmp/test_prom_guard/infra/prometheus/docker-compose.yml
+assert_grep "Prometheus .env records TAILSCALE_IP=100.80.90.100" '^TAILSCALE_IP=100\.80\.90\.100$' /tmp/test_prom_guard/infra/prometheus/.env
+
+# Test Case 4.9: remote_write missing .env prompt fallback
+# 1) --non-interactive with PROMETHEUS_REMOTE_WRITE_ENABLED=yes and empty URL -> safely skips remote_write
+rm -rf /tmp/test_prom_rw
+mkdir -p /tmp/test_prom_rw/infra
+cp /tmp/test_srv/infra/.env /tmp/test_prom_rw/infra/.env
+chmod 600 /tmp/test_prom_rw/infra/.env
+SRV_ROOT=/tmp/test_prom_rw ENV_FILE=/tmp/test_prom_rw/infra/.env \
+ENABLE_PROMETHEUS=yes PROMETHEUS_REMOTE_WRITE_ENABLED=yes PROMETHEUS_REMOTE_WRITE_URL="" \
+  /work/vps/install.sh --phase 3 --only prometheus --non-interactive >/tmp/out_h_rw_nonint.log 2>&1
+assert_ok "remote_write with empty URL in --non-interactive exits 0" test "$?" -eq 0
+assert_not_grep "remote_write omitted from prometheus.yml when URL empty in non-interactive" '^remote_write:' /tmp/test_prom_rw/infra/prometheus/prometheus.yml
+
+# 2) --force-interactive with empty URL -> prompts user, persists URL to .env (chmod 600), writes remote_write:
+rm -rf /tmp/test_prom_rw/infra/prometheus
+printf 'http://100.99.88.77:9090/api/v1/write\nn\n' | \
+  SRV_ROOT=/tmp/test_prom_rw ENV_FILE=/tmp/test_prom_rw/infra/.env \
+  ENABLE_PROMETHEUS=yes PROMETHEUS_REMOTE_WRITE_ENABLED=yes PROMETHEUS_REMOTE_WRITE_URL="" \
+  /work/vps/install.sh --phase 3 --only prometheus --force-interactive >/tmp/out_h_rw_int.log 2>&1
+assert_ok "remote_write interactive prompt fallback exits 0" test "$?" -eq 0
+assert_grep "Interactive remote_write URL written to prometheus.yml" 'url: "http://100\.99\.88\.77:9090/api/v1/write"' /tmp/test_prom_rw/infra/prometheus/prometheus.yml
+assert_grep "Interactive remote_write URL persisted to .env" '^PROMETHEUS_REMOTE_WRITE_URL=http://100\.99\.88\.77:9090/api/v1/write$' /tmp/test_prom_rw/infra/.env
+assert_ok "Persisted .env remains chmod 600" test "$(stat -c '%a' /tmp/test_prom_rw/infra/.env)" = "600"
+
+# 3) Pre-configured URL + Basic Auth writes chmod 600 password file
+rm -rf /tmp/test_prom_rw/infra/prometheus
+SRV_ROOT=/tmp/test_prom_rw ENV_FILE=/tmp/test_prom_rw/infra/.env \
+ENABLE_PROMETHEUS=yes PROMETHEUS_REMOTE_WRITE_ENABLED=yes \
+PROMETHEUS_REMOTE_WRITE_URL="http://100.99.88.77:9090/api/v1/write" \
+PROMETHEUS_REMOTE_WRITE_USER="prom_vps" \
+PROMETHEUS_REMOTE_WRITE_PASSWORD="super_secret_rw_pass" \
+  /work/vps/install.sh --phase 3 --only prometheus --non-interactive >/tmp/out_h_rw_auth.log 2>&1
+assert_grep "remote_write basic_auth references password_file" 'password_file: /etc/prometheus/remote_write_password' /tmp/test_prom_rw/infra/prometheus/prometheus.yml
+assert_ok "remote_write_password created with chmod 600" test "$(stat -c '%a' /tmp/test_prom_rw/infra/prometheus/remote_write_password)" = "600"
+
+# ---------------------------------------------------------------------------
+# Suite I: Section 7.5 — Phase 5 Encrypted Backup & 8 GB Cap Guard
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite I: Section 7.5 (Phase 5 Restic Backup & 8 GB Cap Guard) ==="
+rm -rf /tmp/test_r2_repo /tmp/test_systemd_units /tmp/test_backup.log
+mkdir -p /tmp/test_r2_repo /tmp/test_systemd_units
+# Ensure sample excluded & included files exist under /tmp/test_srv
+mkdir -p /tmp/test_srv/openbot/workspace /tmp/test_srv/data/jev/models /tmp/test_srv/data/redis /tmp/test_srv/infra/prometheus/data
+echo "ephemeral-openbot" > /tmp/test_srv/openbot/workspace/code.txt
+echo "ephemeral-model" > /tmp/test_srv/data/jev/models/weights.bin
+echo "ephemeral-redis" > /tmp/test_srv/data/redis/dump.rdb
+echo "ephemeral-tsdb" > /tmp/test_srv/infra/prometheus/data/01DUMMYTSDB
+
+OUT_I_SETUP="/tmp/out_i_setup.log"
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+BACKUP_DIR=/tmp/test_srv/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_backup.log \
+SYSTEMD_UNIT_DIR=/tmp/test_systemd_units \
+RESTIC_REPOSITORY=/tmp/test_r2_repo \
+RESTIC_PASSWORD=test-restic-secret \
+R2_ACCOUNT_ID=mockacc \
+R2_BUCKET=mockbucket \
+R2_ACCESS_KEY_ID=mockkey \
+R2_SECRET_ACCESS_KEY=mocksecret \
+ENABLE_R2_BACKUP=yes \
+  /work/vps/install.sh --phase 5 --non-interactive >"$OUT_I_SETUP" 2>&1
+assert_ok "Phase 5 setup exits 0" test "$?" -eq 0
+assert_ok "run-backup.sh deployed and executable" test -x /tmp/test_srv/infra/backup/run-backup.sh
+assert_ok "restore-runbook.sh deployed and executable" test -x /tmp/test_srv/infra/backup/restore-runbook.sh
+assert_ok "vps-backup.service created" test -f /tmp/test_systemd_units/vps-backup.service
+assert_ok "vps-backup.timer created" test -f /tmp/test_systemd_units/vps-backup.timer
+
+# Mock docker exec postgres pg_dumpall for Test Case 5.1
+MOCK_BK_DOCKER="/tmp/mock_bk_docker"
+mkdir -p "$MOCK_BK_DOCKER"
+cat > "${MOCK_BK_DOCKER}/docker" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "ps" ]]; then
+  echo "postgres"
+  exit 0
+elif [[ "${1:-}" == "exec" && "${2:-}" == "postgres" ]]; then
+  echo "-- PostgreSQL mock dumpall"
+  echo "CREATE DATABASE windmill;"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${MOCK_BK_DOCKER}/docker"
+
+# Test Case 5.1 & 5.2: Run backup and verify pg_dumpall.sql included & excluded paths omitted
+PATH="${MOCK_BK_DOCKER}:${PATH}" \
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+BACKUP_LOG_FILE=/tmp/test_backup.log \
+RESTIC_REPOSITORY=/tmp/test_r2_repo \
+RESTIC_PASSWORD=test-restic-secret \
+  /tmp/test_srv/infra/backup/run-backup.sh >/tmp/out_i_run.log 2>&1
+RC_I_RUN=$?
+if [[ "$RC_I_RUN" -ne 0 ]]; then
+  echo "--- /tmp/out_i_run.log ---"
+  cat /tmp/out_i_run.log
+fi
+assert_ok "run-backup.sh executes encrypted snapshot cleanly" test "$RC_I_RUN" -eq 0
+
+RESTIC_LIST="/tmp/restic_files.log"
+RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  restic ls latest >"$RESTIC_LIST"
+assert_grep "Snapshot includes pg_dumpall.sql" '/tmp/vps-backup-staging/pg_dumpall\.sql$' "$RESTIC_LIST"
+assert_grep "Snapshot includes traefik middlewares.yml" '/tmp/test_srv/traefik/dynamic/middlewares\.yml$' "$RESTIC_LIST"
+assert_grep "Snapshot includes prometheus.yml" '/tmp/test_srv/infra/prometheus/prometheus\.yml$' "$RESTIC_LIST"
+assert_grep "Snapshot includes prometheus docker-compose.yml" '/tmp/test_srv/infra/prometheus/docker-compose\.yml$' "$RESTIC_LIST"
+assert_grep "Snapshot includes jev docker-compose.yml" '/tmp/test_srv/data/jev/docker-compose\.yml$' "$RESTIC_LIST"
+assert_grep "restore-runbook.sh restores jev docker-compose.yml" '/srv/data/jev/docker-compose\.yml' /tmp/test_srv/infra/backup/restore-runbook.sh
+assert_not_grep "Snapshot excludes /srv/openbot" '/tmp/test_srv/openbot/' "$RESTIC_LIST"
+assert_not_grep "Snapshot excludes /srv/data/jev/models" '/tmp/test_srv/data/jev/models/' "$RESTIC_LIST"
+assert_not_grep "Snapshot excludes /srv/data/redis" '/tmp/test_srv/data/redis/' "$RESTIC_LIST"
+assert_not_grep "Snapshot excludes /srv/infra/prometheus/data" '/tmp/test_srv/infra/prometheus/data/' "$RESTIC_LIST"
+
+# Test Case 5.3: 8 GB Free-Tier Quota Guard (> 8 GiB triggers emergency prune, logs CRITICAL, exits 1)
+MOCK_RESTIC_CAP="/tmp/mock_restic_cap"
+mkdir -p "$MOCK_RESTIC_CAP"
+: > /tmp/mock_restic_calls.log
+cat > "${MOCK_RESTIC_CAP}/restic" <<'EOF'
+#!/usr/bin/env bash
+echo "restic $*" >> /tmp/mock_restic_calls.log
+if [[ "${1:-}" == "stats" ]]; then
+  echo '{"total_size": 9663676416, "total_file_count": 42}'
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${MOCK_RESTIC_CAP}/restic"
+
+OUT_I_CAP="/tmp/out_i_cap.log"
+PATH="${MOCK_RESTIC_CAP}:${MOCK_BK_DOCKER}:${PATH}" \
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+BACKUP_LOG_FILE=/tmp/test_backup.log \
+RESTIC_REPOSITORY=/tmp/test_r2_repo \
+RESTIC_PASSWORD=test-restic-secret \
+R2_MAX_GB=8 \
+  /tmp/test_srv/infra/backup/run-backup.sh >"$OUT_I_CAP" 2>&1
+RC_CAP=$?
+if [[ "$RC_CAP" -ne 1 ]] || ! grep -q '\[CRITICAL\]' /tmp/test_backup.log 2>/dev/null; then
+  echo "--- /tmp/out_i_cap.log ---"
+  cat "$OUT_I_CAP"
+  echo "--- /tmp/mock_restic_calls.log ---"
+  cat /tmp/mock_restic_calls.log
+fi
+assert_ok "8 GB quota guard exits with code 1 when repo exceeds R2_MAX_GB" test "$RC_CAP" -eq 1
+assert_grep "8 GB quota guard logs CRITICAL alert" '\[CRITICAL\]' /tmp/test_backup.log
+assert_grep "8 GB quota guard triggers emergency prune (--keep-daily 3)" 'forget --keep-daily 3 --keep-weekly 1 --keep-monthly 1 --prune' /tmp/mock_restic_calls.log
+
+# ---------------------------------------------------------------------------
+# Suite J: Section 7.6 — Phase 6 Optional Agents CLI & Automated-Skip Verification
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite J: Section 7.6 (Phase 6 Agents CLI & Auto-Skip) ==="
+CLI_CALLS_LOG="/tmp/mock_cli_calls.log"
+: > "$CLI_CALLS_LOG"
+chmod 666 "$CLI_CALLS_LOG"
+rm -f /home/deploy/.local/bin/agy /home/deploy/.local/bin/claude /home/deploy/.local/bin/herdr /home/deploy/.local/bin/tokless /usr/local/bin/codex
+
+# Test Case 6.1a: --non-interactive auto-skips Phase 6 (ENABLE_AGENTS_CLI=ask)
+OUT_J_NONINT="/tmp/out_j_nonint.log"
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG}" \
+  /work/vps/install.sh --phase 6 --non-interactive >"$OUT_J_NONINT" 2>&1
+assert_ok "Phase 6 --non-interactive exits 0" test "$?" -eq 0
+assert_grep "Phase 6 --non-interactive skips optional Agents CLI" '\[SKIP\] Optional Agents CLI' "$OUT_J_NONINT"
+assert_ok "Phase 6 --non-interactive invoked zero installers" test ! -s "$CLI_CALLS_LOG"
+
+# Test Case 6.1b: --skip-agents-cli unconditionally skips even when ENABLE_AGENTS_CLI=yes
+OUT_J_SKIPFLAG="/tmp/out_j_skipflag.log"
+ENABLE_AGENTS_CLI=yes INSTALL_CLI_AGY=yes \
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG}" \
+  /work/vps/install.sh --phase 6 --skip-agents-cli --non-interactive >"$OUT_J_SKIPFLAG" 2>&1
+assert_ok "Phase 6 --skip-agents-cli exits 0" test "$?" -eq 0
+assert_grep "Phase 6 --skip-agents-cli logs explicit skip" 'skipped \(--skip-agents-cli\)' "$OUT_J_SKIPFLAG"
+assert_ok "Phase 6 --skip-agents-cli invoked zero installers" test ! -s "$CLI_CALLS_LOG"
+
+# Test Case 6.1c: ENABLE_AGENTS_CLI=no skips persistently even in interactive mode
+OUT_J_NO="/tmp/out_j_no.log"
+ENABLE_AGENTS_CLI=no \
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG}" \
+  /work/vps/install.sh --phase 6 --force-interactive >"$OUT_J_NO" 2>&1
+assert_ok "Phase 6 ENABLE_AGENTS_CLI=no exits 0" test "$?" -eq 0
+assert_ok "Phase 6 ENABLE_AGENTS_CLI=no invoked zero installers" test ! -s "$CLI_CALLS_LOG"
+
+# Test Case 6.2: Interactive per-tool select/skip (Agy=y, Codex=n, Claude=y, herdr=n, tokless=y)
+OUT_J_INT="/tmp/out_j_int.log"
+ENABLE_AGENTS_CLI=ask \
+INSTALL_CLI_AGY=ask \
+INSTALL_CLI_CODEX=ask \
+INSTALL_CLI_CLAUDE=ask \
+INSTALL_CLI_HERDR=ask \
+INSTALL_CLI_TOKLESS=ask \
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG} && mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho agy\n' > \$HOME/.local/bin/agy && chmod +x \$HOME/.local/bin/agy" \
+CLI_CODEX_INSTALL_CMD="echo codex >> ${CLI_CALLS_LOG} && printf '#!/bin/sh\necho codex\n' > /usr/local/bin/codex && chmod +x /usr/local/bin/codex" \
+CLI_CLAUDE_INSTALL_CMD="echo claude >> ${CLI_CALLS_LOG} && mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho claude\n' > \$HOME/.local/bin/claude && chmod +x \$HOME/.local/bin/claude" \
+CLI_HERDR_INSTALL_CMD="echo herdr >> ${CLI_CALLS_LOG} && mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho herdr\n' > \$HOME/.local/bin/herdr && chmod +x \$HOME/.local/bin/herdr" \
+CLI_TOKLESS_INSTALL_CMD="echo tokless >> ${CLI_CALLS_LOG} && mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho tokless\n' > \$HOME/.local/bin/tokless && chmod +x \$HOME/.local/bin/tokless" \
+  bash -c 'printf "y\ny\nn\ny\nn\ny\n" | /work/vps/install.sh --phase 6 --force-interactive' >"$OUT_J_INT" 2>&1
+assert_ok "Phase 6 interactive per-tool run exits 0" test "$?" -eq 0
+assert_ok "Agy installed for deploy user" test -x /home/deploy/.local/bin/agy
+assert_ok "Claude Code installed for deploy user" test -x /home/deploy/.local/bin/claude
+assert_ok "tokless installed for deploy user" test -x /home/deploy/.local/bin/tokless
+assert_ok "Codex skipped as requested" test ! -f /usr/local/bin/codex
+assert_ok "herdr skipped as requested" test ! -f /home/deploy/.local/bin/herdr
+assert_grep "deploy .bashrc exports ~/.local/bin on PATH" '\.local/bin' /home/deploy/.bashrc
+assert_ok "Exactly 3 selected installers ran" test "$(wc -l < "$CLI_CALLS_LOG")" -eq 3
+
+# Idempotent re-run: agy, claude, tokless log [OK] and are not re-installed
+OUT_J_RE="/tmp/out_j_re.log"
+ENABLE_AGENTS_CLI=ask \
+INSTALL_CLI_AGY=ask \
+INSTALL_CLI_CODEX=ask \
+INSTALL_CLI_CLAUDE=ask \
+INSTALL_CLI_HERDR=ask \
+INSTALL_CLI_TOKLESS=ask \
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG}" \
+CLI_CODEX_INSTALL_CMD="echo codex >> ${CLI_CALLS_LOG}" \
+CLI_CLAUDE_INSTALL_CMD="echo claude >> ${CLI_CALLS_LOG}" \
+CLI_HERDR_INSTALL_CMD="echo herdr >> ${CLI_CALLS_LOG}" \
+CLI_TOKLESS_INSTALL_CMD="echo tokless >> ${CLI_CALLS_LOG}" \
+  bash -c 'printf "y\nn\nn\n" | /work/vps/install.sh --phase 6 --force-interactive' >"$OUT_J_RE" 2>&1
+assert_grep "Re-run logs [OK] for already-installed Agy" '\[OK\] Agy \(Antigravity CLI\) \(agy\) — already installed\.' "$OUT_J_RE"
+assert_grep "Re-run logs [OK] for already-installed Claude Code" '\[OK\] Claude Code \(claude\) — already installed\.' "$OUT_J_RE"
+assert_grep "Re-run logs [OK] for already-installed tokless" '\[OK\] tokless \(tokless\) — already installed\.' "$OUT_J_RE"
+assert_ok "Re-run did not re-invoke already-installed installers" test "$(wc -l < "$CLI_CALLS_LOG")" -eq 3
 
 # ---------------------------------------------------------------------------
 # Final Summary

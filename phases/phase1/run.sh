@@ -14,6 +14,7 @@ source "${PHASE1_DIR}/04_disk_layout.sh"
 
 phase1_has_selected_modules() {
   should_run_module "1" "ssh" \
+    || should_run_module "admin-user" "admin" \
     || should_run_module "2" "network" \
     || should_run_module "3" "swap" \
     || should_run_module "4" "disk"
@@ -26,6 +27,8 @@ run_phase1() {
 
   if should_run_module "1" "ssh"; then
     run_block_ssh
+  elif should_run_module "admin-user" "admin"; then
+    run_block_admin_user
   fi
   if should_run_module "2" "network"; then
     run_block_network_firewall

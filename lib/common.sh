@@ -10,9 +10,13 @@ NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 FORCE_INTERACTIVE="${FORCE_INTERACTIVE:-0}"
 
 ENV_FILE="${ENV_FILE:-/srv/infra/.env}"
+VPS_REPO_ROOT="${VPS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+ENV_EXAMPLE_FILE="${ENV_EXAMPLE_FILE:-${VPS_REPO_ROOT}/.env.example}"
 FSTAB_FILE="${FSTAB_FILE:-/etc/fstab}"
 SYSCTL_SWAP_FILE="${SYSCTL_SWAP_FILE:-/etc/sysctl.d/99-vps-swap.conf}"
 DOCKER_DAEMON_JSON="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+TIMEZONE_FILE="${TIMEZONE_FILE:-/etc/timezone}"
+LOCALTIME_FILE="${LOCALTIME_FILE:-/etc/localtime}"
 
 COUNT_OK="${COUNT_OK:-0}"
 COUNT_SKIP="${COUNT_SKIP:-0}"
@@ -151,9 +155,31 @@ prompt_choice() {
   printf '%s\n' "$choice"
 }
 
+# run_with_retry "<label>" <cmd> [args...]
+# Executes <cmd> [args...]. On failure in interactive mode (and not dry-run),
+# prompts the user to retry instead of immediately skipping, so typos or transient
+# errors can be fixed in-place. In non-interactive/dry-run/EOF/No, returns 1 cleanly.
+run_with_retry() {
+  local label="$1"
+  shift
+
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    if [[ "$DRY_RUN" == "1" ]] || ! is_interactive; then
+      return 1
+    fi
+    if ! prompt_yes_no "${label} failed. Retry?" "Skip to continue with the remaining steps."; then
+      return 1
+    fi
+    log_run "Retrying: ${label}"
+  done
+}
+
 # run_check_or_prompt "<label>" "<check_fn>" "<status_fn>" "<prompt_msg>" "<skip_reason>" "<apply_fn>"
 # Checks state first; if already valid -> [OK] & skip.
-# Otherwise displays status (if status_fn != "-" and non-empty), prompts [y/N], and applies.
+# Otherwise displays status (if status_fn != "-" and non-empty), prompts [y/N], and applies (with interactive retry).
 # Never aborts the script on failure; increments counters accurately.
 run_check_or_prompt() {
   local label="$1"
@@ -180,7 +206,7 @@ run_check_or_prompt() {
   fi
 
   log_run "$label"
-  if "$apply_fn"; then
+  if run_with_retry "$label" "$apply_fn"; then
     log_ok "$label — applied."
     COUNT_RUN=$((COUNT_RUN + 1))
   else
@@ -263,9 +289,38 @@ ensure_fstab_entry() {
   log_ok "Added fstab entry: $full_line"
 }
 
+# generate_secret_hex24
+# Generates a 48-character cryptographic hex secret without external dependencies if openssl is missing.
+generate_secret_hex24() {
+  if cmd_exists openssl; then
+    openssl rand -hex 24
+    return $?
+  fi
+  if cmd_exists python3; then
+    python3 -c 'import secrets; print(secrets.token_hex(24))'
+    return $?
+  fi
+  od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+  printf '\n'
+}
+
+# _replace_change_me_placeholders <line>
+# Replaces any CHANGE_ME_[A-Za-z0-9_]+ token on a line with a fresh random hex secret.
+_replace_change_me_placeholders() {
+  local line="$1"
+  while [[ "$line" =~ (CHANGE_ME_[A-Za-z0-9_]+) ]]; do
+    local token="${BASH_REMATCH[1]}"
+    local secret=""
+    secret="$(generate_secret_hex24)"
+    line="${line/"$token"/"$secret"}"
+  done
+  printf '%s' "$line"
+}
+
 # ensure_env_file [path]
-# Creates $ENV_FILE (default) with chmod 600 ONLY if it does not already exist.
-# Never embeds real secrets or overwrites existing files.
+# On initial run, copies .env.example to $target (chmod 600), replacing CHANGE_ME_* tokens.
+# On subsequent runs, appends keys present in .env.example that are missing from $target.
+# Never overwrites existing values or embeds real secrets in Git.
 ensure_env_file() {
   local target="${1:-$ENV_FILE}"
   local parent_dir
@@ -279,6 +334,28 @@ ensure_env_file() {
     else
       log_ok "Env file $target already exists (chmod ${perms:-600}) — leaving untouched."
     fi
+
+    if [[ "$DRY_RUN" != "1" && -f "$ENV_EXAMPLE_FILE" ]]; then
+      local appended=0
+      local raw_line="" line="" key=""
+      while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        line="${raw_line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+        key="${BASH_REMATCH[1]}"
+        if ! grep -Eq "^[[:space:]]*${key}=" "$target"; then
+          local out_line=""
+          out_line="$(_replace_change_me_placeholders "$line")"
+          if [[ "$appended" -eq 0 ]]; then
+            printf '\n# Appended from .env.example\n' >> "$target"
+          fi
+          printf '%s\n' "$out_line" >> "$target"
+          appended=$((appended + 1))
+        fi
+      done < "$ENV_EXAMPLE_FILE"
+      if [[ "$appended" -gt 0 ]]; then
+        log_info "Appended ${appended} missing key(s) from .env.example into $target."
+      fi
+    fi
     return 0
   fi
 
@@ -288,7 +365,19 @@ ensure_env_file() {
   fi
 
   mkdir -p "$parent_dir"
-  cat > "$target" <<'EOF'
+  if [[ -f "$ENV_EXAMPLE_FILE" ]]; then
+    local tmp_env=""
+    tmp_env="$(mktemp "${parent_dir}/.env.tmp.XXXXXX")" || return 1
+    chmod 600 "$tmp_env" || { rm -f "$tmp_env"; return 1; }
+    local raw_line="" line="" out_line=""
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+      line="${raw_line%$'\r'}"
+      out_line="$(_replace_change_me_placeholders "$line")"
+      printf '%s\n' "$out_line" >> "$tmp_env"
+    done < "$ENV_EXAMPLE_FILE"
+    mv "$tmp_env" "$target" || { rm -f "$tmp_env"; return 1; }
+  else
+    cat > "$target" <<'EOF'
 # Shared environment variables for Debian 13 VPS infrastructure.
 # Populate these values before starting services. Keep permissions at 600.
 
@@ -303,8 +392,120 @@ TAILSCALE_AUTHKEY=
 POSTGRES_PASSWORD=
 WINDMILL_SECRET=
 EOF
+  fi
   chmod 600 "$target"
-  log_ok "Created empty env template at $target (chmod 600)."
+  log_ok "Created env file at $target (chmod 600)."
+}
+
+# _parse_env_value <raw_val>
+# Extracts literal value from quoted or unquoted .env assignment without shell evaluation.
+_parse_env_value() {
+  local raw="$1"
+  # Trim leading whitespace
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+
+  if [[ -z "$raw" ]]; then
+    printf ''
+    return 0
+  fi
+
+  local first_char="${raw:0:1}"
+  if [[ "$first_char" == '"' || "$first_char" == "'" ]]; then
+    local rest="${raw:1}"
+    local val=""
+    local i=0
+    local len="${#rest}"
+    local ch=""
+    while (( i < len )); do
+      ch="${rest:$i:1}"
+      if [[ "$ch" == "$first_char" ]]; then
+        break
+      fi
+      val+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$val"
+    return 0
+  fi
+
+  # Unquoted: strip inline comment (# preceded by whitespace or at start) and trim trailing whitespace
+  if [[ "$raw" == \#* ]]; then
+    printf ''
+    return 0
+  fi
+  raw="${raw%%[[:space:]]#*}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  printf '%s' "$raw"
+}
+
+# load_env_file [path]
+# Safely parses key=value pairs line-by-line without `source` or `eval`.
+# Exports variables only if not already defined in the caller shell.
+load_env_file() {
+  local file="${1:-$ENV_FILE}"
+  [[ -f "$file" ]] || return 0
+
+  local raw_line="" line="" key="" raw_val="" val=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="${raw_line%$'\r'}"
+    # Trim leading whitespace
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+
+    if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      raw_val="${BASH_REMATCH[2]}"
+      val="$(_parse_env_value "$raw_val")"
+      if [[ -z "${!key+x}" ]]; then
+        printf -v "$key" '%s' "$val"
+        export "$key"
+      fi
+    fi
+  done < "$file"
+  return 0
+}
+
+# set_env_var <key> <value> [path]
+# Safely updates an existing KEY=... line or appends KEY=VALUE to [path].
+set_env_var() {
+  local key="$1"
+  local value="$2"
+  local file="${3:-$ENV_FILE}"
+
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  local parent_dir
+  parent_dir="$(dirname "$file")"
+  mkdir -p "$parent_dir" || return 1
+
+  local formatted="$value"
+  if [[ "$value" =~ [[:space:]#] ]]; then
+    formatted="\"${value}\""
+  fi
+
+  local tmp_file=""
+  tmp_file="$(mktemp "${parent_dir}/.env.set.XXXXXX")" || return 1
+  chmod 600 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+
+  local replaced=0
+  if [[ -f "$file" ]]; then
+    local raw_line="" line=""
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+      line="${raw_line%$'\r'}"
+      if [[ "$replaced" -eq 0 && "$line" =~ ^[[:space:]]*${key}= ]]; then
+        printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
+        replaced=1
+      else
+        printf '%s\n' "$line" >> "$tmp_file"
+      fi
+    done < "$file"
+  fi
+
+  if [[ "$replaced" -eq 0 ]]; then
+    printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
+  fi
+
+  mv "$tmp_file" "$file" || { rm -f "$tmp_file"; return 1; }
+  chmod 600 "$file"
 }
 
 # load_env_var <key> [path]
@@ -318,11 +519,275 @@ load_env_var() {
   line="$(grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 || true)"
   [[ -n "$line" ]] || return 1
 
-  local val="${line#*=}"
-  # Trim surrounding single or double quotes if present
-  val="${val#\"}"
-  val="${val%\"}"
-  val="${val#\'}"
-  val="${val%\'}"
-  printf '%s' "$val"
+  local raw_val="${line#*=}"
+  _parse_env_value "$raw_val"
+}
+
+# require_env_vars <key1> [key2 ...]
+# Resolves each variable from caller env, $ENV_FILE, or $ENV_EXAMPLE_FILE.
+# Fails cleanly if any variable is missing/empty, avoiding hardcoded defaults in module scripts.
+require_env_vars() {
+  local key="" val=""
+  for key in "$@"; do
+    val="${!key:-}"
+    if [[ -z "$val" && -f "${ENV_FILE:-}" ]]; then
+      val="$(load_env_var "$key" "$ENV_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -z "$val" && -f "${ENV_EXAMPLE_FILE:-}" ]]; then
+      val="$(load_env_var "$key" "$ENV_EXAMPLE_FILE" 2>/dev/null || true)"
+    fi
+    if [[ -z "$val" ]]; then
+      log_err "Required configuration variable '${key}' is not set in environment, ${ENV_FILE:-/srv/infra/.env}, or ${ENV_EXAMPLE_FILE:-.env.example}."
+      return 1
+    fi
+    printf -v "$key" '%s' "$val"
+    export "$key"
+  done
+  return 0
+}
+
+# prompt_yn_or_env <var_name> <question> [skip_reason]
+# Evaluates ${!var_name}: yes|true|1 -> 0, no|false|0 -> 1, ask|empty -> prompt_yes_no.
+prompt_yn_or_env() {
+  local var_name="$1"
+  local question="$2"
+  local skip_reason="${3:-}"
+  local raw_val="${!var_name:-}"
+  local val="${raw_val,,}"
+
+  case "$val" in
+    yes|y|true|1)
+      if [[ "$DRY_RUN" == "1" ]]; then
+        log_skip "[dry-run] Would auto-accept (${var_name}=${raw_val}): $question"
+        return 1
+      fi
+      log_info "${var_name}=${raw_val} — proceeding without prompt."
+      return 0
+      ;;
+    no|n|false|0)
+      log_skip "${var_name}=${raw_val} — skipped: $question"
+      return 1
+      ;;
+    ask|"")
+      prompt_yes_no "$question" "$skip_reason"
+      return $?
+      ;;
+    *)
+      log_warn "Invalid boolean override ${var_name}='${raw_val}'; falling back to prompt."
+      prompt_yes_no "$question" "$skip_reason"
+      return $?
+      ;;
+  esac
+}
+
+# prompt_value_or_env <var_name> <prompt_text> [default_val]
+# Returns ${!var_name} if set and != ask; otherwise prompts interactively or returns default_val.
+prompt_value_or_env() {
+  local var_name="$1"
+  local prompt_text="$2"
+  local default_val="${3:-}"
+  local raw_val="${!var_name:-}"
+
+  if [[ -n "$raw_val" && "${raw_val,,}" != "ask" ]]; then
+    printf '%s\n' "$raw_val"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]] || ! is_interactive; then
+    printf '%s\n' "$default_val"
+    return 0
+  fi
+
+  local input=""
+  if [[ -n "$default_val" ]]; then
+    printf '%s [%s]: ' "$prompt_text" "$default_val" >&2
+  else
+    printf '%s: ' "$prompt_text" >&2
+  fi
+  if ! IFS= read -r input; then
+    printf '\n' >&2
+    printf '%s\n' "$default_val"
+    return 0
+  fi
+  printf '%s\n' "${input:-$default_val}"
+}
+
+# prompt_secret_or_env <var_name> <prompt_text> [default_val]
+# Like prompt_value_or_env, but masks input with `read -rs` when stdin is a TTY.
+prompt_secret_or_env() {
+  local var_name="$1"
+  local prompt_text="$2"
+  local default_val="${3:-}"
+  local raw_val="${!var_name:-}"
+
+  if [[ -n "$raw_val" && "${raw_val,,}" != "ask" ]]; then
+    printf '%s\n' "$raw_val"
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]] || ! is_interactive; then
+    printf '%s\n' "$default_val"
+    return 0
+  fi
+
+  local input=""
+  printf '%s: ' "$prompt_text" >&2
+  if [[ -t 0 ]]; then
+    if ! IFS= read -rs input; then
+      printf '\n' >&2
+      printf '%s\n' "$default_val"
+      return 0
+    fi
+    printf '\n' >&2
+  else
+    if ! IFS= read -r input; then
+      printf '\n' >&2
+      printf '%s\n' "$default_val"
+      return 0
+    fi
+  fi
+  printf '%s\n' "${input:-$default_val}"
+}
+
+# is_valid_tailscale_cgnat_ip <ip>
+# Validates IPv4 address strictly against RFC 6598 Tailscale CGNAT (100.64.0.0/10).
+is_valid_tailscale_cgnat_ip() {
+  local ip="$1"
+  if [[ "$ip" =~ ^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    local o3="${BASH_REMATCH[2]}"
+    local o4="${BASH_REMATCH[3]}"
+    (( o3 <= 255 && o4 <= 255 ))
+    return $?
+  fi
+  return 1
+}
+
+# resolve_tailscale_ip
+# Resolves TAILSCALE_IP from env or `tailscale ip -4` and validates it against 100.64.0.0/10.
+resolve_tailscale_ip() {
+  local ip="${TAILSCALE_IP:-}"
+  if [[ -z "$ip" ]] && cmd_exists tailscale; then
+    ip="$(tailscale ip -4 2>/dev/null | head -n 1 || true)"
+  fi
+  ip="${ip#"${ip%%[![:space:]]*}"}"
+  ip="${ip%"${ip##*[![:space:]]}"}"
+  if is_valid_tailscale_cgnat_ip "$ip"; then
+    printf '%s\n' "$ip"
+    return 0
+  fi
+  return 1
+}
+
+# run_check_or_prompt_env <var_name> <label> <check_fn> <status_fn> <prompt_msg> <skip_reason> <apply_fn>
+# Same as run_check_or_prompt, but honors yes|no|ask overrides from <var_name>.
+run_check_or_prompt_env() {
+  local var_name="$1"
+  local label="$2"
+  local check_fn="$3"
+  local status_fn="$4"
+  local prompt_msg="$5"
+  local skip_reason="$6"
+  local apply_fn="$7"
+
+  if "$check_fn"; then
+    log_ok "$label — already configured."
+    COUNT_OK=$((COUNT_OK + 1))
+    return 0
+  fi
+
+  if [[ -n "$status_fn" && "$status_fn" != "-" ]]; then
+    "$status_fn"
+  fi
+
+  if ! prompt_yn_or_env "$var_name" "$prompt_msg" "$skip_reason"; then
+    log_skip "$label"
+    COUNT_SKIP=$((COUNT_SKIP + 1))
+    return 0
+  fi
+
+  log_run "$label"
+  if run_with_retry "$label" "$apply_fn"; then
+    log_ok "$label — applied."
+    COUNT_RUN=$((COUNT_RUN + 1))
+  else
+    log_warn "$label — failed (continuing)."
+    COUNT_WARN=$((COUNT_WARN + 1))
+  fi
+  return 0
+}
+
+# resolve_vps_timezone [env_file]
+# Resolves VPS_TIMEZONE from env -> timedatectl -> /etc/timezone -> /etc/localtime -> UTC.
+# Exports VPS_TIMEZONE and persists it back to [env_file] when present.
+resolve_vps_timezone() {
+  local target_env="${1:-$ENV_FILE}"
+  local tz="${VPS_TIMEZONE:-}"
+
+  if [[ -z "$tz" ]] && cmd_exists timedatectl; then
+    local td_tz=""
+    td_tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
+    td_tz="${td_tz#"${td_tz%%[![:space:]]*}"}"
+    td_tz="${td_tz%"${td_tz##*[![:space:]]}"}"
+    if [[ -n "$td_tz" && "$td_tz" != "n/a" ]]; then
+      tz="$td_tz"
+    fi
+  fi
+
+  if [[ -z "$tz" && -f "$TIMEZONE_FILE" ]]; then
+    local etc_tz=""
+    etc_tz="$(awk 'NF {print $1; exit}' "$TIMEZONE_FILE" 2>/dev/null || true)"
+    if [[ -n "$etc_tz" ]]; then
+      tz="$etc_tz"
+    fi
+  fi
+
+  if [[ -z "$tz" && -e "$LOCALTIME_FILE" ]]; then
+    local link_target=""
+    link_target="$(readlink -f "$LOCALTIME_FILE" 2>/dev/null || true)"
+    if [[ "$link_target" == */zoneinfo/* ]]; then
+      tz="${link_target##*/zoneinfo/}"
+    fi
+  fi
+
+  if [[ -z "$tz" ]]; then
+    tz="UTC"
+  fi
+
+  export VPS_TIMEZONE="$tz"
+  if [[ "$DRY_RUN" != "1" && -f "$target_env" ]]; then
+    set_env_var "VPS_TIMEZONE" "$tz" "$target_env" || true
+  fi
+  printf '%s\n' "$tz"
+}
+
+# _mem_to_mib <human_mem_string>
+# Normalizes strings like 256m, 1.5g, 1536m, 2g into integer MiB.
+_mem_to_mib() {
+  local raw="$1"
+  local lower="${raw,,}"
+  lower="${lower//[[:space:]]/}"
+  [[ -n "$lower" ]] || return 1
+
+  if [[ "$lower" =~ ^([0-9]+([.][0-9]+)?)(g|gb|gib)$ ]]; then
+    awk -v n="${BASH_REMATCH[1]}" 'BEGIN { printf "%d\n", int(n * 1024 + 0.5) }'
+    return 0
+  elif [[ "$lower" =~ ^([0-9]+([.][0-9]+)?)(m|mb|mib)?$ ]]; then
+    awk -v n="${BASH_REMATCH[1]}" 'BEGIN { printf "%d\n", int(n + 0.5) }'
+    return 0
+  elif [[ "$lower" =~ ^([0-9]+([.][0-9]+)?)(k|kb|kib)$ ]]; then
+    awk -v n="${BASH_REMATCH[1]}" 'BEGIN { printf "%d\n", int(n / 1024 + 0.5) }'
+    return 0
+  fi
+  return 1
+}
+
+# calc_memswap_limit <mem_limit> <swap_add>
+# Computes memswap_limit = mem_mib + swap_add_mib and returns e.g. "1280m".
+calc_memswap_limit() {
+  local mem_str="$1"
+  local swap_str="${2:-0m}"
+  local mem_mib="" swap_mib=""
+  mem_mib="$(_mem_to_mib "$mem_str")" || return 1
+  swap_mib="$(_mem_to_mib "$swap_str")" || return 1
+  printf '%sm\n' $((mem_mib + swap_mib))
 }
