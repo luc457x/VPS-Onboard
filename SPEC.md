@@ -243,7 +243,10 @@ JEV_MEM_LIMIT=1024m
 JEV_SWAP_ADD=512m
 
 ENABLE_OPENBOT=ask                      # yes | no | ask
-OPENBOT_IMAGE=openbot:latest
+OPENBOT_IMAGE=ghcr.io/nightly-labs/openbot:latest
+OPENBOT_SECCOMP_URL=https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json
+OPENBOT_SHM_SIZE=1g
+OPENBOT_STOP_GRACE_PERIOD=60s
 OPENBOT_GIT_NAME=openbot
 OPENBOT_GIT_EMAIL=openbot@users.noreply.github.com
 OPENBOT_MEM_LIMIT=4g
@@ -512,10 +515,12 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **3\. `03_openbot.sh` (`/srv/openbot`)**
 
-* Mounts dedicated Phase 1 disk partition `/srv/openbot/workspace` into container path `/workspace`.  
+* Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`.  
+* Mounts named volume `openbot-data:/data` for persistent OpenBot state alongside the dedicated Phase 1 disk partition `/srv/openbot/workspace` into container path `/workspace`.  
 * Resource Governance:  
   * **`openbot`:** Single container capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
 * Inter-service Integration: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`), Redis (`/1`), and the `.env`-configured JEV endpoint (`http://jev_embeddings:${JEV_PORT}/v1/embeddings` with `EMBEDDINGS_MODEL=${JEV_MODEL_ID}` and `EMBEDDINGS_DIM=${JEV_EMBEDDING_DIM}`).
+* Post-start Authentication: Offers to run `docker exec -it openbot openbot login` interactively (or prints the command in non-interactive runs).
 
 ## **Phase 6: Optional Interactive Agents CLI & Developer Tools (`phases/phase6/01_agents_cli.sh`)**
 
@@ -759,6 +764,11 @@ services:
     image: ${OPENBOT_IMAGE}
     container_name: openbot
     restart: unless-stopped
+    security_opt:
+      - seccomp=/srv/openbot/seccomp.json
+      - no-new-privileges:true
+    shm_size: ${OPENBOT_SHM_SIZE}
+    stop_grace_period: ${OPENBOT_STOP_GRACE_PERIOD}
     environment:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${APP_DB_USER}:${APP_DB_PASSWORD}@postgres:5432/${APP_DB_NAME}?sslmode=disable
@@ -769,11 +779,15 @@ services:
       GIT_AUTHOR_NAME: ${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: ${OPENBOT_GIT_EMAIL}
     volumes:
+      - openbot-data:/data
       - /srv/openbot/workspace:/workspace
     networks:
       - internal-net
     mem_limit: ${OPENBOT_MEM_LIMIT}
     memswap_limit: ${OPENBOT_MEMSWAP_LIMIT}
+
+volumes:
+  openbot-data:
 
 networks:
   internal-net:

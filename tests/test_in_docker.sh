@@ -851,6 +851,7 @@ assert_ok "Pi-hole aborts (non-zero exit) when TAILSCALE_IP is unset" test "$RC_
 assert_ok "Pi-hole did NOT write docker-compose.yml without valid Tailscale IP" test ! -f /tmp/test_srv/infra/pihole/docker-compose.yml
 
 # Deploy Phase 3 & Phase 4 compose blueprints with valid mock TAILSCALE_IP
+printf '{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}\n' > /tmp/mock_openbot_seccomp.json
 SRV_ROOT=/tmp/test_srv \
 ENV_FILE=/tmp/test_srv/infra/.env \
 TAILSCALE_IP=100.80.90.100 \
@@ -864,12 +865,13 @@ ENABLE_WINDMILL=yes \
 WINDMILL_PUBLIC_WEBHOOKS=true \
 ENABLE_JEV=yes \
 ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 3,4 --non-interactive >/tmp/out_h_p34.log 2>&1
 assert_ok "Phase 3 & 4 blueprint generation exits 0" test "$?" -eq 0
 
 # Test Case 4.1 - 4.6: YAML schema, zero public DB ports, strict Pi-hole binding, memswap math, OpenBot resource caps, Traefik labels
 assert_ok "Phase 3 & 4 YAML schema, ports, memswap math, resource caps, and Traefik labels pass" python3 - <<'PY'
-import os, re, sys, yaml
+import json, os, re, sys, yaml
 
 srv = "/tmp/test_srv"
 stacks = [
@@ -963,14 +965,27 @@ for sdir, doc in compiled.items():
         add = to_mib(expected_swap[sname])
         assert memswap == mem + add, f"{sname}: {memswap} != {mem} + {add}"
 
-# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU) & JEV env wiring
-openbot_svcs = compiled[f"{srv}/openbot"]["services"]
+# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU), security_opt/seccomp, shm_size, stop_grace_period & JEV env wiring
+openbot_doc = compiled[f"{srv}/openbot"]
+openbot_svcs = openbot_doc["services"]
 assert set(openbot_svcs.keys()) == {"openbot"}, f"Expected single openbot service, got {set(openbot_svcs.keys())}"
-assert to_mib(openbot_svcs["openbot"]["mem_limit"]) == 4096, "openbot must have 4 GB (4096 MiB) mem_limit"
-assert to_mib(openbot_svcs["openbot"]["memswap_limit"]) == 6144, "openbot must have 6 GB (6144 MiB) memswap_limit"
-assert "cpus" not in openbot_svcs["openbot"], "openbot must have uncapped CPU by default"
-assert f"{srv}/openbot/workspace:/workspace" in openbot_svcs["openbot"]["volumes"]
-ob_env = openbot_svcs["openbot"]["environment"]
+ob_svc = openbot_svcs["openbot"]
+assert ob_svc["image"] == "ghcr.io/nightly-labs/openbot:latest", f"Unexpected openbot image: {ob_svc['image']}"
+seccomp_path = f"{srv}/openbot/seccomp.json"
+assert os.path.isfile(seccomp_path), f"Missing {seccomp_path}"
+with open(seccomp_path, "r", encoding="utf-8") as f:
+    assert isinstance(json.load(f), dict), "seccomp.json must be a valid JSON object"
+assert f"seccomp={seccomp_path}" in ob_svc.get("security_opt", []), f"Missing seccomp security_opt: {ob_svc.get('security_opt')}"
+assert "no-new-privileges:true" in ob_svc.get("security_opt", []), f"Missing no-new-privileges: {ob_svc.get('security_opt')}"
+assert ob_svc.get("shm_size") == "1g", f"Unexpected openbot shm_size: {ob_svc.get('shm_size')}"
+assert ob_svc.get("stop_grace_period") == "60s", f"Unexpected openbot stop_grace_period: {ob_svc.get('stop_grace_period')}"
+assert to_mib(ob_svc["mem_limit"]) == 4096, "openbot must have 4 GB (4096 MiB) mem_limit"
+assert to_mib(ob_svc["memswap_limit"]) == 6144, "openbot must have 6 GB (6144 MiB) memswap_limit"
+assert "cpus" not in ob_svc, "openbot must have uncapped CPU by default"
+assert "openbot-data:/data" in ob_svc["volumes"], f"Missing openbot-data:/data volume: {ob_svc['volumes']}"
+assert f"{srv}/openbot/workspace:/workspace" in ob_svc["volumes"]
+assert "openbot-data" in openbot_doc.get("volumes", {}), "Top-level volumes must declare openbot-data"
+ob_env = ob_svc["environment"]
 assert ob_env["EMBEDDINGS_URL"] == "http://jev_embeddings:8080/v1/embeddings"
 assert ob_env["EMBEDDINGS_MODEL"] == "jinaai/jina-embeddings-v2-base-code"
 assert str(ob_env["EMBEDDINGS_DIM"]) == "768"
@@ -1028,6 +1043,23 @@ PY
 
 assert_ok "02-jev-hybrid-schema.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/02-jev-hybrid-schema.sh
 
+# Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to ghcr.io/nightly-labs/openbot:latest
+rm -rf /tmp/test_openbot_migrate
+mkdir -p /tmp/test_openbot_migrate/infra /tmp/test_openbot_migrate/openbot
+cp /tmp/test_srv/infra/.env /tmp/test_openbot_migrate/infra/.env
+sed -i 's|^OPENBOT_IMAGE=.*|OPENBOT_IMAGE=openbot:latest|' /tmp/test_openbot_migrate/infra/.env
+chmod 600 /tmp/test_openbot_migrate/infra/.env
+printf 'OPENBOT_IMAGE=openbot:latest\n' > /tmp/test_openbot_migrate/openbot/.env
+chmod 600 /tmp/test_openbot_migrate/openbot/.env
+SRV_ROOT=/tmp/test_openbot_migrate \
+ENV_FILE=/tmp/test_openbot_migrate/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >/tmp/out_h_ob_migrate.log 2>&1
+assert_ok "Legacy OPENBOT_IMAGE=openbot:latest migration exits 0" test "$?" -eq 0
+assert_grep "Legacy migration updates master .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/infra/.env
+assert_grep "Legacy migration updates service .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/openbot/.env
+
 # Test Case 4.10: JEV .env swappability (zero hardcoded literals + custom overrides propagated)
 rm -rf /tmp/test_jev_swap
 SRV_ROOT=/tmp/test_jev_swap \
@@ -1035,6 +1067,7 @@ ENV_FILE=/tmp/test_jev_swap/infra/.env \
 ENABLE_POSTGRES=yes \
 ENABLE_JEV=yes \
 ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
 JEV_IMAGE=ghcr.io/example/custom-embeddings:cpu-v2 \
 JEV_MODEL_ID=BAAI/bge-m3 \
 JEV_EMBEDDING_DIM=512 \

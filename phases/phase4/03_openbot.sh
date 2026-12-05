@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Phase 4 Block 3: OpenBot (/srv/openbot)
+# - Runs ghcr.io/nightly-labs/openbot:latest with custom seccomp.json + no-new-privileges:true
+# - Configures shm_size (1g), stop_grace_period (60s), named volume openbot-data:/data,
+#   and isolated /srv/openbot/workspace:/workspace
 # - Single container capped at 4 GB max RAM + 2 GB max swap (memswap_limit: 6144m), uncapped CPU by default
-# - Mounts isolated /srv/openbot/workspace into /workspace
 # - Connects to postgres, redis logical DB /1, and jev_embeddings over internal-net
 
 openbot_dir() {
@@ -13,6 +15,7 @@ openbot_check() {
   dir="$(openbot_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+  [[ -s "${dir}/seccomp.json" ]] || return 1
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot' || return 1
   fi
@@ -22,20 +25,93 @@ openbot_check() {
 openbot_status() {
   local dir
   dir="$(openbot_dir)"
+  if [[ ! -s "${dir}/seccomp.json" ]]; then
+    log_info "OpenBot seccomp profile (${dir}/seccomp.json) is not yet downloaded."
+  fi
   log_info "OpenBot stack is not yet deployed in ${dir}."
 }
 
+openbot_fetch_seccomp() {
+  local dir="$1"
+  local seccomp_file="${dir}/seccomp.json"
+
+  if [[ -s "$seccomp_file" ]]; then
+    log_ok "OpenBot seccomp profile already present at ${seccomp_file}."
+    return 0
+  fi
+
+  if (! cmd_exists curl && ! cmd_exists wget) || ([[ "$OPENBOT_SECCOMP_URL" == https://* ]] && [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]); then
+    log_info "Installing curl and ca-certificates to fetch OpenBot seccomp profile..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || return 1
+  fi
+
+  local tmp_file=""
+  tmp_file="$(mktemp "${dir}/.seccomp.json.XXXXXX")" || return 1
+
+  log_info "Downloading OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}..."
+  if cmd_exists curl; then
+    if ! curl -fsSL --max-time 30 "$OPENBOT_SECCOMP_URL" -o "$tmp_file"; then
+      rm -f "$tmp_file"
+      log_err "Failed to download OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}."
+      return 1
+    fi
+  else
+    if ! wget -qO "$tmp_file" --timeout=30 "$OPENBOT_SECCOMP_URL"; then
+      rm -f "$tmp_file"
+      log_err "Failed to download OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}."
+      return 1
+    fi
+  fi
+
+  local valid_json=0
+  if [[ -s "$tmp_file" ]]; then
+    if cmd_exists python3; then
+      python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$tmp_file" >/dev/null 2>&1 && valid_json=1
+    elif cmd_exists jq; then
+      jq empty "$tmp_file" >/dev/null 2>&1 && valid_json=1
+    else
+      local first_char=""
+      first_char="$(sed -n '/[^[:space:]]/{s/^[[:space:]]*//;p;q;}' "$tmp_file" | cut -c1)"
+      [[ "$first_char" == "{" ]] && valid_json=1
+    fi
+  fi
+
+  if [[ "$valid_json" -ne 1 ]]; then
+    rm -f "$tmp_file"
+    log_err "Downloaded OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL} is empty or invalid JSON."
+    return 1
+  fi
+
+  chmod 644 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+  mv "$tmp_file" "$seccomp_file" || { rm -f "$tmp_file"; return 1; }
+  log_ok "Downloaded OpenBot seccomp profile to ${seccomp_file}."
+  return 0
+}
+
 openbot_apply() {
-  local dir srv_root
+  local dir srv_root default_image
   dir="$(openbot_dir)"
   srv_root="${SRV_ROOT:-/srv}"
+  default_image="ghcr.io/nightly-labs/openbot:latest"
   mkdir -p "${dir}/workspace" || return 1
 
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
   export TRAEFIK_NET_NAME="${TRAEFIK_NET_NAME:-traefik-net}"
 
-  export OPENBOT_IMAGE="${OPENBOT_IMAGE:-openbot:latest}"
+  export OPENBOT_IMAGE="${OPENBOT_IMAGE:-${default_image}}"
+  if [[ "$OPENBOT_IMAGE" == "openbot:latest" ]] && ! (cmd_exists docker && docker image inspect openbot:latest >/dev/null 2>&1); then
+    log_warn "OPENBOT_IMAGE is set to legacy placeholder 'openbot:latest' (not found locally); updating to ${default_image}."
+    export OPENBOT_IMAGE="$default_image"
+    if [[ -f "${ENV_FILE:-}" ]] && grep -Eq '^[[:space:]]*OPENBOT_IMAGE=openbot:latest([[:space:]]|$)' "$ENV_FILE"; then
+      set_env_var "OPENBOT_IMAGE" "$default_image" "$ENV_FILE" || true
+    fi
+  fi
+
+  export OPENBOT_SECCOMP_URL="${OPENBOT_SECCOMP_URL:-https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json}"
+  export OPENBOT_SHM_SIZE="${OPENBOT_SHM_SIZE:-1g}"
+  export OPENBOT_STOP_GRACE_PERIOD="${OPENBOT_STOP_GRACE_PERIOD:-60s}"
   export OPENBOT_GIT_NAME="${OPENBOT_GIT_NAME:-openbot}"
   export OPENBOT_GIT_EMAIL="${OPENBOT_GIT_EMAIL:-openbot@users.noreply.github.com}"
 
@@ -54,12 +130,19 @@ openbot_apply() {
   export OPENBOT_EXPOSE_TRAEFIK="${OPENBOT_EXPOSE_TRAEFIK:-false}"
   export OPENBOT_DOMAIN="${OPENBOT_DOMAIN:-openbot.${BASE_DOMAIN:-example.com}}"
 
+  openbot_fetch_seccomp "$dir" || return 1
+
   render_env_file "${dir}/.env" \
     VPS_TIMEZONE INTERNAL_NET_NAME TRAEFIK_NET_NAME \
-    OPENBOT_IMAGE OPENBOT_GIT_NAME OPENBOT_GIT_EMAIL \
+    OPENBOT_IMAGE OPENBOT_SECCOMP_URL OPENBOT_SHM_SIZE OPENBOT_STOP_GRACE_PERIOD \
+    OPENBOT_GIT_NAME OPENBOT_GIT_EMAIL \
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD REDIS_PASSWORD \
     JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM \
     OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS OPENBOT_DOMAIN || return 1
+
+  if [[ -f "${dir}/.env" && "$OPENBOT_IMAGE" != "openbot:latest" ]] && grep -Eq '^[[:space:]]*OPENBOT_IMAGE=openbot:latest([[:space:]]|$)' "${dir}/.env"; then
+    set_env_var "OPENBOT_IMAGE" "$OPENBOT_IMAGE" "${dir}/.env" || return 1
+  fi
 
   local compose_file="${dir}/docker-compose.yml"
   cat > "$compose_file" <<EOF
@@ -68,6 +151,11 @@ services:
     image: \${OPENBOT_IMAGE}
     container_name: openbot
     restart: unless-stopped
+    security_opt:
+      - seccomp=${srv_root}/openbot/seccomp.json
+      - no-new-privileges:true
+    shm_size: \${OPENBOT_SHM_SIZE}
+    stop_grace_period: \${OPENBOT_STOP_GRACE_PERIOD}
     environment:
       TZ: \${VPS_TIMEZONE}
       DATABASE_URL: postgres://\${APP_DB_USER}:\${APP_DB_PASSWORD}@postgres:5432/\${APP_DB_NAME}?sslmode=disable
@@ -78,6 +166,7 @@ services:
       GIT_AUTHOR_NAME: \${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: \${OPENBOT_GIT_EMAIL}
     volumes:
+      - openbot-data:/data
       - ${srv_root}/openbot/workspace:/workspace
     networks:
       - internal-net
@@ -110,6 +199,9 @@ EOF
 
   cat >> "$compose_file" <<'EOF'
 
+volumes:
+  openbot-data:
+
 networks:
   internal-net:
     external: true
@@ -125,6 +217,20 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "OpenBot" || return 1
+
+  if cmd_exists docker && docker info >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
+    if is_interactive && [[ -t 0 && -t 1 ]]; then
+      if prompt_yes_no "Run interactive 'openbot login' inside the openbot container now?" "You can run it later anytime with: docker exec -it openbot openbot login"; then
+        run_with_retry "OpenBot login" docker exec -it openbot openbot login || \
+          log_warn "OpenBot login was not completed. Run manually later: docker exec -it openbot openbot login"
+      fi
+    else
+      log_info "Complete OpenBot authentication with: docker exec -it openbot openbot login"
+    fi
+  else
+    log_info "After starting OpenBot, authenticate with: docker exec -it openbot openbot login"
+  fi
+
   return 0
 }
 
