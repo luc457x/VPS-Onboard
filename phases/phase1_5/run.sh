@@ -4,6 +4,8 @@
 
 PHASE1_5_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# shellcheck source=01_hostname.sh
+source "${PHASE1_5_DIR}/01_hostname.sh"
 # shellcheck source=02_unattended_upgrades.sh
 source "${PHASE1_5_DIR}/02_unattended_upgrades.sh"
 # shellcheck source=03_timezone_ntp.sh
@@ -21,6 +23,7 @@ _phase1_5_admin_shim() {
 
 phase1_5_has_selected_modules() {
   _phase1_5_admin_shim \
+    || should_run_module "hostname" "host" \
     || should_run_module "unattended-upgrades" "upgrades" \
     || should_run_module "timezone" "ntp" "tz" \
     || should_run_module "fail2ban" "f2b"
@@ -33,6 +36,9 @@ run_phase1_5() {
 
   if _phase1_5_admin_shim; then
     run_block_admin_user
+  fi
+  if should_run_module "hostname" "host"; then
+    run_block_hostname
   fi
   if should_run_module "unattended-upgrades" "upgrades"; then
     run_block_unattended_upgrades

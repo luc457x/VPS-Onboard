@@ -20,6 +20,7 @@ Extend `/home/luc45/vps/` modularly without altering or refactoring existing Pha
 │   │   ├── 03_swap.sh                      # Existing (extended with SWAP_MODE=full|half|quarter|skip|ask; recommended: full=8G)
 │   │   └── 04_disk_layout.sh               # Existing (45G Linux reserve + auto remainder OpenBot ext4 loop image & /srv tree)
 │   ├── phase1_5/                           # OS Hygiene & Host Hardening
+│   │   ├── 01_hostname.sh                  # Optional RFC 1123 hostname (hostnamectl + /etc/hosts 127.0.1.1 sync)
 │   │   ├── 02_unattended_upgrades.sh       # Debian 13 trixie-security unattended-upgrades + apt-listchanges
 │   │   ├── 03_timezone_ntp.sh              # VPS_TIMEZONE (default America/Sao_Paulo, OS fallback) + timesyncd
 │   │   └── 04_fail2ban.sh                  # systemd-backend sshd jail ignoring loopback & Tailscale CGNAT
@@ -119,6 +120,9 @@ LINUX_RESERVE_GB=45                     # Minimum free/usable GB reserved on / f
 OPENBOT_DISK_GB=auto                    # auto (remainder after 45G Linux + 8G swap, ~42-47G on 100G VPS) or explicit integer GB
 
 # Phase 1.5: OS Hygiene & Host Hardening
+ENABLE_HOSTNAME=ask                     # yes | no | ask
+VPS_HOSTNAME=                           # Optional RFC 1123 hostname (e.g. vps-debian13); prompted interactively if empty
+
 ENABLE_UNATTENDED_UPGRADES=ask          # yes | no | ask
 UNATTENDED_AUTO_REBOOT=false            # Keep false to avoid unexpected agent interruptions
 
@@ -341,7 +345,13 @@ The SSH block runs in the secure order **create login user \-\> add keys to that
 
 ## **Phase 1.5: OS Hygiene & Host Hardening (`phases/phase1_5/`)**
 
-### **1\. `02_unattended_upgrades.sh`**
+### **1\. `01_hostname.sh`**
+
+* Evaluates `ENABLE_HOSTNAME` (`yes | no | ask`). Displays current hostname and prompts interactively for `VPS_HOSTNAME` if empty (with `run_with_retry` validation against RFC 1123).  
+* Applies hostname via `hostnamectl set-hostname "${VPS_HOSTNAME}"` (falling back to `/etc/hostname` + `hostname` inside non-systemd containers).  
+* Idempotently updates or appends the `127.0.1.1 ${VPS_HOSTNAME}` mapping in `/etc/hosts` (so `sudo` never warns about unresolvable hostnames) and persists `VPS_HOSTNAME` to `/srv/infra/.env` (`chmod 600`).
+
+### **2\. `02_unattended_upgrades.sh`**
 
 * Evaluates `ENABLE_UNATTENDED_UPGRADES`. Installs `unattended-upgrades`, `apt-listchanges`, and `bsd-mailx`.  
 * Configures `/etc/apt/apt.conf.d/52vps-onboard-security` targeting Debian 13 (Trixie):
@@ -1008,6 +1018,7 @@ The automated containerized verification script executes inside a standard `debi
 * **Test Case 3.2 (SSH Root Lockdown Guard):** Simulates empty authorized keys; asserts the Phase 1 SSH block (`01_ssh.sh`, also reachable via `--only admin-user`) refuses to set `PermitRootLogin no`. Simulates valid key configuration; verifies `sshd -t` passes and root login is disabled.  
 * **Test Case 3.3 (Debian 13 Unattended Upgrades):** Validates package installation and asserts `/etc/apt/apt.conf.d/52vps-onboard-security` matches Trixie distribution codename formats.  
 * **Test Case 3.4 (Fail2ban Configuration):** Validates that `/etc/fail2ban/jail.d/sshd.local` uses `backend = systemd` and `fail2ban-client -t` passes cleanly, confirming `100.64.0.0/10` is whitelisted.
+* **Test Case 3.5 (Hostname & `/etc/hosts` Sync):** Validates RFC 1123 hostname validation with interactive retry on invalid input, updates `/etc/hostname` and `127.0.1.1` in `/etc/hosts` without duplicates, persists `VPS_HOSTNAME` to `.env` (`chmod 600`), and skips idempotently (`[OK]`) on re-run.
 
 ## **7.4 Compose Topology & Resource Limit Verification**
 

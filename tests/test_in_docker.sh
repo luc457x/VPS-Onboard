@@ -784,6 +784,35 @@ assert_grep "sshd.local sets backend = systemd" '^backend = systemd$' /etc/fail2
 assert_grep "sshd.local whitelists Tailscale CGNAT" '100\.64\.0\.0/10' /etc/fail2ban/jail.d/sshd.local
 assert_ok "fail2ban-client -t passes cleanly" fail2ban-client -t
 
+# Test Case 3.5: Hostname configuration, interactive retry on invalid name, /etc/hosts sync & idempotent re-run
+rm -f /tmp/test_hostname /tmp/test_hosts /tmp/test_host.env
+printf 'srv-old\n' > /tmp/test_hostname
+printf '127.0.0.1 localhost\n127.0.1.1 srv-old\n' > /tmp/test_hosts
+cp /work/vps/.env.example /tmp/test_host.env
+chmod 600 /tmp/test_host.env
+OUT_G_HOST="/tmp/out_g_host.log"
+HOSTNAME_FILE=/tmp/test_hostname \
+HOSTS_FILE=/tmp/test_hosts \
+ENV_FILE=/tmp/test_host.env \
+ENABLE_HOSTNAME=ask \
+VPS_HOSTNAME="" \
+  bash -c 'printf "y\nbad_host!\ny\nvps-prod-01\n" | /work/vps/install.sh --phase 1.5 --only hostname --force-interactive' >"$OUT_G_HOST" 2>&1
+assert_ok "Hostname block exits 0 after interactive retry" test "$?" -eq 0
+assert_grep "Invalid hostname rejected and retried" 'Invalid hostname' "$OUT_G_HOST"
+assert_grep "/tmp/test_hostname updated to vps-prod-01" '^vps-prod-01$' /tmp/test_hostname
+assert_grep "/tmp/test_hosts maps 127.0.1.1 to vps-prod-01" '^127\.0\.1\.1 vps-prod-01$' /tmp/test_hosts
+assert_ok "/tmp/test_hosts has exactly 1 127.0.1.1 entry" test "$(grep -c '^127\.0\.1\.1' /tmp/test_hosts)" -eq 1
+assert_grep "VPS_HOSTNAME persisted to .env" '^VPS_HOSTNAME=vps-prod-01$' /tmp/test_host.env
+assert_ok "Hostname .env remains chmod 600" test "$(stat -c '%a' /tmp/test_host.env)" = "600"
+
+OUT_G_HOST_RE="/tmp/out_g_host_re.log"
+HOSTNAME_FILE=/tmp/test_hostname \
+HOSTS_FILE=/tmp/test_hosts \
+ENV_FILE=/tmp/test_host.env \
+  /work/vps/install.sh --phase 1.5 --only hostname --non-interactive >"$OUT_G_HOST_RE" 2>&1
+assert_grep "Hostname re-run logs [OK] and skips" '\[OK\] Host hostname \(vps-prod-01\) — already configured\.' "$OUT_G_HOST_RE"
+assert_ok "/tmp/test_hosts still has exactly 1 127.0.1.1 entry" test "$(grep -c '^127\.0\.1\.1' /tmp/test_hosts)" -eq 1
+
 # ---------------------------------------------------------------------------
 # Suite H: Section 7.4 — Traefik Hardening & Compose Topology / Limits
 # ---------------------------------------------------------------------------

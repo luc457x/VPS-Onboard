@@ -59,6 +59,7 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   │   └── 04_disk_layout.sh               # OpenBot loop image (45G Linux reserve + auto remainder), /srv layout & .env
 │   ├── phase1_5/                           # Phase 1.5: OS Hygiene & Host Hardening
 │   │   ├── run.sh
+│   │   ├── 01_hostname.sh                  # Optional RFC 1123 hostname + /etc/hosts 127.0.1.1 sync
 │   │   ├── 02_unattended_upgrades.sh       # Debian 13 trixie-security unattended-upgrades
 │   │   ├── 03_timezone_ntp.sh              # VPS_TIMEZONE resolution + systemd-timesyncd
 │   │   └── 04_fail2ban.sh                  # systemd-backend sshd jail ignoring 100.64.0.0/10

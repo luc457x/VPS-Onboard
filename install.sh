@@ -26,7 +26,7 @@ Options:
   --phase <phases>      Comma-separated phases to run (1, 1.5, 2, 3, 4, 5, 6, phase1..phase6). Default: all.
   --only <modules>      Comma-separated modules to run:
                           Phase 1:   1|ssh, admin-user, 2|network, 3|swap, 4|disk
-                          Phase 1.5: unattended-upgrades, timezone, fail2ban
+                          Phase 1.5: hostname, unattended-upgrades, timezone, fail2ban
                           Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening
                           Phase 3:   postgres, redis, pihole, prometheus
                           Phase 4:   windmill, jev, openbot
@@ -52,6 +52,7 @@ Available Phases & Modules:
     - 3, swap                 Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM), fstab & vm.swappiness
     - 4, disk                 OpenBot loop-image isolation (auto remainder after 45G Linux reserve), /srv layout & .env
   phase1.5 (1.5) — OS Hygiene & Host Hardening
+    - hostname (host)         Optional RFC 1123 hostname (hostnamectl + /etc/hosts 127.0.1.1 sync)
     - unattended-upgrades     Debian 13 trixie-security unattended-upgrades
     - timezone (ntp, tz)      VPS_TIMEZONE resolution + systemd-timesyncd
     - fail2ban (f2b)          systemd-backend sshd jail ignoring Tailscale CGNAT
