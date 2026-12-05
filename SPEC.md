@@ -516,7 +516,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 ### **3\. `03_openbot.sh` (`/srv/openbot`)**
 
 * Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`.  
-* Mounts named volume `openbot-data:/data` for persistent OpenBot state alongside the dedicated Phase 1 disk partition `/srv/openbot/workspace` into container path `/workspace`.  
+* Mounts `/srv/openbot/workspace/data:/data` (owned by `UID:GID 1000:1000` for the non-root container) and `/srv/openbot/workspace:/workspace`, so all OpenBot data and workspaces sit inside the dedicated Phase 1 `openbot.img` loop disk under a single hard disk ceiling.  
 * Resource Governance:  
   * **`openbot`:** Single container capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
 * Inter-service Integration: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`), Redis (`/1`), and the `.env`-configured JEV endpoint (`http://jev_embeddings:${JEV_PORT}/v1/embeddings` with `EMBEDDINGS_MODEL=${JEV_MODEL_ID}` and `EMBEDDINGS_DIM=${JEV_EMBEDDING_DIM}`).
@@ -779,15 +779,12 @@ services:
       GIT_AUTHOR_NAME: ${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: ${OPENBOT_GIT_EMAIL}
     volumes:
-      - openbot-data:/data
+      - /srv/openbot/workspace/data:/data
       - /srv/openbot/workspace:/workspace
     networks:
       - internal-net
     mem_limit: ${OPENBOT_MEM_LIMIT}
     memswap_limit: ${OPENBOT_MEMSWAP_LIMIT}
-
-volumes:
-  openbot-data:
 
 networks:
   internal-net:

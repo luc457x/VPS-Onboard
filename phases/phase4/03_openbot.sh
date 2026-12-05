@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Phase 4 Block 3: OpenBot (/srv/openbot)
 # - Runs ghcr.io/nightly-labs/openbot:latest with custom seccomp.json + no-new-privileges:true
-# - Configures shm_size (1g), stop_grace_period (60s), named volume openbot-data:/data,
-#   and isolated /srv/openbot/workspace:/workspace
+# - Configures shm_size (1g), stop_grace_period (60s), and binds both /data
+#   (/srv/openbot/workspace/data) and /workspace (/srv/openbot/workspace) inside
+#   the isolated openbot.img ext4 loop disk (owned by UID:GID 1000:1000)
 # - Single container capped at 4 GB max RAM + 2 GB max swap (memswap_limit: 6144m), uncapped CPU by default
 # - Connects to postgres, redis logical DB /1, and jev_embeddings over internal-net
 
@@ -94,7 +95,15 @@ openbot_apply() {
   dir="$(openbot_dir)"
   srv_root="${SRV_ROOT:-/srv}"
   default_image="ghcr.io/nightly-labs/openbot:latest"
-  mkdir -p "${dir}/workspace" || return 1
+  export OPENBOT_UID="${OPENBOT_UID:-1000}"
+  export OPENBOT_GID="${OPENBOT_GID:-1000}"
+  mkdir -p "${dir}/workspace" "${dir}/workspace/data" || return 1
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ "$(stat -c '%u:%g' "${dir}/workspace/data" 2>/dev/null || true)" == "0:0" ]]; then
+      chown -R "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/data" || return 1
+    fi
+    chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace" "${dir}/workspace/data" || return 1
+  fi
 
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
@@ -166,7 +175,7 @@ services:
       GIT_AUTHOR_NAME: \${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: \${OPENBOT_GIT_EMAIL}
     volumes:
-      - openbot-data:/data
+      - ${srv_root}/openbot/workspace/data:/data
       - ${srv_root}/openbot/workspace:/workspace
     networks:
       - internal-net
@@ -198,9 +207,6 @@ EOF
   fi
 
   cat >> "$compose_file" <<'EOF'
-
-volumes:
-  openbot-data:
 
 networks:
   internal-net:

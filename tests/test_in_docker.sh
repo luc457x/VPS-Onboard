@@ -982,9 +982,12 @@ assert ob_svc.get("stop_grace_period") == "60s", f"Unexpected openbot stop_grace
 assert to_mib(ob_svc["mem_limit"]) == 4096, "openbot must have 4 GB (4096 MiB) mem_limit"
 assert to_mib(ob_svc["memswap_limit"]) == 6144, "openbot must have 6 GB (6144 MiB) memswap_limit"
 assert "cpus" not in ob_svc, "openbot must have uncapped CPU by default"
-assert "openbot-data:/data" in ob_svc["volumes"], f"Missing openbot-data:/data volume: {ob_svc['volumes']}"
+assert f"{srv}/openbot/workspace/data:/data" in ob_svc["volumes"], f"Missing isolated /data bind mount: {ob_svc['volumes']}"
 assert f"{srv}/openbot/workspace:/workspace" in ob_svc["volumes"]
-assert "openbot-data" in openbot_doc.get("volumes", {}), "Top-level volumes must declare openbot-data"
+assert "volumes" not in openbot_doc, "openbot compose must not declare uncapped named volumes on root /"
+assert os.path.isdir(f"{srv}/openbot/workspace/data"), "Missing /srv/openbot/workspace/data directory"
+st = os.stat(f"{srv}/openbot/workspace/data")
+assert (st.st_uid, st.st_gid) == (1000, 1000), f"Expected 1000:1000 on workspace/data, got {st.st_uid}:{st.st_gid}"
 ob_env = ob_svc["environment"]
 assert ob_env["EMBEDDINGS_URL"] == "http://jev_embeddings:8080/v1/embeddings"
 assert ob_env["EMBEDDINGS_MODEL"] == "jinaai/jina-embeddings-v2-base-code"

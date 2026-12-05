@@ -32,7 +32,7 @@ _resolve_openbot_disk_size() {
   local img_path="${OPENBOT_IMG_DIR}/openbot.img"
   if [[ -f "$img_path" ]]; then
     local existing_size=""
-    existing_size="$(du -h "$img_path" 2>/dev/null | awk '{print $1}')"
+    existing_size="$(du -h --apparent-size "$img_path" 2>/dev/null | awk '{print $1}')"
     if [[ -n "$existing_size" ]]; then
       printf '%s\n' "$existing_size"
       return 0
@@ -78,7 +78,7 @@ openbot_disk_status() {
   local size_spec="${_CURRENT_OPENBOT_SIZE:-$OPENBOT_DISK_SIZE}"
   if [[ -f "$img_path" ]]; then
     local size_h=""
-    size_h="$(du -h "$img_path" 2>/dev/null | awk '{print $1}')"
+    size_h="$(du -h --apparent-size "$img_path" 2>/dev/null | awk '{print $1}')"
     log_info "  Image exists: $img_path ($size_h)"
   else
     log_info "  Image missing: $img_path (will allocate ${size_spec})"
