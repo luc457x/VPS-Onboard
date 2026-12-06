@@ -143,7 +143,7 @@ assert_ok "Root lock skipped while admin user has no keys" test ! -f /etc/ssh/ss
 # 3) Admin user exists -> misspelled GitHub user -> interactive retry -> octocat import + hardening + root lock
 OUT_C1="/tmp/out_c1.log"
 GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
-  bash -c 'printf "y\nnonexistent_typo_user\ny\noctocat\ny\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1" 2>&1
+  bash -c 'printf "n\ny\nnonexistent_typo_user\ny\noctocat\ny\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1" 2>&1
 RC_C1=$?
 assert_ok "SSH block exits 0" test "$RC_C1" -eq 0
 assert_grep "Misspelled GitHub user prompted for retry" 'GitHub SSH public key import failed\. Retry\?' "$OUT_C1"
@@ -170,7 +170,7 @@ assert_ok "deploy authorized_keys still has exactly 2 keys" test "$(wc -l < /hom
 
 # 5) Overwrite failure safety: bad GitHub user preserves existing 2 keys
 OUT_C1_OW_BAD="/tmp/out_c1_ow_bad.log"
-printf 'y\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_OW_BAD" 2>&1
+printf 'n\ny\nbad/user\nn\nn\nn\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_OW_BAD" 2>&1
 assert_grep "Overwrite with invalid GitHub user rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_OW_BAD"
 assert_ok "Existing 2 keys preserved after failed overwrite" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 2
 
@@ -178,7 +178,7 @@ assert_ok "Existing 2 keys preserved after failed overwrite" test "$(wc -l < /ho
 rm -f /home/deploy/.ssh/authorized_keys.bak.*
 OUT_C1_OW="/tmp/out_c1_ow.log"
 GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
-  bash -c 'printf "y\nnewuser\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_OW" 2>&1
+  bash -c 'printf "n\ny\nnewuser\nn\nn\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_OW" 2>&1
 assert_grep "Overwrite success logged" '\[OK\] Overwrote /home/deploy/\.ssh/authorized_keys with 1 SSH public key' "$OUT_C1_OW"
 assert_ok "authorized_keys has chmod 600 after overwrite" test "$(stat -c '%a' /home/deploy/.ssh/authorized_keys)" = "600"
 assert_ok "authorized_keys now has exactly 1 key" test "$(wc -l < /home/deploy/.ssh/authorized_keys)" -eq 1
@@ -264,7 +264,7 @@ chmod +x "${MOCK_NET}/tailscale" "${MOCK_NET}/ufw"
 
 rm -f /tmp/ts_connected /tmp/ts_corpdns /tmp/ufw_active
 OUT_C2="/tmp/out_c2.log"
-PATH="${MOCK_NET}:${PATH}" bash -c 'printf "y\ny\ny\n" | /work/vps/install.sh --only network --force-interactive' >"$OUT_C2" 2>&1
+PATH="${MOCK_NET}:${PATH}" bash -c 'printf "n\ny\ny\ny\n" | /work/vps/install.sh --only network --force-interactive' >"$OUT_C2" 2>&1
 assert_grep "UFW default deny incoming called" '^ufw default deny incoming$' "$UFW_LOG"
 assert_grep "UFW default allow outgoing called" '^ufw default allow outgoing$' "$UFW_LOG"
 assert_grep "UFW allow 80/tcp called" '^ufw allow 80/tcp ' "$UFW_LOG"
@@ -518,7 +518,7 @@ chmod +x "${MOCK_DOCKER}/docker"
 OUT_C5="/tmp/out_c5.log"
 PATH="${MOCK_DOCKER}:${PATH}" \
 DOCKER_DAEMON_JSON=/tmp/daemon.json \
-  bash -c 'printf "y\nn\ny\ny\n" | /work/vps/install.sh --only docker --force-interactive' >"$OUT_C5" 2>&1
+  bash -c 'printf "n\ny\nn\ny\ny\n" | /work/vps/install.sh --only docker --force-interactive' >"$OUT_C5" 2>&1
 
 assert_grep "daemon.json sets log-driver=local" '"log-driver": "local"' /tmp/daemon.json
 assert_grep "Docker restart prompt deferred cleanly" 'Docker service restart deferred' "$OUT_C5"
@@ -530,7 +530,7 @@ rm -f /tmp/daemon2.json.bak.*
 printf '{"ipv6": true, "log-driver": "json-file"}\n' > /tmp/daemon2.json
 PATH="${MOCK_DOCKER}:${PATH}" \
 DOCKER_DAEMON_JSON=/tmp/daemon2.json \
-  bash -c 'printf "y\nn\n" | /work/vps/install.sh --only docker --force-interactive' >/dev/null 2>&1
+  bash -c 'printf "n\ny\nn\nn\nn\n" | /work/vps/install.sh --only docker --force-interactive' >/dev/null 2>&1
 assert_grep "daemon2.json preserves ipv6: true" '"ipv6": true' /tmp/daemon2.json
 assert_grep "daemon2.json updates log-driver to local" '"log-driver": "local"' /tmp/daemon2.json
 assert_ok "daemon2.json backup created" bash -c 'ls /tmp/daemon2.json.bak.* >/dev/null 2>&1'
@@ -1468,12 +1468,15 @@ assert_grep "remote_write basic_auth references password_file" 'password_file: /
 assert_ok "remote_write_password created with chmod 600" test "$(stat -c '%a' /tmp/test_prom_rw/infra/prometheus/remote_write_password)" = "600"
 
 # ---------------------------------------------------------------------------
-# Suite I: Section 7.5 — Phase 5 Encrypted Backup & 8 GB Cap Guard
+# Suite I: Section 7.5 — Phase 5 GFS Backups, 4->3 GB Monthly Cap & R2 Auth
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite I: Section 7.5 (Phase 5 Restic Backup & 8 GB Cap Guard) ==="
+echo "=== Suite I: Section 7.5 (Phase 5 GFS Backups, 4->3 GB Cap & R2 Auth) ==="
 rm -rf /tmp/test_r2_repo /tmp/test_systemd_units /tmp/test_backup.log
 mkdir -p /tmp/test_r2_repo /tmp/test_systemd_units
+# Pre-create legacy single backup timer/service to verify safe migration cleanup
+printf '[Unit]\nDescription=Legacy\n' > /tmp/test_systemd_units/vps-backup.service
+printf '[Timer]\nOnCalendar=*-*-* 03:30:00\n' > /tmp/test_systemd_units/vps-backup.timer
 # Ensure sample excluded & included files exist under /tmp/test_srv
 mkdir -p /tmp/test_srv/openbot/workspace /tmp/test_srv/data/jev/models /tmp/test_srv/data/redis /tmp/test_srv/infra/prometheus/data
 echo "ephemeral-openbot" > /tmp/test_srv/openbot/workspace/code.txt
@@ -1498,8 +1501,20 @@ ENABLE_R2_BACKUP=yes \
 assert_ok "Phase 5 setup exits 0" test "$?" -eq 0
 assert_ok "run-backup.sh deployed and executable" test -x /tmp/test_srv/infra/backup/run-backup.sh
 assert_ok "restore-runbook.sh deployed and executable" test -x /tmp/test_srv/infra/backup/restore-runbook.sh
-assert_ok "vps-backup.service created" test -f /tmp/test_systemd_units/vps-backup.service
-assert_ok "vps-backup.timer created" test -f /tmp/test_systemd_units/vps-backup.timer
+assert_ok "vps-backup-daily.service created" test -f /tmp/test_systemd_units/vps-backup-daily.service
+assert_ok "vps-backup-daily.timer created" test -f /tmp/test_systemd_units/vps-backup-daily.timer
+assert_ok "vps-backup-weekly.service created" test -f /tmp/test_systemd_units/vps-backup-weekly.service
+assert_ok "vps-backup-weekly.timer created" test -f /tmp/test_systemd_units/vps-backup-weekly.timer
+assert_ok "vps-backup-monthly.service created" test -f /tmp/test_systemd_units/vps-backup-monthly.service
+assert_ok "vps-backup-monthly.timer created" test -f /tmp/test_systemd_units/vps-backup-monthly.timer
+assert_grep "daily timer schedule is 00:00" '^OnCalendar=\*-\*-\* 00:00:00$' /tmp/test_systemd_units/vps-backup-daily.timer
+assert_grep "weekly timer schedule is Fri 23:00" '^OnCalendar=Fri \*-\*-\* 23:00:00$' /tmp/test_systemd_units/vps-backup-weekly.timer
+assert_grep "monthly timer schedule is 1st 01:00" '^OnCalendar=\*-\*-01 01:00:00$' /tmp/test_systemd_units/vps-backup-monthly.timer
+assert_grep "daily service runs run-backup.sh daily" 'ExecStart=.*/run-backup\.sh daily$' /tmp/test_systemd_units/vps-backup-daily.service
+assert_grep "weekly service runs run-backup.sh weekly" 'ExecStart=.*/run-backup\.sh weekly$' /tmp/test_systemd_units/vps-backup-weekly.service
+assert_grep "monthly service runs run-backup.sh monthly" 'ExecStart=.*/run-backup\.sh monthly$' /tmp/test_systemd_units/vps-backup-monthly.service
+assert_ok "Legacy vps-backup.service migrated and removed" test ! -f /tmp/test_systemd_units/vps-backup.service
+assert_ok "Legacy vps-backup.timer migrated and removed" test ! -f /tmp/test_systemd_units/vps-backup.timer
 
 # Mock docker exec postgres pg_dumpall for Test Case 5.1
 MOCK_BK_DOCKER="/tmp/mock_bk_docker"
@@ -1518,20 +1533,21 @@ exit 0
 EOF
 chmod +x "${MOCK_BK_DOCKER}/docker"
 
-# Test Case 5.1 & 5.2: Run backup and verify pg_dumpall.sql included & excluded paths omitted
+# Test Case 5.1 & 5.2: Run daily backup and verify pg_dumpall.sql included, excluded paths omitted, and GFS promotion
 PATH="${MOCK_BK_DOCKER}:${PATH}" \
 SRV_ROOT=/tmp/test_srv \
 ENV_FILE=/tmp/test_srv/infra/.env \
 BACKUP_LOG_FILE=/tmp/test_backup.log \
 RESTIC_REPOSITORY=/tmp/test_r2_repo \
 RESTIC_PASSWORD=test-restic-secret \
-  /tmp/test_srv/infra/backup/run-backup.sh >/tmp/out_i_run.log 2>&1
+BACKUP_KEEP_DAILY=2 \
+  /tmp/test_srv/infra/backup/run-backup.sh daily >/tmp/out_i_run.log 2>&1
 RC_I_RUN=$?
 if [[ "$RC_I_RUN" -ne 0 ]]; then
   echo "--- /tmp/out_i_run.log ---"
   cat /tmp/out_i_run.log
 fi
-assert_ok "run-backup.sh executes encrypted snapshot cleanly" test "$RC_I_RUN" -eq 0
+assert_ok "run-backup.sh daily executes encrypted snapshot cleanly" test "$RC_I_RUN" -eq 0
 
 RESTIC_LIST="/tmp/restic_files.log"
 RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
@@ -1547,40 +1563,206 @@ assert_not_grep "Snapshot excludes /srv/data/jev/models" '/tmp/test_srv/data/jev
 assert_not_grep "Snapshot excludes /srv/data/redis" '/tmp/test_srv/data/redis/' "$RESTIC_LIST"
 assert_not_grep "Snapshot excludes /srv/infra/prometheus/data" '/tmp/test_srv/infra/prometheus/data/' "$RESTIC_LIST"
 
-# Test Case 5.3: 8 GB Free-Tier Quota Guard (> 8 GiB triggers emergency prune, logs CRITICAL, exits 1)
+# Run 2 more daily backups with BACKUP_KEEP_DAILY=2 -> keeps 2 newest dailies
+sleep 1
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  BACKUP_KEEP_DAILY=2 /tmp/test_srv/infra/backup/run-backup.sh daily >/dev/null 2>&1
+sleep 1
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  BACKUP_KEEP_DAILY=2 /tmp/test_srv/infra/backup/run-backup.sh daily >/dev/null 2>&1
+
+DAILY_COUNT="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag daily --json | python3 -c 'import json,sys; d=json.load(sys.stdin) or []; print(len(d))')"
+assert_ok "Daily retention keeps exactly BACKUP_KEEP_DAILY=2 snapshots" test "$DAILY_COUNT" -eq 2
+
+OLDEST_DAILY_TIME="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag daily --json | python3 -c 'import json,sys; d=sorted(json.load(sys.stdin) or [], key=lambda s: s.get("time","")); print(d[0]["time"])')"
+
+# Promote oldest daily -> weekly (restic tag preserves time/tree with a new immutable snapshot ID)
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  BACKUP_KEEP_WEEKLY=2 /tmp/test_srv/infra/backup/run-backup.sh weekly >/dev/null 2>&1
+assert_ok "run-backup.sh weekly exits 0" test "$?" -eq 0
+
+WEEKLY_TIMES="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag weekly --json | python3 -c 'import json,sys; d=json.load(sys.stdin) or []; print("\n".join(s["time"] for s in d))')"
+DAILY_AFTER_WEEKLY="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag daily --json | python3 -c 'import json,sys; d=json.load(sys.stdin) or []; print(len(d))')"
+assert_ok "Weekly promotion moved oldest daily snapshot to weekly tag" grep -Fxq "$OLDEST_DAILY_TIME" <<<"$WEEKLY_TIMES"
+assert_ok "Weekly promotion removed daily tag from promoted snapshot (1 daily left)" test "$DAILY_AFTER_WEEKLY" -eq 1
+
+# Promote another daily -> weekly, then promote oldest weekly -> monthly
+sleep 1
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  BACKUP_KEEP_DAILY=2 /tmp/test_srv/infra/backup/run-backup.sh daily >/dev/null 2>&1
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  BACKUP_KEEP_WEEKLY=2 /tmp/test_srv/infra/backup/run-backup.sh weekly >/dev/null 2>&1
+
+OLDEST_WEEKLY_TIME="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag weekly --json | python3 -c 'import json,sys; d=sorted(json.load(sys.stdin) or [], key=lambda s: s.get("time","")); print(d[0]["time"])')"
+PATH="${MOCK_BK_DOCKER}:${PATH}" SRV_ROOT=/tmp/test_srv ENV_FILE=/tmp/test_srv/infra/.env \
+  BACKUP_LOG_FILE=/tmp/test_backup.log RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
+  /tmp/test_srv/infra/backup/run-backup.sh monthly >/dev/null 2>&1
+assert_ok "run-backup.sh monthly exits 0" test "$?" -eq 0
+
+MONTHLY_TIMES="$(RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret restic snapshots --tag monthly --json | python3 -c 'import json,sys; d=json.load(sys.stdin) or []; print("\n".join(s["time"] for s in d))')"
+assert_ok "Monthly promotion moved oldest weekly snapshot to monthly tag" grep -Fxq "$OLDEST_WEEKLY_TIME" <<<"$MONTHLY_TIMES"
+
+# Test Case 5.3a: 4 GiB -> 3 GiB monthly-only size guard prunes oldest monthly snapshots until <= 3 GiB
 MOCK_RESTIC_CAP="/tmp/mock_restic_cap"
+rm -rf "$MOCK_RESTIC_CAP" /tmp/mock_cap_size /tmp/mock_cap_monthlies /tmp/mock_restic_calls.log /tmp/test_backup_cap.log
 mkdir -p "$MOCK_RESTIC_CAP"
 : > /tmp/mock_restic_calls.log
+printf '4831838208\n' > /tmp/mock_cap_size
+printf 'month_old_1 2026-01-01T01:00:00Z\nmonth_mid_2 2026-02-01T01:00:00Z\nmonth_new_3 2026-03-01T01:00:00Z\n' > /tmp/mock_cap_monthlies
+
 cat > "${MOCK_RESTIC_CAP}/restic" <<'EOF'
 #!/usr/bin/env bash
 echo "restic $*" >> /tmp/mock_restic_calls.log
-if [[ "${1:-}" == "stats" ]]; then
-  echo '{"total_size": 9663676416, "total_file_count": 42}'
-  exit 0
-fi
+case "${1:-}" in
+  stats)
+    sz="$(cat /tmp/mock_cap_size 2>/dev/null || echo 0)"
+    printf '{"total_size": %s, "total_file_count": 42}\n' "$sz"
+    exit 0
+    ;;
+  snapshots)
+    if [[ "$*" == *"--tag monthly"* ]]; then
+      python3 - <<'PY'
+import json
+out = []
+try:
+    with open("/tmp/mock_cap_monthlies") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            sid, ts = line.split(" ", 1)
+            out.append({"id": sid, "time": ts, "tags": ["monthly"]})
+except FileNotFoundError:
+    pass
+print(json.dumps(out))
+PY
+    elif [[ "$*" == *"--tag weekly"* ]]; then
+      echo '[{"id":"week_1","time":"2026-03-20T23:00:00Z","tags":["weekly"]}]'
+    else
+      echo '[]'
+    fi
+    exit 0
+    ;;
+  forget)
+    # Single-snapshot monthly prune: restic forget <id> --prune
+    if [[ "${2:-}" != --* ]]; then
+      target_id="${2}"
+      grep -v "^${target_id} " /tmp/mock_cap_monthlies > /tmp/mock_cap_monthlies.tmp 2>/dev/null || true
+      mv /tmp/mock_cap_monthlies.tmp /tmp/mock_cap_monthlies
+      sz="$(cat /tmp/mock_cap_size 2>/dev/null || echo 0)"
+      new_sz=$((sz - 1073741824))
+      if [[ "$new_sz" -lt 0 ]]; then new_sz=0; fi
+      printf '%s\n' "$new_sz" > /tmp/mock_cap_size
+    fi
+    exit 0
+    ;;
+esac
 exit 0
 EOF
 chmod +x "${MOCK_RESTIC_CAP}/restic"
 
-OUT_I_CAP="/tmp/out_i_cap.log"
+OUT_I_CAP_A="/tmp/out_i_cap_a.log"
 PATH="${MOCK_RESTIC_CAP}:${MOCK_BK_DOCKER}:${PATH}" \
 SRV_ROOT=/tmp/test_srv \
 ENV_FILE=/tmp/test_srv/infra/.env \
-BACKUP_LOG_FILE=/tmp/test_backup.log \
+BACKUP_LOG_FILE=/tmp/test_backup_cap.log \
 RESTIC_REPOSITORY=/tmp/test_r2_repo \
 RESTIC_PASSWORD=test-restic-secret \
-R2_MAX_GB=8 \
-  /tmp/test_srv/infra/backup/run-backup.sh >"$OUT_I_CAP" 2>&1
-RC_CAP=$?
-if [[ "$RC_CAP" -ne 1 ]] || ! grep -q '\[CRITICAL\]' /tmp/test_backup.log 2>/dev/null; then
-  echo "--- /tmp/out_i_cap.log ---"
-  cat "$OUT_I_CAP"
-  echo "--- /tmp/mock_restic_calls.log ---"
-  cat /tmp/mock_restic_calls.log
+R2_MAX_GB=4 \
+R2_PRUNE_TARGET_GB=3 \
+  /tmp/test_srv/infra/backup/run-backup.sh monthly >"$OUT_I_CAP_A" 2>&1
+RC_CAP_A=$?
+assert_ok "4->3 GiB cap guard exits 0 after pruning oldest monthly snapshots" test "$RC_CAP_A" -eq 0
+assert_grep "Cap guard pruned oldest monthly (month_old_1)" '^restic forget month_old_1 --prune$' /tmp/mock_restic_calls.log
+assert_grep "Cap guard pruned second oldest monthly (month_mid_2)" '^restic forget month_mid_2 --prune$' /tmp/mock_restic_calls.log
+assert_not_grep "Cap guard stopped before pruning month_new_3 once <= 3 GiB" 'forget month_new_3' /tmp/mock_restic_calls.log
+assert_not_grep "Cap guard never pruned daily/weekly snapshots" 'forget --keep-daily' /tmp/mock_restic_calls.log
+
+# Test Case 5.3b: Exceeds 4 GiB with zero monthly snapshots -> logs CRITICAL, exits 1, preserves daily/weekly
+: > /tmp/mock_restic_calls.log
+: > /tmp/mock_cap_monthlies
+: > /tmp/test_backup_cap.log
+printf '4831838208\n' > /tmp/mock_cap_size
+
+OUT_I_CAP_B="/tmp/out_i_cap_b.log"
+PATH="${MOCK_RESTIC_CAP}:${MOCK_BK_DOCKER}:${PATH}" \
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+BACKUP_LOG_FILE=/tmp/test_backup_cap.log \
+RESTIC_REPOSITORY=/tmp/test_r2_repo \
+RESTIC_PASSWORD=test-restic-secret \
+R2_MAX_GB=4 \
+R2_PRUNE_TARGET_GB=3 \
+  /tmp/test_srv/infra/backup/run-backup.sh monthly >"$OUT_I_CAP_B" 2>&1
+RC_CAP_B=$?
+assert_ok "4 GiB cap guard exits 1 when > 4 GiB and no monthly snapshots remain" test "$RC_CAP_B" -eq 1
+assert_grep "4 GiB cap guard logs CRITICAL when no monthly snapshots remain" '\[CRITICAL\]' /tmp/test_backup_cap.log
+assert_not_grep "4 GiB cap guard does NOT forget daily/weekly when monthly exhausted" '^restic forget ' /tmp/mock_restic_calls.log
+
+# Test Case 5.4a: R2 Auth — partial env + interactive terminal prompt for missing fields only
+rm -rf /tmp/test_r2_auth_a /tmp/mock_r2_auth_bin
+mkdir -p /tmp/test_r2_auth_a/infra /tmp/mock_r2_auth_bin
+cp /work/vps/.env.example /tmp/test_r2_auth_a/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=preset_pw_123|' /tmp/test_r2_auth_a/infra/.env
+chmod 600 /tmp/test_r2_auth_a/infra/.env
+
+cat > /tmp/mock_r2_auth_bin/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $* KEY=${AWS_ACCESS_KEY_ID:-} REPO=${RESTIC_REPOSITORY:-}" >> /tmp/test_r2_auth_a/restic.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  exit 1
+elif [[ "${1:-}" == "init" ]]; then
+  if [[ "${AWS_ACCESS_KEY_ID:-}" == "bad_key" ]]; then
+    exit 1
+  fi
+  exit 0
 fi
-assert_ok "8 GB quota guard exits with code 1 when repo exceeds R2_MAX_GB" test "$RC_CAP" -eq 1
-assert_grep "8 GB quota guard logs CRITICAL alert" '\[CRITICAL\]' /tmp/test_backup.log
-assert_grep "8 GB quota guard triggers emergency prune (--keep-daily 3)" 'forget --keep-daily 3 --keep-weekly 1 --keep-monthly 1 --prune' /tmp/mock_restic_calls.log
+exit 0
+EOF
+chmod +x /tmp/mock_r2_auth_bin/restic
+
+OUT_I_AUTH_A="/tmp/out_i_auth_a.log"
+PATH="/tmp/mock_r2_auth_bin:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_a \
+ENV_FILE=/tmp/test_r2_auth_a/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_a/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_a/backup.log \
+ENABLE_R2_BACKUP=yes \
+R2_ACCOUNT_ID=env_acc \
+R2_BUCKET=env_bkt \
+  bash -c 'printf "y\nkey_from_tty\nsec_from_tty\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >"$OUT_I_AUTH_A" 2>&1
+assert_ok "5.4a: Partial env + interactive R2 auth exits 0" test "$?" -eq 0
+assert_grep "5.4a: Persisted R2_ACCOUNT_ID=env_acc" '^R2_ACCOUNT_ID=env_acc$' /tmp/test_r2_auth_a/infra/.env
+assert_grep "5.4a: Persisted R2_BUCKET=env_bkt" '^R2_BUCKET=env_bkt$' /tmp/test_r2_auth_a/infra/.env
+assert_grep "5.4a: Persisted R2_ACCESS_KEY_ID=key_from_tty" '^R2_ACCESS_KEY_ID=key_from_tty$' /tmp/test_r2_auth_a/infra/.env
+assert_grep "5.4a: Persisted R2_SECRET_ACCESS_KEY=sec_from_tty" '^R2_SECRET_ACCESS_KEY=sec_from_tty$' /tmp/test_r2_auth_a/infra/.env
+assert_ok "5.4a: .env remains chmod 600" test "$(stat -c '%a' /tmp/test_r2_auth_a/infra/.env)" = "600"
+assert_grep "5.4a: restic init ran with combined env + tty credentials" 'restic init KEY=key_from_tty REPO=s3:https://env_acc\.r2\.cloudflarestorage\.com/env_bkt' /tmp/test_r2_auth_a/restic.log
+
+# Test Case 5.4b: R2 Auth — interactive retry after failed restic init lets user fix typo
+rm -rf /tmp/test_r2_auth_b
+mkdir -p /tmp/test_r2_auth_b/infra
+cp /work/vps/.env.example /tmp/test_r2_auth_b/infra/.env
+sed -i 's|^R2_BUCKET=.*|R2_BUCKET=|' /tmp/test_r2_auth_b/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=preset_pw_456|' /tmp/test_r2_auth_b/infra/.env
+chmod 600 /tmp/test_r2_auth_b/infra/.env
+
+OUT_I_AUTH_B="/tmp/out_i_auth_b.log"
+PATH="/tmp/mock_r2_auth_bin:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_b \
+ENV_FILE=/tmp/test_r2_auth_b/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_b/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_b/backup.log \
+ENABLE_R2_BACKUP=yes \
+  bash -c 'printf "y\nacc1\nbkt1\nbad_key\nbad_sec\ny\nacc1\nbkt1\ngood_key\ngood_sec\n\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >"$OUT_I_AUTH_B" 2>&1
+assert_ok "5.4b: Interactive retry after failed restic init exits 0" test "$?" -eq 0
+assert_grep "5.4b: Retried and persisted R2_ACCESS_KEY_ID=good_key" '^R2_ACCESS_KEY_ID=good_key$' /tmp/test_r2_auth_b/infra/.env
+assert_grep "5.4b: Retried and persisted R2_SECRET_ACCESS_KEY=good_sec" '^R2_SECRET_ACCESS_KEY=good_sec$' /tmp/test_r2_auth_b/infra/.env
 
 # ---------------------------------------------------------------------------
 # Suite J: Section 7.6 — Phase 6 Optional Agents CLI & Automated-Skip Verification
@@ -1653,11 +1835,275 @@ CLI_CODEX_INSTALL_CMD="echo codex >> ${CLI_CALLS_LOG}" \
 CLI_CLAUDE_INSTALL_CMD="echo claude >> ${CLI_CALLS_LOG}" \
 CLI_HERDR_INSTALL_CMD="echo herdr >> ${CLI_CALLS_LOG}" \
 CLI_TOKLESS_INSTALL_CMD="echo tokless >> ${CLI_CALLS_LOG}" \
-  bash -c 'printf "y\nn\nn\n" | /work/vps/install.sh --phase 6 --force-interactive' >"$OUT_J_RE" 2>&1
+  bash -c 'printf "y\nn\nn\nn\nn\nn\n" | /work/vps/install.sh --phase 6 --force-interactive' >"$OUT_J_RE" 2>&1
 assert_grep "Re-run logs [OK] for already-installed Agy" '\[OK\] Agy \(Antigravity CLI\) \(agy\) — already installed\.' "$OUT_J_RE"
 assert_grep "Re-run logs [OK] for already-installed Claude Code" '\[OK\] Claude Code \(claude\) — already installed\.' "$OUT_J_RE"
 assert_grep "Re-run logs [OK] for already-installed tokless" '\[OK\] tokless \(tokless\) — already installed\.' "$OUT_J_RE"
 assert_ok "Re-run did not re-invoke already-installed installers" test "$(wc -l < "$CLI_CALLS_LOG")" -eq 3
+
+# ---------------------------------------------------------------------------
+# Suite K: Reconfiguration Prompts & Safe Cleanup of Older Files/Archives
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite K: Reconfiguration & Safe Cleanup ==="
+
+# K1a: Reconfigure already-configured hostname interactively
+OUT_K1_HOST="/tmp/out_k1_host.log"
+HOSTNAME_FILE=/tmp/test_hostname \
+HOSTS_FILE=/tmp/test_hosts \
+ENV_FILE=/tmp/test_host.env \
+VPS_ARCHIVE_DIR=/tmp/test_k_archives \
+  bash -c 'printf "y\nvps-prod-02\n" | /work/vps/install.sh --phase 1.5 --only hostname --force-interactive' >"$OUT_K1_HOST" 2>&1
+assert_ok "K1a: Hostname interactive reconfiguration exits 0" test "$?" -eq 0
+assert_grep "K1a: Hostname updated to vps-prod-02" '^vps-prod-02$' /tmp/test_hostname
+assert_grep "K1a: /etc/hosts updated to vps-prod-02" '^127\.0\.1\.1 vps-prod-02$' /tmp/test_hosts
+assert_grep "K1a: .env updated to VPS_HOSTNAME=vps-prod-02" '^VPS_HOSTNAME=vps-prod-02$' /tmp/test_host.env
+
+# K1b: Reconfigure already-configured timezone interactively
+OUT_K1_TZ="/tmp/out_k1_tz.log"
+ENV_FILE=/tmp/tz_test.env \
+  bash -c 'printf "y\nUTC\n" | /work/vps/install.sh --phase 1.5 --only timezone --force-interactive' >"$OUT_K1_TZ" 2>&1
+assert_ok "K1b: Timezone interactive reconfiguration exits 0" test "$?" -eq 0
+assert_grep "K1b: /etc/timezone updated to UTC" '^UTC$' /etc/timezone
+assert_grep "K1b: .env updated to VPS_TIMEZONE=UTC" '^VPS_TIMEZONE=UTC$' /tmp/tz_test.env
+
+# K1c: Reconfigure already-active 1x RAM swap interactively -> resize to 1/2 RAM
+OUT_K1_SWAP="/tmp/out_k1_swap.log"
+PATH="${MOCK_SWAP}:${PATH}" \
+MEMINFO_FILE=/tmp/test_meminfo \
+SWAPFILE_PATH=/tmp/test_swapfile \
+FSTAB_FILE=/tmp/test_fstab_swap \
+SYSCTL_SWAP_FILE=/tmp/test_sysctl_swap.conf \
+SWAP_SKIP_SPACE_CHECK=1 \
+VPS_ARCHIVE_DIR=/tmp/test_k_archives \
+  bash -c 'printf "y\n2\n\n" | /work/vps/install.sh --only swap --force-interactive' >"$OUT_K1_SWAP" 2>&1
+assert_ok "K1c: Swap interactive reconfiguration exits 0" test "$?" -eq 0
+assert_grep "K1c: Swap resized from 8192 to 4096 MiB" '4096 MiB' "$OUT_K1_SWAP"
+assert_ok "K1c: fstab still has exactly 1 swap entry" test "$(grep -c '/tmp/test_swapfile' /tmp/test_fstab_swap)" -eq 1
+
+# K1d: Reconfigure/reinstall already-installed Phase 6 CLI tool (agy)
+OUT_K1_CLI="/tmp/out_k1_cli.log"
+ENABLE_AGENTS_CLI=ask \
+INSTALL_CLI_AGY=ask \
+INSTALL_CLI_CODEX=ask \
+INSTALL_CLI_CLAUDE=ask \
+INSTALL_CLI_HERDR=ask \
+INSTALL_CLI_TOKLESS=ask \
+CLI_AGY_INSTALL_CMD="echo agy >> ${CLI_CALLS_LOG}" \
+CLI_CODEX_INSTALL_CMD="echo codex >> ${CLI_CALLS_LOG}" \
+CLI_CLAUDE_INSTALL_CMD="echo claude >> ${CLI_CALLS_LOG}" \
+CLI_HERDR_INSTALL_CMD="echo herdr >> ${CLI_CALLS_LOG}" \
+CLI_TOKLESS_INSTALL_CMD="echo tokless >> ${CLI_CALLS_LOG}" \
+  bash -c 'printf "y\ny\nn\nn\nn\nn\n" | /work/vps/install.sh --phase 6 --force-interactive' >"$OUT_K1_CLI" 2>&1
+assert_ok "K1d: Phase 6 reinstall of agy exits 0" test "$?" -eq 0
+assert_ok "K1d: Agy installer re-invoked (total calls = 4)" test "$(wc -l < "$CLI_CALLS_LOG")" -eq 4
+
+# K2: Traefik reconfiguration (Hostinger DNS-01 -> Tailscale MagicDNS) & safe cleanup
+OUT_K2="/tmp/out_k2_traefik.log"
+PATH="/tmp/mock_ts_dns_bin:${MOCK_DOCKER}:${PATH}" \
+TAILSCALE_IP=100.80.90.100 \
+ENV_FILE=/tmp/test_hst_master.env \
+TRAEFIK_DIR=/tmp/srv/traefik_hst \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_hst/.env \
+TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+VPS_ARCHIVE_DIR=/tmp/test_k_archives \
+  bash -c 'printf "y\n1\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_K2" 2>&1
+assert_ok "K2: Traefik interactive reconfiguration exits 0" test "$?" -eq 0
+assert_grep "K2: BASE_DOMAIN updated to Tailscale MagicDNS" '^BASE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_hst_master.env
+assert_grep "K2: PIHOLE_DOMAIN propagated to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_hst_master.env
+assert_grep "K2: WINDMILL_DOMAIN propagated to MagicDNS" '^WINDMILL_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_hst_master.env
+assert_not_grep "K2: Stale HOSTINGER_API_TOKEN cleaned from traefik .env" '^HOSTINGER_API_TOKEN=' /tmp/srv/traefik_hst/.env
+assert_ok "K2: Stale .dns-records-synced stamp cleaned" test ! -f /tmp/srv/traefik_hst/.dns-records-synced
+assert_ok "K2: acme/acme.json preserved (never deleted)" test -f /tmp/srv/traefik_hst/acme/acme.json
+assert_ok "K2: Traefik config archived under VPS_ARCHIVE_DIR/traefik" bash -c 'ls /tmp/test_k_archives/traefik/*.bak >/dev/null 2>&1'
+
+# K3: Prometheus reconfiguration (disable remote_write Basic Auth) & stale secret cleanup
+mkdir -p /tmp/test_prom_rw/infra/prometheus/data
+echo "keep-tsdb" > /tmp/test_prom_rw/infra/prometheus/data/01KEEPME
+OUT_K3="/tmp/out_k3_prom.log"
+SRV_ROOT=/tmp/test_prom_rw \
+ENV_FILE=/tmp/test_prom_rw/infra/.env \
+VPS_ARCHIVE_DIR=/tmp/test_k_archives \
+  bash -c 'printf "y\nn\nn\n" | /work/vps/install.sh --phase 3 --only prometheus --force-interactive' >"$OUT_K3" 2>&1
+assert_ok "K3: Prometheus interactive reconfiguration exits 0" test "$?" -eq 0
+assert_ok "K3: Obsolete remote_write_password file removed" test ! -f /tmp/test_prom_rw/infra/prometheus/remote_write_password
+assert_not_grep "K3: remote_write section removed from prometheus.yml" '^remote_write:' /tmp/test_prom_rw/infra/prometheus/prometheus.yml
+assert_ok "K3: Prometheus TSDB data/01KEEPME preserved" test -f /tmp/test_prom_rw/infra/prometheus/data/01KEEPME
+
+# K4: Archive pruning & protected path safety
+rm -rf /tmp/test_k4_archives /tmp/test_k4_apt
+mkdir -p /tmp/test_k4_apt
+for _i in 1 2 3 4; do
+  UNATTENDED_CONF_FILE=/tmp/test_k4_apt/52vps-onboard-security \
+  APT_AUTO_UPGRADES_FILE=/tmp/test_k4_apt/20auto-upgrades \
+  VPS_ARCHIVE_DIR=/tmp/test_k4_archives \
+  VPS_RECONFIG_KEEP_ARCHIVES=2 \
+    bash -c 'printf "y\n\n" | /work/vps/install.sh --phase 1.5 --only unattended-upgrades --force-interactive' >/dev/null 2>&1
+done
+assert_ok "K4: Archive pruning keeps at most 2 archives in VPS_ARCHIVE_DIR/apt" bash -c 'test "$(ls /tmp/test_k4_archives/apt/*.bak 2>/dev/null | wc -l)" -le 2'
+assert_ok "K4: Zero .bak files left inside apt.conf.d drop-in directory" bash -c 'test "$(ls /tmp/test_k4_apt/*.bak* 2>/dev/null | wc -l)" -eq 0'
+
+assert_ok "K4: safe_remove_file refuses protected paths" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  mkdir -p /tmp/prot_srv/data/postgres/pgdata /tmp/prot_srv/traefik/acme /tmp/prot_srv/infra
+  touch /tmp/prot_srv/data/postgres/pgdata/base /tmp/prot_srv/traefik/acme/acme.json /tmp/prot_srv/infra/.env
+  SRV_ROOT=/tmp/prot_srv ENV_FILE=/tmp/prot_srv/infra/.env
+  ! safe_remove_file /tmp/prot_srv/data/postgres/pgdata/base "test" 2>/dev/null &&
+  ! safe_remove_file /tmp/prot_srv/traefik/acme/acme.json "test" 2>/dev/null &&
+  ! safe_remove_file /tmp/prot_srv/infra/.env "test" 2>/dev/null &&
+  test -f /tmp/prot_srv/data/postgres/pgdata/base &&
+  test -f /tmp/prot_srv/traefik/acme/acme.json &&
+  test -f /tmp/prot_srv/infra/.env
+'
+
+# K5: Dry-run reconfigure preview & zero mutations
+OUT_K5="/tmp/out_k5_dry.log"
+HOSTNAME_FILE=/tmp/test_hostname \
+HOSTS_FILE=/tmp/test_hosts \
+ENV_FILE=/tmp/test_host.env \
+  /work/vps/install.sh --phase 1.5 --only hostname --dry-run >"$OUT_K5" 2>&1
+assert_ok "K5: Dry-run on configured hostname exits 0" test "$?" -eq 0
+assert_grep "K5: Dry-run logs Would prompt: Reconfigure Host hostname" 'Would prompt: Reconfigure Host hostname' "$OUT_K5"
+assert_grep "K5: Dry-run leaves hostname untouched" '^vps-prod-02$' /tmp/test_hostname
+
+# ---------------------------------------------------------------------------
+# Suite L: OpenBot Server Import (Zip, Unzipped Dir, /data, URL, Pasted curl, Security)
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite L: OpenBot Server Import ==="
+rm -rf /tmp/test_ob_imports /tmp/test_ob_l1 /tmp/test_ob_l2 /tmp/test_ob_l3 /tmp/test_ob_l4 /tmp/test_ob_l5 /tmp/test_ob_l6 /tmp/mock_ob_docker /tmp/should_not_exist.zip /tmp/pwned_ob /tmp/pwned_zipslip.txt
+mkdir -p /tmp/test_ob_imports/unpacked_transfer/agents/a1 /tmp/test_ob_imports/data_src/data /tmp/mock_ob_docker
+
+printf '{"format":"instance-transfer-v1","agents":["a1"]}\n' > /tmp/test_ob_imports/unpacked_transfer/openbot-transfer.json
+printf '# Agent 1\n' > /tmp/test_ob_imports/unpacked_transfer/agents/a1/agent.md
+printf 'sqlite-dummy-db\n' > /tmp/test_ob_imports/data_src/data/openbot.db
+printf '{"theme":"dark"}\n' > /tmp/test_ob_imports/data_src/data/settings.json
+
+python3 - <<'PY'
+import os, zipfile
+
+# Create transfer zip
+with zipfile.ZipFile("/tmp/test_ob_imports/my-server.zip", "w") as zf:
+    zf.write("/tmp/test_ob_imports/unpacked_transfer/openbot-transfer.json", "openbot-transfer.json")
+    zf.write("/tmp/test_ob_imports/unpacked_transfer/agents/a1/agent.md", "agents/a1/agent.md")
+
+# Create /data zip
+with zipfile.ZipFile("/tmp/test_ob_imports/server-data.zip", "w") as zf:
+    zf.write("/tmp/test_ob_imports/data_src/data/openbot.db", "data/openbot.db")
+    zf.write("/tmp/test_ob_imports/data_src/data/settings.json", "data/settings.json")
+
+# Create malicious Zip-Slip archive
+with zipfile.ZipFile("/tmp/test_ob_imports/evil-zipslip.zip", "w") as zf:
+    zf.writestr("../../pwned_zipslip.txt", "evil")
+PY
+
+cp /tmp/test_ob_imports/my-server.zip /tmp/test_ob_imports/download_no_ext
+
+# Mock docker for L1 (reports openbot running and CLI supporting 'import')
+cat > /tmp/mock_ob_docker/docker <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> /tmp/mock_ob_docker/calls.log
+case "${1:-}" in
+  compose)
+    if [[ "${2:-}" == "version" ]]; then echo "Docker Compose version v5.8.1"; fi
+    exit 0
+    ;;
+  info) exit 0 ;;
+  ps) echo "openbot"; exit 0 ;;
+  exec)
+    if [[ "$*" == *"--help"* ]]; then
+      printf 'Usage: openbot <command>\n  login   Authenticate server\n  import  Import server transfer zip\n'
+      exit 0
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+chmod +x /tmp/mock_ob_docker/docker
+: > /tmp/mock_ob_docker/calls.log
+
+# L1: Interactive local .zip transfer package + CLI auto-import
+OUT_L1="/tmp/out_l1.log"
+PATH="/tmp/mock_ob_docker:${PATH}" \
+SRV_ROOT=/tmp/test_ob_l1 \
+ENV_FILE=/tmp/test_ob_l1/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  bash -c 'printf "y\n/tmp/test_ob_imports/my-server.zip\n" | /work/vps/install.sh --phase 4 --only openbot --force-interactive' >"$OUT_L1" 2>&1
+assert_ok "L1: Interactive local .zip OpenBot import exits 0" test "$?" -eq 0
+assert_ok "L1: Staged my-server.zip under workspace/imports" test -f /tmp/test_ob_l1/openbot/workspace/imports/my-server.zip
+assert_ok "L1: Staged zip owned by 1000:1000" test "$(stat -c '%u:%g' /tmp/test_ob_l1/openbot/workspace/imports/my-server.zip)" = "1000:1000"
+assert_grep "L1: Invoked docker exec openbot openbot import" 'docker exec openbot openbot import /workspace/imports/my-server\.zip' /tmp/mock_ob_docker/calls.log
+
+# L2: Local unzipped transfer directory -> packed into workspace/imports/unpacked_transfer.zip
+OUT_L2="/tmp/out_l2.log"
+SRV_ROOT=/tmp/test_ob_l2 \
+ENV_FILE=/tmp/test_ob_l2/infra/.env \
+ENABLE_OPENBOT=yes \
+ENABLE_OPENBOT_IMPORT=yes \
+OPENBOT_IMPORT_SOURCE=/tmp/test_ob_imports/unpacked_transfer \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >"$OUT_L2" 2>&1
+assert_ok "L2: Unzipped transfer directory import exits 0" test "$?" -eq 0
+assert_ok "L2: Packed transfer zip contains openbot-transfer.json at root" python3 -c '
+import zipfile
+with zipfile.ZipFile("/tmp/test_ob_l2/openbot/workspace/imports/unpacked_transfer.zip") as zf:
+    assert "openbot-transfer.json" in zf.namelist()
+'
+
+# L3: Local /data .zip archive -> extracted into workspace/data with 1000:1000 ownership
+OUT_L3="/tmp/out_l3.log"
+SRV_ROOT=/tmp/test_ob_l3 \
+ENV_FILE=/tmp/test_ob_l3/infra/.env \
+ENABLE_OPENBOT=yes \
+ENABLE_OPENBOT_IMPORT=yes \
+OPENBOT_IMPORT_SOURCE=/tmp/test_ob_imports/server-data.zip \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >"$OUT_L3" 2>&1
+assert_ok "L3: /data .zip archive import exits 0" test "$?" -eq 0
+assert_grep "L3: Extracted openbot.db into workspace/data" '^sqlite-dummy-db$' /tmp/test_ob_l3/openbot/workspace/data/openbot.db
+assert_ok "L3: Extracted openbot.db owned by 1000:1000" test "$(stat -c '%u:%g' /tmp/test_ob_l3/openbot/workspace/data/openbot.db)" = "1000:1000"
+
+# L4: Plain URL download (file:// without .zip extension, magic-byte detection)
+OUT_L4="/tmp/out_l4.log"
+SRV_ROOT=/tmp/test_ob_l4 \
+ENV_FILE=/tmp/test_ob_l4/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_IMPORT_SOURCE=file:///tmp/test_ob_imports/download_no_ext \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >"$OUT_L4" 2>&1
+assert_ok "L4: URL download without extension exits 0" test "$?" -eq 0
+assert_ok "L4: Magic-byte detected zip staged as download_no_ext.zip" test -f /tmp/test_ob_l4/openbot/workspace/imports/download_no_ext.zip
+
+# L5: Pasted curl command with headers & ignored -o flag
+OUT_L5="/tmp/out_l5.log"
+SRV_ROOT=/tmp/test_ob_l5 \
+ENV_FILE=/tmp/test_ob_l5/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_IMPORT_SOURCE='curl -fsSL -H "Authorization: Bearer tok123" "file:///tmp/test_ob_imports/my-server.zip" -o /tmp/should_not_exist.zip' \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >"$OUT_L5" 2>&1
+assert_ok "L5: Pasted curl command import exits 0" test "$?" -eq 0
+assert_ok "L5: Ignored -o /tmp/should_not_exist.zip flag" test ! -f /tmp/should_not_exist.zip
+assert_ok "L5: Staged my-server.zip from pasted curl command" test -f /tmp/test_ob_l5/openbot/workspace/imports/my-server.zip
+
+# L6: Security guards — command injection in pasted curl & Zip-Slip rejection
+assert_ok "L6a: Rejects shell injection in pasted curl command" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/03_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "curl file:///tmp/test_ob_imports/my-server.zip; touch /tmp/pwned_ob" /tmp/test_ob_l6 >/dev/null 2>&1 &&
+  test ! -f /tmp/pwned_ob
+'
+assert_ok "L6b: Rejects Zip-Slip path traversal archive" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/03_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-zipslip.zip" /tmp/test_ob_l6 >/dev/null 2>&1 &&
+  test ! -f /tmp/pwned_zipslip.txt
+'
 
 # ---------------------------------------------------------------------------
 # Final Summary
