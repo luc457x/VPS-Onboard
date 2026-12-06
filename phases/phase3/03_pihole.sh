@@ -95,9 +95,28 @@ pihole_apply() {
   TRAEFIK_CERT_RESOLVER="$(_pihole_expected_cert_resolver "$PIHOLE_DOMAIN")"
   export PIHOLE_TRAEFIK_ENTRYPOINT
   PIHOLE_TRAEFIK_ENTRYPOINT="$(_pihole_expected_entrypoint "$PIHOLE_DOMAIN")"
-  export PIHOLE_WEBPASSWORD="${PIHOLE_WEBPASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "PIHOLE_WEBPASSWORD" "${dir}/.env"
   export PIHOLE_UPSTREAM_DNS_1="${PIHOLE_UPSTREAM_DNS_1:-1.1.1.1}"
   export PIHOLE_UPSTREAM_DNS_2="${PIHOLE_UPSTREAM_DNS_2:-9.9.9.9}"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local in_val=""
+    printf 'Pi-hole primary upstream DNS [%s]: ' "$PIHOLE_UPSTREAM_DNS_1"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export PIHOLE_UPSTREAM_DNS_1="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "PIHOLE_UPSTREAM_DNS_1" "$PIHOLE_UPSTREAM_DNS_1" "$ENV_FILE" || true
+    fi
+    printf 'Pi-hole secondary upstream DNS [%s]: ' "$PIHOLE_UPSTREAM_DNS_2"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export PIHOLE_UPSTREAM_DNS_2="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "PIHOLE_UPSTREAM_DNS_2" "$PIHOLE_UPSTREAM_DNS_2" "$ENV_FILE" || true
+    fi
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/docker-compose.yml" "pihole" || true
+    archive_config_file "${dir}/.env" "pihole" || true
+  fi
 
   render_env_file "${dir}/.env" \
     TAILSCALE_IP VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
@@ -151,6 +170,10 @@ EOF
   chmod 644 "${dir}/docker-compose.yml"
 
   compose_up_stack "$dir" "Pi-hole DNS" || return 1
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "pihole" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
   if [[ "$PIHOLE_TRAEFIK_ENTRYPOINT" == "pihole" ]]; then
     log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}:8443/admin"
   else

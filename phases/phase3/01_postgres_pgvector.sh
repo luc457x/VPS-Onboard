@@ -21,6 +21,11 @@ postgres_check() {
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres' || return 1
   fi
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "postgres" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
+
   return 0
 }
 
@@ -53,10 +58,16 @@ postgres_apply() {
   export POSTGRES_MEMSWAP_LIMIT
   POSTGRES_MEMSWAP_LIMIT="$(calc_memswap_limit "$POSTGRES_MEM_LIMIT" "$POSTGRES_SWAP_ADD")" || return 1
 
-  export POSTGRES_SUPERUSER_PASSWORD="${POSTGRES_SUPERUSER_PASSWORD:-$(generate_secret_hex24)}"
-  export WINDMILL_DB_PASSWORD="${WINDMILL_DB_PASSWORD:-$(generate_secret_hex24)}"
-  export APP_DB_PASSWORD="${APP_DB_PASSWORD:-$(generate_secret_hex24)}"
-  export POSTGRES_EXPORTER_PASSWORD="${POSTGRES_EXPORTER_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "POSTGRES_SUPERUSER_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "WINDMILL_DB_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "APP_DB_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "POSTGRES_EXPORTER_PASSWORD" "${dir}/.env"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/conf/postgresql.conf" "postgres" || true
+    archive_config_file "${dir}/docker-compose.yml" "postgres" || true
+    archive_config_file "${dir}/.env" "postgres" || true
+  fi
 
   cat > "${dir}/conf/postgresql.conf" <<EOF
 # Managed by VPS-Onboard — PostgreSQL 16 tuned for 8 GB shared VPS
@@ -303,6 +314,11 @@ EOF
       -e JEV_EMBEDDING_DIM="${JEV_EMBEDDING_DIM}" \
       postgres /docker-entrypoint-initdb.d/02-jev-hybrid-schema.sh >/dev/null 2>&1 \
       || log_warn "Could not auto-apply 02-jev-hybrid-schema.sh on running postgres."
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "postgres" || true
+    cleanup_stale_temp_files "$dir" || true
   fi
 
   return 0

@@ -12,6 +12,7 @@ DNS_AUTO_RECORD_TTL="${DNS_AUTO_RECORD_TTL:-300}"
 _DNS_LAST_BODY=""
 _DNS_LAST_STATUS=""
 _DNS_AUTH_FAILED=0
+_DNS_SYNC_DECLINED_THIS_RUN=0
 
 dns_records_state_file() {
   printf '%s/.dns-records-synced\n' "${TRAEFIK_DIR:-/srv/traefik}"
@@ -451,8 +452,10 @@ dns_records_apply() {
     if [[ -z "$token" && -f "${TRAEFIK_ENV_FILE:-}" ]]; then
       token="$(load_env_var "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
     fi
-    if [[ -z "$token" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
-      token="$(prompt_secret_or_env HOSTINGER_API_TOKEN "Hostinger API Token (hPanel -> Profile -> API)" "")"
+    if [[ -z "$token" || "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      local prev_tok="$token"
+      HOSTINGER_API_TOKEN=""
+      token="$(prompt_secret_or_env HOSTINGER_API_TOKEN "Hostinger API Token (hPanel -> Profile -> API${prev_tok:+; Enter to keep existing})" "$prev_tok")"
       if [[ -n "$token" ]]; then
         _traefik_persist_master_var "HOSTINGER_API_TOKEN" "$token"
         if [[ -f "${TRAEFIK_ENV_FILE:-}" ]]; then
@@ -469,8 +472,10 @@ dns_records_apply() {
     if [[ -z "$token" && -f "${TRAEFIK_ENV_FILE:-}" ]]; then
       token="$(load_env_var "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
     fi
-    if [[ -z "$token" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
-      token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit)" "")"
+    if [[ -z "$token" || "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      local prev_tok="$token"
+      CF_DNS_API_TOKEN=""
+      token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit${prev_tok:+; Enter to keep existing})" "$prev_tok")"
       if [[ -n "$token" ]]; then
         _traefik_persist_master_var "CF_DNS_API_TOKEN" "$token"
         if [[ -f "${TRAEFIK_ENV_FILE:-}" ]]; then
@@ -553,9 +558,7 @@ traefik_maybe_sync_dns_records() {
     "ENABLE_DNS_AUTO_RECORDS" \
     "Automatically create/update Tailscale DNS A records (${fqdns_csv} -> ${ts_ip}) via ${provider_label} API?" \
     "Skip if you prefer to add the A records manually in ${provider_label}."; then
-    if is_interactive && [[ "$DRY_RUN" != "1" && "${ENABLE_DNS_AUTO_RECORDS:-ask}" == "ask" ]]; then
-      _traefik_persist_master_var "ENABLE_DNS_AUTO_RECORDS" "no"
-    fi
+    _DNS_SYNC_DECLINED_THIS_RUN=1
     return 0
   fi
 
@@ -573,6 +576,9 @@ traefik_maybe_sync_dns_records() {
 }
 
 run_block_dns_records() {
+  if [[ "${_DNS_SYNC_DECLINED_THIS_RUN:-0}" == "1" && -z "${ONLY_MODULES:-}" ]]; then
+    return 0
+  fi
   if ! dns_records_applicable; then
     if [[ -n "${ONLY_MODULES:-}" ]]; then
       log_section "Phase 2: Tailscale DNS A Records"

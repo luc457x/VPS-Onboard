@@ -12,6 +12,7 @@ TRAEFIK_DIR="${TRAEFIK_DIR:-/srv/traefik}"
 TRAEFIK_ENV_FILE="${TRAEFIK_ENV_FILE:-${TRAEFIK_DIR}/.env}"
 TRAEFIK_SKIP_DEFAULT_PATHS="${TRAEFIK_SKIP_DEFAULT_PATHS:-0}"
 TRAEFIK_DETECTED_REASON=""
+_TRAEFIK_DOMAIN_CONFIGURED_THIS_RUN=0
 
 if ! declare -F traefik_maybe_sync_dns_records >/dev/null 2>&1; then
   _TRAEFIK_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,7 +98,7 @@ _traefik_apply_tailscale_mode() {
   local var="" cur=""
   for var in TRAEFIK_DASHBOARD_DOMAIN PIHOLE_DOMAIN WINDMILL_DOMAIN OPENBOT_DOMAIN; do
     cur="${!var:-}"
-    if is_placeholder_domain "$cur" || [[ -n "$old_base" && "$cur" == *".${old_base}" ]]; then
+    if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] || is_placeholder_domain "$cur" || [[ -n "$old_base" && ( "$cur" == "$old_base" || "$cur" == *".${old_base}" ) ]]; then
       _traefik_persist_master_var "$var" "$ts_dns"
     fi
   done
@@ -109,11 +110,18 @@ _traefik_apply_tailscale_mode() {
 }
 
 traefik_configure_domain_and_tls() {
+  local prev_base="${BASE_DOMAIN:-}"
   local domain_mode="${TRAEFIK_DOMAIN_MODE:-ask}"
   domain_mode="${domain_mode,,}"
 
-  if [[ -z "$domain_mode" || "$domain_mode" == "ask" ]]; then
-    if ! is_placeholder_domain "${BASE_DOMAIN:-}"; then
+  local force_prompt=0
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    force_prompt=1
+    log_info "Current Traefik domain/TLS settings: BASE_DOMAIN=${BASE_DOMAIN:-unset}, mode=${TRAEFIK_DOMAIN_MODE:-ask}, acme=${TRAEFIK_ACME_MODE:-ask}, dns=${TRAEFIK_DNS_PROVIDER:-ask}"
+  fi
+
+  if [[ "$force_prompt" -eq 1 || -z "$domain_mode" || "$domain_mode" == "ask" ]]; then
+    if [[ "$force_prompt" -eq 0 ]] && ! is_placeholder_domain "${BASE_DOMAIN:-}"; then
       if is_tailscale_dns_domain "$BASE_DOMAIN"; then
         domain_mode="tailscale"
       else
@@ -151,19 +159,28 @@ traefik_configure_domain_and_tls() {
   case "$domain_mode" in
     custom)
       local base="${BASE_DOMAIN:-}"
-      if is_placeholder_domain "$base"; then
+      if [[ "$force_prompt" -eq 1 ]] || is_placeholder_domain "$base" || is_tailscale_dns_domain "$base"; then
         if ! is_interactive || [[ "$DRY_RUN" == "1" ]]; then
           log_err "BASE_DOMAIN is unset or still placeholder 'example.com' in custom domain mode."
           return 1
         fi
+        local default_custom=""
+        if ! is_placeholder_domain "$base" && ! is_tailscale_dns_domain "$base"; then
+          default_custom="$base"
+        fi
         local input=""
-        printf 'Enter your root domain (e.g. mydomain.com): ' >&2
+        if [[ -n "$default_custom" ]]; then
+          printf 'Enter your root domain (e.g. mydomain.com) [%s]: ' "$default_custom" >&2
+        else
+          printf 'Enter your root domain (e.g. mydomain.com): ' >&2
+        fi
         if ! IFS= read -r input; then
           printf '\n' >&2
           return 1
         fi
         input="${input#"${input%%[![:space:]]*}"}"
         input="${input%"${input##*[![:space:]]}"}"
+        input="${input:-$default_custom}"
         input="${input#https://}"
         input="${input#http://}"
         input="${input%%/*}"
@@ -182,7 +199,7 @@ traefik_configure_domain_and_tls() {
       local dns_provider="$raw_dns_prov"
 
       local needs_tls_provider_prompt=0
-      if [[ -z "$acme_mode" || "$acme_mode" == "ask" || "$acme_mode" == "tailscale" ]]; then
+      if [[ "$force_prompt" -eq 1 || -z "$acme_mode" || "$acme_mode" == "ask" || "$acme_mode" == "tailscale" ]]; then
         needs_tls_provider_prompt=1
       elif [[ "$acme_mode" == "dns01" && "$dns_provider" != "hostinger" && "$dns_provider" != "cloudflare" ]]; then
         needs_tls_provider_prompt=1
@@ -247,7 +264,7 @@ traefik_configure_domain_and_tls() {
       _traefik_persist_master_var "TRAEFIK_DOMAIN_MODE" "custom"
       _traefik_persist_master_var "BASE_DOMAIN" "$base"
 
-      local pair="" var="" prefix=""
+      local pair="" var="" prefix="" cur_val=""
       for pair in \
         "TRAEFIK_DASHBOARD_DOMAIN:traefik" \
         "PIHOLE_DOMAIN:pihole" \
@@ -255,16 +272,19 @@ traefik_configure_domain_and_tls() {
         "OPENBOT_DOMAIN:openbot"; do
         var="${pair%%:*}"
         prefix="${pair#*:}"
-        if is_placeholder_domain "${!var:-}"; then
+        cur_val="${!var:-}"
+        if [[ "$force_prompt" -eq 1 ]] || is_placeholder_domain "$cur_val" || is_tailscale_dns_domain "$cur_val" || [[ -n "$prev_base" && ( "$cur_val" == "$prev_base" || "$cur_val" == *".${prev_base}" ) ]]; then
           _traefik_persist_master_var "$var" "${prefix}.${base}"
         fi
       done
 
       local acme_email="${TRAEFIK_ACME_EMAIL:-}"
-      if [[ -z "$acme_email" || "$acme_email" == "admin@example.com" ]]; then
+      if [[ "$force_prompt" -eq 1 || -z "$acme_email" || "$acme_email" == "admin@example.com" ]]; then
         if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          local default_email=""
+          [[ -n "$acme_email" && "$acme_email" != "admin@example.com" ]] && default_email="$acme_email"
           TRAEFIK_ACME_EMAIL=""
-          acme_email="$(prompt_value_or_env TRAEFIK_ACME_EMAIL "Let's Encrypt ACME email (for TLS certificate notices)" "")"
+          acme_email="$(prompt_value_or_env TRAEFIK_ACME_EMAIL "Let's Encrypt ACME email (for TLS certificate notices)" "$default_email")"
           acme_email="${acme_email#"${acme_email%%[![:space:]]*}"}"
           acme_email="${acme_email%"${acme_email##*[![:space:]]}"}"
           if [[ -n "$acme_email" ]]; then
@@ -280,9 +300,11 @@ traefik_configure_domain_and_tls() {
         _traefik_persist_master_var "TRAEFIK_DNS_PROVIDER" "$dns_provider"
 
         if [[ "$dns_provider" == "hostinger" ]]; then
-          if [[ -z "${HOSTINGER_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          if [[ "$force_prompt" -eq 1 || -z "${HOSTINGER_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+            local prev_hst="${HOSTINGER_API_TOKEN:-}"
+            HOSTINGER_API_TOKEN=""
             local hst_token=""
-            hst_token="$(prompt_secret_or_env HOSTINGER_API_TOKEN "Hostinger API Token (hPanel -> Profile -> API)" "")"
+            hst_token="$(prompt_secret_or_env HOSTINGER_API_TOKEN "Hostinger API Token (hPanel -> Profile -> API${prev_hst:+; Enter to keep existing})" "$prev_hst")"
             if [[ -n "$hst_token" ]]; then
               _traefik_persist_master_var "HOSTINGER_API_TOKEN" "$hst_token"
             fi
@@ -291,9 +313,11 @@ traefik_configure_domain_and_tls() {
           ts_ip_hint="$(resolve_tailscale_ip 2>/dev/null || printf '<VPS_TAILSCALE_IP>')"
           log_info "Hostinger DNS-01 enabled for *.${base} (target Tailscale IP: ${ts_ip_hint})."
         else
-          if [[ -z "${CF_DNS_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          if [[ "$force_prompt" -eq 1 || -z "${CF_DNS_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+            local prev_cf="${CF_DNS_API_TOKEN:-}"
+            CF_DNS_API_TOKEN=""
             local cf_token=""
-            cf_token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit)" "")"
+            cf_token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit${prev_cf:+; Enter to keep existing})" "$prev_cf")"
             if [[ -n "$cf_token" ]]; then
               _traefik_persist_master_var "CF_DNS_API_TOKEN" "$cf_token"
             fi
@@ -313,7 +337,7 @@ traefik_configure_domain_and_tls() {
       ;;
 
     tailscale)
-      _traefik_apply_tailscale_mode "" || return 1
+      _traefik_apply_tailscale_mode "$prev_base" || return 1
       ;;
 
     skip|*)
@@ -321,6 +345,7 @@ traefik_configure_domain_and_tls() {
       ;;
   esac
 
+  _TRAEFIK_DOMAIN_CONFIGURED_THIS_RUN=1
   return 0
 }
 
@@ -401,21 +426,29 @@ EOF
     [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
     set_env_var "TRAEFIK_DNS_PROVIDER" "$dns_prov" "$target" || return 1
     if [[ "$dns_prov" == "hostinger" ]]; then
+      remove_env_var "CF_DNS_API_TOKEN" "$target" || true
       if [[ -n "${HOSTINGER_API_TOKEN:-}" ]]; then
         set_env_var "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$target" || return 1
       elif ! grep -Eq '^[[:space:]]*HOSTINGER_API_TOKEN=' "$target"; then
         set_env_var "HOSTINGER_API_TOKEN" "" "$target" || return 1
       fi
     else
+      remove_env_var "HOSTINGER_API_TOKEN" "$target" || true
       if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
         set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$target" || return 1
       elif ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$target"; then
         set_env_var "CF_DNS_API_TOKEN" "" "$target" || return 1
       fi
     fi
+  else
+    remove_env_var "HOSTINGER_API_TOKEN" "$target" || true
+    remove_env_var "CF_DNS_API_TOKEN" "$target" || true
+    remove_env_var "TRAEFIK_DNS_PROVIDER" "$target" || true
   fi
   if [[ -n "$ts_ip" ]]; then
     set_env_var "TAILSCALE_IP" "$ts_ip" "$target" || return 1
+  elif ! traefik_is_tailscale_mode; then
+    remove_env_var "TAILSCALE_IP" "$target" || true
   fi
   return 0
 }
@@ -701,7 +734,28 @@ traefik_show_status() {
   log_info "No existing Traefik container, systemd unit, config, or port 80/443 listener detected."
 }
 
+traefik_cleanup_stale_state() {
+  if declare -F dns_records_applicable >/dev/null 2>&1 && ! dns_records_applicable; then
+    local stamp_file="${TRAEFIK_DIR}/.dns-records-synced"
+    if [[ -f "$stamp_file" ]]; then
+      safe_remove_file "$stamp_file" "DNS auto-records no longer applicable" || true
+    fi
+  fi
+  prune_old_archives "traefik" || true
+  cleanup_stale_temp_files "$TRAEFIK_DIR" || true
+  return 0
+}
+
 traefik_apply() {
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${TRAEFIK_DIR}/conf/traefik.yml" "traefik" || true
+    archive_config_file "${TRAEFIK_DIR}/docker-compose.yml" "traefik" || true
+    archive_config_file "$TRAEFIK_ENV_FILE" "traefik" || true
+    if [[ -f "${TRAEFIK_DIR}/.dns-records-synced" ]]; then
+      safe_remove_file "${TRAEFIK_DIR}/.dns-records-synced" "invalidated by Traefik reconfiguration" || true
+    fi
+  fi
+
   traefik_configure_domain_and_tls || return 1
 
   mkdir -p "${TRAEFIK_DIR}/conf" "${TRAEFIK_DIR}/dynamic" "${TRAEFIK_DIR}/acme" || return 1
@@ -731,13 +785,16 @@ traefik_apply() {
     if prompt_yes_no \
       "Start Traefik now with 'docker compose -f ${TRAEFIK_DIR}/docker-compose.yml up -d'?" \
       "Skip so you can review ${TRAEFIK_ENV_FILE} and ${TRAEFIK_DIR}/conf/traefik.yml first."; then
-      docker compose -f "${TRAEFIK_DIR}/docker-compose.yml" up -d || return 1
-      log_ok "Traefik started."
+      compose_up_stack "$TRAEFIK_DIR" "Traefik" || return 1
     else
       log_skip "Traefik startup deferred. Start later with: docker compose -f ${TRAEFIK_DIR}/docker-compose.yml up -d"
     fi
   else
     log_info "Start Traefik later (once Docker is running) with: docker compose -f ${TRAEFIK_DIR}/docker-compose.yml up -d"
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    traefik_cleanup_stale_state
   fi
   return 0
 }
@@ -749,6 +806,37 @@ run_block_traefik() {
     log_ok "Traefik already detected — leaving existing configuration untouched."
     log_info "Detected via: ${TRAEFIK_DETECTED_REASON}"
     COUNT_OK=$((COUNT_OK + 1))
+
+    local is_managed=0
+    if declare -F _traefik_is_managed_static >/dev/null 2>&1 && _traefik_is_managed_static "${TRAEFIK_DIR}/conf/traefik.yml"; then
+      is_managed=1
+    elif declare -F _traefik_is_managed_compose >/dev/null 2>&1 && _traefik_is_managed_compose "${TRAEFIK_DIR}/docker-compose.yml"; then
+      is_managed=1
+    fi
+
+    local reconf_q="" reconf_note=""
+    if [[ "$is_managed" -eq 1 ]]; then
+      reconf_q="Reconfigure Traefik in ${TRAEFIK_DIR} (domain, TLS/ACME mode, compose)?"
+      reconf_note="Skip (default) to keep current Traefik configuration untouched."
+    else
+      reconf_q="External reverse proxy/listener detected (${TRAEFIK_DETECTED_REASON}). Reconfigure / scaffold VPS-Onboard Traefik in ${TRAEFIK_DIR} anyway?"
+      reconf_note="Skip (default) unless you intend to replace the existing reverse proxy on ports 80/443."
+    fi
+
+    if prompt_reconfigure "Traefik (${TRAEFIK_DIR})" "$reconf_q" "$reconf_note"; then
+      log_run "Reconfiguring Traefik v3 stack in ${TRAEFIK_DIR}"
+      local prev_reconf="${VPS_RECONFIGURING:-0}"
+      export VPS_RECONFIGURING=1
+      if run_with_retry "Traefik reconfiguration" traefik_apply; then
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_ok "Traefik configuration updated."
+        COUNT_RUN=$((COUNT_RUN + 1))
+      else
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_warn "Traefik reconfiguration failed (continuing)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+      fi
+    fi
     return 0
   fi
 

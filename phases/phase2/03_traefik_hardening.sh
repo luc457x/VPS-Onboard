@@ -93,6 +93,10 @@ traefik_hardening_apply() {
   mkdir -p "${TRAEFIK_DIR}/dynamic" || return 1
   local mw_file="${TRAEFIK_DIR}/dynamic/middlewares.yml"
 
+  # Archive outside dynamic/ so Traefik file provider never watches backup files
+  archive_config_file "$mw_file" "traefik" || true
+  prune_inline_backups "$mw_file" 0 || true
+
   cat > "$mw_file" <<'EOF'
 # Managed by VPS-Onboard — Traefik dynamic security middlewares
 http:
@@ -120,7 +124,9 @@ EOF
   local updated_traefik=0
 
   if _traefik_is_managed_static "$static_cfg"; then
-    traefik_configure_domain_and_tls || return 1
+    if [[ "${_TRAEFIK_DOMAIN_CONFIGURED_THIS_RUN:-0}" != "1" || "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+      traefik_configure_domain_and_tls || return 1
+    fi
 
     local acme_mode=""
     acme_mode="$(traefik_effective_acme_mode)"
@@ -141,6 +147,7 @@ EOF
 
     if [[ "$needs_static_rewrite" -eq 1 ]]; then
       cp -a "$static_cfg" "${static_cfg}.bak" || return 1
+      [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && archive_config_file "$static_cfg" "traefik" || true
       traefik_write_static_config "$static_cfg" || return 1
       updated_traefik=1
     fi
@@ -171,6 +178,7 @@ EOF
 
       if [[ "$needs_compose_rewrite" -eq 1 ]]; then
         cp -a "$compose_file" "${compose_file}.bak" || return 1
+        [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && archive_config_file "$compose_file" "traefik" || true
         traefik_write_compose_file "$compose_file" || return 1
         updated_traefik=1
       fi
@@ -180,6 +188,10 @@ EOF
       if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'traefik'; then
         compose_up_stack "$TRAEFIK_DIR" "Traefik" || return 1
       fi
+    fi
+
+    if declare -F traefik_cleanup_stale_state >/dev/null 2>&1; then
+      traefik_cleanup_stale_state
     fi
   elif [[ -f "$static_cfg" ]]; then
     local acme_mode=""

@@ -121,19 +121,28 @@ _agents_cli_install_one() {
   local user="$6"
   local home_dir="$7"
 
+  local reinstalling=0
   if _agents_cli_is_installed "$bin_name" "$user" "$home_dir"; then
     log_ok "${label} (${bin_name}) — already installed."
     COUNT_OK=$((COUNT_OK + 1))
-    return 0
+    if ! prompt_reconfigure \
+      "${label} (${bin_name})" \
+      "Reinstall / update ${label} (${bin_name})?" \
+      "Skip (default) to keep the installed version."; then
+      return 0
+    fi
+    reinstalling=1
   fi
 
-  if ! prompt_yn_or_env \
-    "$toggle_var" \
-    "Install ${label} (${bin_name})?" \
-    "Skip if you do not need ${label} on this VPS."; then
-    log_skip "${label} (${bin_name})"
-    COUNT_SKIP=$((COUNT_SKIP + 1))
-    return 0
+  if [[ "$reinstalling" -eq 0 ]]; then
+    if ! prompt_yn_or_env \
+      "$toggle_var" \
+      "Install ${label} (${bin_name})?" \
+      "Skip if you do not need ${label} on this VPS."; then
+      log_skip "${label} (${bin_name})"
+      COUNT_SKIP=$((COUNT_SKIP + 1))
+      return 0
+    fi
   fi
 
   require_env_vars "$cmd_var" || {

@@ -64,6 +64,12 @@ Architectures: ${arch}
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
 
+  if [[ -f /etc/apt/sources.list.d/docker.list ]]; then
+    archive_config_file /etc/apt/sources.list.d/docker.list "docker" || true
+    safe_remove_file /etc/apt/sources.list.d/docker.list "replaced by docker.sources" || true
+    prune_old_archives "docker" "docker.list" || true
+  fi
+
   DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || return 1
@@ -77,6 +83,23 @@ run_phase2_docker_engine() {
     if docker_service_active_check; then
       log_ok "Docker Engine, Compose plugin & docker.service — already installed and active."
       COUNT_OK=$((COUNT_OK + 1))
+      if prompt_reconfigure \
+        "Docker Engine & Compose" \
+        "Reconfigure / reinstall Docker Engine & Compose plugin?" \
+        "Skip (default) to keep current Docker installation untouched."; then
+        log_run "Reconfiguring Docker Engine & Compose"
+        local prev_reconf="${VPS_RECONFIGURING:-0}"
+        export VPS_RECONFIGURING=1
+        if run_with_retry "Docker Engine & Docker Compose" docker_installed_apply; then
+          export VPS_RECONFIGURING="$prev_reconf"
+          log_ok "Docker Engine & Compose — reconfigured."
+          COUNT_RUN=$((COUNT_RUN + 1))
+        else
+          export VPS_RECONFIGURING="$prev_reconf"
+          log_warn "Docker Engine & Compose — reconfiguration failed (continuing)."
+          COUNT_WARN=$((COUNT_WARN + 1))
+        fi
+      fi
       return 0
     fi
 
@@ -153,12 +176,24 @@ daemon_json_apply() {
   mkdir -p "$dir" || return 1
 
   if [[ -f "$DOCKER_DAEMON_JSON" ]]; then
-    local bak="${DOCKER_DAEMON_JSON}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$DOCKER_DAEMON_JSON" "$bak" || return 1
-    log_info "Backed up existing $DOCKER_DAEMON_JSON to $bak"
+    archive_config_file "$DOCKER_DAEMON_JSON" "docker" inline || return 1
+    log_info "Backed up existing $DOCKER_DAEMON_JSON to $_LAST_ARCHIVE_PATH"
   fi
 
   local desired_driver="${DOCKER_LOG_DRIVER:-local}"
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local drv_in=""
+    printf 'Docker log-driver [%s]: ' "$desired_driver"
+    if IFS= read -r drv_in; then
+      drv_in="${drv_in#"${drv_in%%[![:space:]]*}"}"
+      drv_in="${drv_in%"${drv_in##*[![:space:]]}"}"
+      if [[ -n "$drv_in" ]]; then
+        desired_driver="$drv_in"
+        export DOCKER_LOG_DRIVER="$desired_driver"
+        [[ -f "${ENV_FILE:-}" ]] && set_env_var "DOCKER_LOG_DRIVER" "$desired_driver" "$ENV_FILE" || true
+      fi
+    fi
+  fi
   if cmd_exists python3; then
     python3 - "$DOCKER_DAEMON_JSON" "$desired_driver" <<'PY' || return 1
 import json, os, sys
@@ -213,6 +248,7 @@ EOF
   fi
 
   chmod 644 "$DOCKER_DAEMON_JSON"
+  prune_inline_backups "$DOCKER_DAEMON_JSON" || true
 
   if cmd_exists docker && docker_service_active_check; then
     if prompt_yes_no \
@@ -259,6 +295,15 @@ docker_single_network_status() {
 }
 
 docker_single_network_apply() {
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && docker_single_network_check; then
+    local attached="0"
+    attached="$(docker network inspect --format '{{len .Containers}}' "$_CURRENT_DOCKER_NET" 2>/dev/null || printf '0')"
+    if [[ "$attached" =~ ^[0-9]+$ && "$attached" -gt 0 ]]; then
+      log_ok "Docker network '${_CURRENT_DOCKER_NET}' currently has ${attached} attached container(s) — keeping intact to avoid disrupting running services."
+      return 0
+    fi
+    docker network rm "$_CURRENT_DOCKER_NET" >/dev/null || return 1
+  fi
   docker network create "$_CURRENT_DOCKER_NET" >/dev/null
 }
 

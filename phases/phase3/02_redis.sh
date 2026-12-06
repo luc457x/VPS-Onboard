@@ -40,7 +40,26 @@ redis_apply() {
 
   export REDIS_MAXMEMORY="${REDIS_MAXMEMORY:-256mb}"
   export REDIS_MAXMEMORY_POLICY="${REDIS_MAXMEMORY_POLICY:-allkeys-lru}"
-  export REDIS_PASSWORD="${REDIS_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${dir}/.env"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local in_val=""
+    printf 'Redis maxmemory [%s]: ' "$REDIS_MAXMEMORY"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export REDIS_MAXMEMORY="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "REDIS_MAXMEMORY" "$REDIS_MAXMEMORY" "$ENV_FILE" || true
+    fi
+    printf 'Redis maxmemory policy [%s]: ' "$REDIS_MAXMEMORY_POLICY"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export REDIS_MAXMEMORY_POLICY="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "REDIS_MAXMEMORY_POLICY" "$REDIS_MAXMEMORY_POLICY" "$ENV_FILE" || true
+    fi
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/docker-compose.yml" "redis" || true
+    archive_config_file "${dir}/.env" "redis" || true
+  fi
 
   render_env_file "${dir}/.env" \
     VPS_TIMEZONE INTERNAL_NET_NAME \
@@ -82,6 +101,10 @@ EOF
 
   compose_up_stack "$dir" "Redis 7" || return 1
   wait_for_container_health "redis" 45 || true
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "redis" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
   return 0
 }
 

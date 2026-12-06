@@ -28,27 +28,47 @@ prometheus_status() {
 }
 
 _configure_remote_write_interactive() {
-  local rw_enabled="false"
-  if prompt_yn_or_env \
-    "PROMETHEUS_REMOTE_WRITE_ENABLED" \
-    "Enable Prometheus remote_write push over Tailscale to your local PC receiver?" \
-    "Skip to run local-only 3d/2GB retention on the VPS."; then
-    rw_enabled="true"
+  local reconf=0
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    reconf=1
+  fi
+
+  if [[ "$reconf" -eq 1 ]]; then
+    if ! prompt_yes_no \
+      "Enable Prometheus remote_write push over Tailscale (currently: ${PROMETHEUS_REMOTE_WRITE_ENABLED:-no}${PROMETHEUS_REMOTE_WRITE_URL:+, url=${PROMETHEUS_REMOTE_WRITE_URL}})?" \
+      "Skip to run local-only 3d/2GB retention on the VPS and remove any stale remote_write Basic Auth file."; then
+      export PROMETHEUS_REMOTE_WRITE_ENABLED="no"
+      export PROMETHEUS_REMOTE_WRITE_USER=""
+      export PROMETHEUS_REMOTE_WRITE_PASSWORD=""
+      if [[ -f "${ENV_FILE:-}" ]]; then
+        set_env_var "PROMETHEUS_REMOTE_WRITE_ENABLED" "no" "$ENV_FILE" || true
+      fi
+      return 0
+    fi
   else
-    export PROMETHEUS_REMOTE_WRITE_ENABLED="no"
-    return 0
+    if ! prompt_yn_or_env \
+      "PROMETHEUS_REMOTE_WRITE_ENABLED" \
+      "Enable Prometheus remote_write push over Tailscale to your local PC receiver?" \
+      "Skip to run local-only 3d/2GB retention on the VPS."; then
+      export PROMETHEUS_REMOTE_WRITE_ENABLED="no"
+      return 0
+    fi
   fi
 
   local rw_url="${PROMETHEUS_REMOTE_WRITE_URL:-}"
+  local prompted_url=0
   while true; do
-    if [[ -z "$rw_url" ]]; then
+    if [[ -z "$rw_url" || ( "$reconf" -eq 1 && "$prompted_url" -eq 0 ) ]]; then
       if [[ "$DRY_RUN" == "1" ]] || ! is_interactive; then
         log_skip "PROMETHEUS_REMOTE_WRITE_URL is empty in non-interactive/dry-run mode — skipping remote_write."
         export PROMETHEUS_REMOTE_WRITE_ENABLED="no"
         return 0
       fi
 
-      rw_url="$(prompt_value_or_env "PROMETHEUS_REMOTE_WRITE_URL" "Local PC Prometheus/VictoriaMetrics remote_write URL (e.g. http://100.x.y.z:9090/api/v1/write; blank to skip)" "")"
+      local prev_url="$rw_url"
+      PROMETHEUS_REMOTE_WRITE_URL=""
+      rw_url="$(prompt_value_or_env "PROMETHEUS_REMOTE_WRITE_URL" "Local PC Prometheus/VictoriaMetrics remote_write URL (e.g. http://100.x.y.z:9090/api/v1/write; blank to skip)" "$prev_url")"
+      prompted_url=1
       rw_url="${rw_url#"${rw_url%%[![:space:]]*}"}"
       rw_url="${rw_url%"${rw_url##*[![:space:]]}"}"
       if [[ -z "$rw_url" ]]; then
@@ -79,20 +99,31 @@ _configure_remote_write_interactive() {
     set_env_var "PROMETHEUS_REMOTE_WRITE_URL" "$rw_url" "$ENV_FILE" || true
   fi
 
-  if [[ -z "${PROMETHEUS_REMOTE_WRITE_USER:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+  if [[ "$reconf" -eq 1 || -z "${PROMETHEUS_REMOTE_WRITE_USER:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     if prompt_yes_no \
-      "Configure HTTP Basic Auth for remote_write?" \
+      "Configure/keep HTTP Basic Auth for remote_write?" \
       "Skip if your Tailscale receiver does not require Basic Auth."; then
+      local prev_user="${PROMETHEUS_REMOTE_WRITE_USER:-}"
+      local prev_pass="${PROMETHEUS_REMOTE_WRITE_PASSWORD:-}"
+      PROMETHEUS_REMOTE_WRITE_USER=""
+      PROMETHEUS_REMOTE_WRITE_PASSWORD=""
       local rw_user="" rw_pass=""
-      rw_user="$(prompt_value_or_env "PROMETHEUS_REMOTE_WRITE_USER" "remote_write Basic Auth username" "")"
+      rw_user="$(prompt_value_or_env "PROMETHEUS_REMOTE_WRITE_USER" "remote_write Basic Auth username" "$prev_user")"
       if [[ -n "$rw_user" ]]; then
-        rw_pass="$(prompt_secret_or_env "PROMETHEUS_REMOTE_WRITE_PASSWORD" "remote_write Basic Auth password" "")"
+        rw_pass="$(prompt_secret_or_env "PROMETHEUS_REMOTE_WRITE_PASSWORD" "remote_write Basic Auth password${prev_pass:+ (Enter to keep existing)}" "$prev_pass")"
         export PROMETHEUS_REMOTE_WRITE_USER="$rw_user"
         export PROMETHEUS_REMOTE_WRITE_PASSWORD="$rw_pass"
         if [[ -f "$ENV_FILE" ]]; then
           set_env_var "PROMETHEUS_REMOTE_WRITE_USER" "$rw_user" "$ENV_FILE" || true
           set_env_var "PROMETHEUS_REMOTE_WRITE_PASSWORD" "$rw_pass" "$ENV_FILE" || true
         fi
+      fi
+    elif [[ "$reconf" -eq 1 ]]; then
+      export PROMETHEUS_REMOTE_WRITE_USER=""
+      export PROMETHEUS_REMOTE_WRITE_PASSWORD=""
+      if [[ -f "$ENV_FILE" ]]; then
+        set_env_var "PROMETHEUS_REMOTE_WRITE_USER" "" "$ENV_FILE" || true
+        set_env_var "PROMETHEUS_REMOTE_WRITE_PASSWORD" "" "$ENV_FILE" || true
       fi
     fi
   fi
@@ -102,6 +133,17 @@ _configure_remote_write_interactive() {
 
 prometheus_apply() {
   local bind_ts="${PROMETHEUS_BIND_TAILSCALE_PORT:-false}"
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    if prompt_yes_no \
+      "Bind Prometheus port 9090 on Tailscale IP (currently: ${bind_ts})?" \
+      "Skip (default) to keep Prometheus on internal-net only."; then
+      bind_ts="true"
+    else
+      bind_ts="false"
+    fi
+    export PROMETHEUS_BIND_TAILSCALE_PORT="$bind_ts"
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "PROMETHEUS_BIND_TAILSCALE_PORT" "$bind_ts" "$ENV_FILE" || true
+  fi
   local ts_ip=""
   case "${bind_ts,,}" in
     true|yes|1)
@@ -157,7 +199,7 @@ prometheus_apply() {
   export POSTGRES_EXPORTER_MEMSWAP_LIMIT
   POSTGRES_EXPORTER_MEMSWAP_LIMIT="$(calc_memswap_limit "$POSTGRES_EXPORTER_MEM_LIMIT" "$POSTGRES_EXPORTER_SWAP_ADD")" || return 1
   export POSTGRES_EXPORTER_USER="${POSTGRES_EXPORTER_USER:-pg_exporter}"
-  export POSTGRES_EXPORTER_PASSWORD="${POSTGRES_EXPORTER_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "POSTGRES_EXPORTER_PASSWORD" "${dir}/.env"
 
   export REDIS_EXPORTER_IMAGE="${REDIS_EXPORTER_IMAGE:-oliver006/redis_exporter:v1.67.0-alpine}"
   export REDIS_EXPORTER_MEM_LIMIT="${REDIS_EXPORTER_MEM_LIMIT:-64m}"
@@ -165,7 +207,13 @@ prometheus_apply() {
   export REDIS_EXPORTER_MEMSWAP_LIMIT
   REDIS_EXPORTER_MEMSWAP_LIMIT="$(calc_memswap_limit "$REDIS_EXPORTER_MEM_LIMIT" "$REDIS_EXPORTER_SWAP_ADD")" || return 1
 
-  export REDIS_PASSWORD="${REDIS_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${dir}/.env"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/prometheus.yml" "prometheus" || true
+    archive_config_file "${dir}/docker-compose.yml" "prometheus" || true
+    archive_config_file "${dir}/.env" "prometheus" || true
+  fi
 
   local rw_password_mount=""
   if [[ "${PROMETHEUS_REMOTE_WRITE_ENABLED:-no}" == "yes" && -n "${PROMETHEUS_REMOTE_WRITE_USER:-}" && -n "${PROMETHEUS_REMOTE_WRITE_PASSWORD:-}" ]]; then
@@ -173,6 +221,8 @@ prometheus_apply() {
     chmod 600 "${dir}/remote_write_password" || return 1
     chown 65534:65534 "${dir}/remote_write_password" 2>/dev/null || true
     rw_password_mount="true"
+  elif [[ -f "${dir}/remote_write_password" ]]; then
+    safe_remove_file "${dir}/remote_write_password" "remote_write basic auth disabled" || true
   fi
 
   local prom_cfg="${dir}/prometheus.yml"
@@ -250,6 +300,9 @@ EOF
     env_keys+=(TAILSCALE_IP)
   fi
   render_env_file "${dir}/.env" "${env_keys[@]}" || return 1
+  if [[ "$bind_ts" != "true" && "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    remove_env_var "TAILSCALE_IP" "${dir}/.env" || true
+  fi
 
   local compose_file="${dir}/docker-compose.yml"
   cat > "$compose_file" <<'EOF'
@@ -373,6 +426,10 @@ EOSQL
   fi
 
   compose_up_stack "$dir" "Prometheus Observability" || return 1
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "prometheus" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
   return 0
 }
 
