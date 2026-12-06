@@ -82,7 +82,7 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   ├── phase5/                             # Phase 5: Automated Encrypted Cloudflare R2 Backups
 │   │   ├── run.sh
 │   │   ├── 01_restic_setup.sh              # Restic install, R2 repo init, backup & restore scripts
-│   │   └── 02_backup_timer.sh              # systemd service & daily randomized timer + 8 GB cap guard
+│   │   └── 02_backup_timer.sh              # systemd daily/weekly/monthly GFS timers + 4 GB->3 GB monthly cap guard
 │   └── phase6/                             # Phase 6: Optional Interactive Agents CLI & Developer Tools
 │       ├── run.sh
 │       └── 01_agents_cli.sh                # Per-tool interactive install/skip: Agy, Codex, ClaudeCode, herdr, tokless
@@ -125,6 +125,13 @@ sudo ./install.sh --only agents-cli
 sudo ./install.sh --non-interactive --skip-agents-cli
 ```
 
+### Reconfiguring an Existing Server & Safe Cleanup
+`install.sh` doubles as an interactive server reconfiguration tool:
+- In interactive mode, already-configured phases and parts are **never silently skipped** — each reports `[OK]` and prompts `[y/N]` to reconfigure (defaulting to `N` to keep existing config untouched).
+- In `--non-interactive` and `--dry-run` modes, already-configured parts remain untouched (safe for automation and inspection).
+- Before modifying any config file during reconfiguration, the previous version is archived safely under `/srv/infra/.reconfig-archives/` (`chmod 700`, keeping the latest `VPS_RECONFIG_KEEP_ARCHIVES=3` per component) or inline `.bak.*` (keeping `VPS_KEEP_INLINE_BACKUPS=1`), never leaving backup clutter in live drop-in directories (`/etc/apt/apt.conf.d`, `/etc/systemd/system`, `/srv/traefik/dynamic`, etc.).
+- After validation succeeds, obsolete config/secret files (such as unused DNS provider tokens, stale `.dns-records-synced` stamps, or disabled `remote_write_password` files) and older archives are safely pruned, while persistent data (`pgdata`, Redis AOF, Pi-hole config, Prometheus TSDB, OpenBot workspace, `acme.json`, and `/srv/infra/.env`) is strictly protected.
+
 ## 4. Secrets & `.env`
 
 No secrets are embedded in any script:
@@ -149,7 +156,7 @@ docker info --format '{{.LoggingDriver}}'
 docker network ls | grep -E 'traefik-net|internal-net'
 docker ps --format 'table {{.Names}}\t{{.Status}}'
 ss -tulpn | grep -E ':(53|80|443|9090)\b'
-systemctl list-timers vps-backup.timer
+systemctl list-timers 'vps-backup-*.timer'
 ```
 
 ## 6. Automated Container Test Suite
