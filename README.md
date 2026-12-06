@@ -85,7 +85,8 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   │   └── 02_backup_timer.sh              # systemd daily/weekly/monthly GFS timers + 4 GB->3 GB monthly cap guard
 │   └── phase6/                             # Phase 6: Optional Interactive Agents CLI & Developer Tools
 │       ├── run.sh
-│       └── 01_agents_cli.sh                # Per-tool interactive install/skip: Agy, Codex, ClaudeCode, herdr, tokless
+│       ├── 01_agents_cli.sh                # Per-tool interactive install/skip: Agy, Codex, ClaudeCode, herdr, tokless
+│       └── 02_gdrive_mount.sh              # Optional rclone Google Drive FUSE mount (.agents) + OpenBot bind
 ├── examples/
 │   └── local-observability-receiver/       # Local PC Prometheus remote_write receiver + Grafana stack
 └── tests/
@@ -119,7 +120,7 @@ sudo ./install.sh --only docker,traefik,traefik-hardening
 sudo ./install.sh --only postgres,redis,pihole,prometheus
 sudo ./install.sh --only windmill,jev,openbot
 sudo ./install.sh --only backup,backup-timer
-sudo ./install.sh --only agents-cli
+sudo ./install.sh --only agents-cli,gdrive
 
 # Pure automated / unattended run (honors /srv/infra/.env; auto-skips Phase 6 Agents CLI)
 sudo ./install.sh --non-interactive --skip-agents-cli

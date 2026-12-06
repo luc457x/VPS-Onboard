@@ -199,7 +199,7 @@ prometheus_apply() {
   export POSTGRES_EXPORTER_MEMSWAP_LIMIT
   POSTGRES_EXPORTER_MEMSWAP_LIMIT="$(calc_memswap_limit "$POSTGRES_EXPORTER_MEM_LIMIT" "$POSTGRES_EXPORTER_SWAP_ADD")" || return 1
   export POSTGRES_EXPORTER_USER="${POSTGRES_EXPORTER_USER:-pg_exporter}"
-  resolve_existing_or_generate_secret "POSTGRES_EXPORTER_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "POSTGRES_EXPORTER_PASSWORD" "${SRV_ROOT:-/srv}/data/postgres/.env" "${dir}/.env"
 
   export REDIS_EXPORTER_IMAGE="${REDIS_EXPORTER_IMAGE:-oliver006/redis_exporter:v1.67.0-alpine}"
   export REDIS_EXPORTER_MEM_LIMIT="${REDIS_EXPORTER_MEM_LIMIT:-64m}"
@@ -207,7 +207,7 @@ prometheus_apply() {
   export REDIS_EXPORTER_MEMSWAP_LIMIT
   REDIS_EXPORTER_MEMSWAP_LIMIT="$(calc_memswap_limit "$REDIS_EXPORTER_MEM_LIMIT" "$REDIS_EXPORTER_SWAP_ADD")" || return 1
 
-  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${SRV_ROOT:-/srv}/data/redis/.env" "${dir}/.env"
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     archive_config_file "${dir}/prometheus.yml" "prometheus" || true
@@ -300,6 +300,8 @@ EOF
     env_keys+=(TAILSCALE_IP)
   fi
   render_env_file "${dir}/.env" "${env_keys[@]}" || return 1
+  set_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
   if [[ "$bind_ts" != "true" && "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     remove_env_var "TAILSCALE_IP" "${dir}/.env" || true
   fi
@@ -411,13 +413,21 @@ networks:
 EOF
   chmod 644 "$compose_file"
 
-  # Idempotently provision pg_monitor role if postgres container is already running
+  # Idempotently provision/reconcile pg_monitor role & password if postgres container is already running
   if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres'; then
-    docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "${POSTGRES_SUPERUSER:-postgres}" -d postgres <<-EOSQL >/dev/null 2>&1 || log_warn "Could not auto-provision pg_monitor role on running postgres."
+    local pg_super="${POSTGRES_SUPERUSER:-}"
+    if [[ -z "$pg_super" && -f "${SRV_ROOT:-/srv}/data/postgres/.env" ]]; then
+      pg_super="$(load_env_var "POSTGRES_SUPERUSER" "${SRV_ROOT:-/srv}/data/postgres/.env" 2>/dev/null || true)"
+    fi
+    pg_super="${pg_super:-postgres}"
+    local pg_exp_pw_sql="${POSTGRES_EXPORTER_PASSWORD//\'/\'\'}"
+    docker exec -i postgres psql -v ON_ERROR_STOP=1 -U "${pg_super}" -d postgres <<-EOSQL >/dev/null 2>&1 || log_warn "Could not auto-provision pg_monitor role on running postgres."
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${POSTGRES_EXPORTER_USER}') THEN
-    CREATE ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${POSTGRES_EXPORTER_PASSWORD}';
+    CREATE ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${pg_exp_pw_sql}';
+  ELSE
+    ALTER ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${pg_exp_pw_sql}';
   END IF;
 END
 \$\$;

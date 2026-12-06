@@ -43,14 +43,15 @@ _windmill_reconcile_postgres_db() {
   fi
   pg_super="${pg_super:-postgres}"
 
+  local wm_pw_sql="${WINDMILL_DB_PASSWORD//\'/\'\'}"
   log_info "Reconciling Windmill PostgreSQL roles (windmill_user, windmill_admin BYPASSRLS), grants & extensions..."
   if ! docker exec -i postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres >/dev/null 2>&1 <<EOSQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${WINDMILL_DB_USER}') THEN
-    CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+    CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${wm_pw_sql}';
   ELSE
-    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${wm_pw_sql}';
   END IF;
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'windmill_user') THEN
     CREATE ROLE windmill_user;
@@ -171,7 +172,7 @@ windmill_apply() {
   export WINDMILL_WORKERS="${WINDMILL_WORKERS:-1}"
   export WINDMILL_DB_NAME="${WINDMILL_DB_NAME:-windmill}"
   export WINDMILL_DB_USER="${WINDMILL_DB_USER:-windmill}"
-  resolve_existing_or_generate_secret "WINDMILL_DB_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "WINDMILL_DB_PASSWORD" "${SRV_ROOT:-/srv}/data/postgres/.env" "${dir}/.env"
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     local in_val=""

@@ -33,7 +33,7 @@ Options:
                           Phase 3:   postgres, redis, pihole, prometheus
                           Phase 4:   windmill, jev, openbot
                           Phase 5:   backup (restic, backup-timer)
-                          Phase 6:   agents-cli (cli, agents)
+                          Phase 6:   agents-cli (cli, agents), gdrive (rclone, drive)
   --dry-run             Inspect current state and show what would be prompted, without modifying anything.
   --non-interactive     Do not prompt; automatically skip any unconfigured/optional changes (safe default; skips Phase 6).
   --force-interactive   Prompt even if stdin is not a TTY (useful for automated interactive testing).
@@ -78,6 +78,7 @@ Available Phases & Modules:
     - backup-timer (timer)    systemd daily/weekly/monthly timers + 4 GB->3 GB monthly cap guard
   phase6 (6) — Optional Interactive Agents CLI & Developer Tools
     - agents-cli (cli)        Per-tool interactive install/skip: Agy, Codex, Claude Code, herdr, tokless
+    - gdrive (rclone, drive)  rclone Google Drive FUSE mount (.agents folder) + OpenBot /workspace/gdrive bind
 EOF
 }
 

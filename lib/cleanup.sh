@@ -40,10 +40,17 @@ _cleanup_is_protected_path() {
     */prometheus/data|*/prometheus/data/*|\
     */windmill/worker_logs|*/windmill/worker_logs/*|\
     */openbot/workspace|*/openbot/workspace/*|\
+    */gdrive|*/gdrive/*|\
     */acme/acme.json)
       return 0
       ;;
   esac
+
+  local gdrive_mount="${GDRIVE_MOUNT_PATH:-}"
+  gdrive_mount="${gdrive_mount%/}"
+  if [[ -n "$gdrive_mount" && ( "$path" == "$gdrive_mount" || "$path" == "${gdrive_mount}/"* ) ]]; then
+    return 0
+  fi
 
   return 1
 }

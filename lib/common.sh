@@ -368,16 +368,19 @@ remove_fstab_entry() {
   log_ok "Removed fstab entry for '$match'."
 }
 
-# resolve_existing_or_generate_secret <var_name> <service_env_file>
-# Resolution order: caller/master env -> existing service .env -> fresh 48-hex secret.
-# Prevents accidental password rotation during reconfiguration.
+# resolve_existing_or_generate_secret <var_name> <env_file_1> [env_file_2 ...]
+# Resolution order: caller/master env -> existing env file(s) in order -> fresh 48-hex secret.
+# Prevents accidental password rotation during reconfiguration and cross-service credential drift.
 resolve_existing_or_generate_secret() {
   local var_name="$1"
-  local svc_env="$2"
+  shift
   local val="${!var_name:-}"
-  if [[ -z "$val" && -f "$svc_env" ]]; then
-    val="$(load_env_var "$var_name" "$svc_env" 2>/dev/null || true)"
-  fi
+  local env_file=""
+  for env_file in "$@"; do
+    if [[ -z "$val" && -n "$env_file" && -f "$env_file" ]]; then
+      val="$(load_env_var "$var_name" "$env_file" 2>/dev/null || true)"
+    fi
+  done
   if [[ -z "$val" ]]; then
     val="$(generate_secret_hex24)"
   fi

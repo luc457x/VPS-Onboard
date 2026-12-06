@@ -127,6 +127,7 @@ pihole_apply() {
   set_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
   set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
   set_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+  set_env_var "PIHOLE_WEBPASSWORD" "$PIHOLE_WEBPASSWORD" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:

@@ -2106,6 +2106,136 @@ assert_ok "L6b: Rejects Zip-Slip path traversal archive" bash -c '
 '
 
 # ---------------------------------------------------------------------------
+# Suite M: Phase 6 Google Drive (rclone) Mount, .agents Folder & OpenBot Bind
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite M: Phase 6 Google Drive Mount (rclone + OpenBot) ==="
+rm -rf /tmp/test_gdrive_m1 /tmp/test_gdrive_m2 /tmp/mock_gdrive_bin
+mkdir -p /tmp/test_gdrive_m1/infra /tmp/test_gdrive_m1/systemd /tmp/test_gdrive_m2/infra /tmp/test_gdrive_m2/systemd /tmp/mock_gdrive_bin
+
+# Mock rclone, fusermount3, and docker
+cat > /tmp/mock_gdrive_bin/rclone <<'EOF'
+#!/usr/bin/env bash
+echo "rclone $*" >> "${MOCK_RCLONE_LOG:-/tmp/mock_rclone.log}"
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    lsf)
+      if [[ "${MOCK_GDRIVE_HAS_AGENTS:-0}" == "1" ]]; then
+        echo ".agents/"
+      fi
+      exit 0
+      ;;
+    mkdir)
+      exit 0
+      ;;
+  esac
+done
+exit 0
+EOF
+cat > /tmp/mock_gdrive_bin/fusermount3 <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > /tmp/mock_gdrive_bin/docker <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> "${MOCK_GD_DOCKER_LOG:-/tmp/mock_gd_docker.log}"
+case "${1:-}" in
+  compose)
+    if [[ "${2:-}" == "version" ]]; then echo "Docker Compose version v5.8.1"; fi
+    exit 0
+    ;;
+  info|ps) exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x /tmp/mock_gdrive_bin/rclone /tmp/mock_gdrive_bin/fusermount3 /tmp/mock_gdrive_bin/docker
+
+# Pre-deploy OpenBot in /tmp/test_gdrive_m1 so Phase 6 gdrive binds and restarts it
+SRV_ROOT=/tmp/test_gdrive_m1 \
+ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >/dev/null 2>&1
+
+# M1: Interactive custom OAuth keys + pasted JSON token + .agents creation + OpenBot bind & restart
+: > /tmp/test_gdrive_m1/rclone.log
+: > /tmp/test_gdrive_m1/docker.log
+printf '#user_allow_other\n' > /tmp/test_gdrive_m1/fuse.conf
+OUT_M1="/tmp/out_m1.log"
+PATH="/tmp/mock_gdrive_bin:${PATH}" \
+MOCK_RCLONE_LOG=/tmp/test_gdrive_m1/rclone.log \
+MOCK_GD_DOCKER_LOG=/tmp/test_gdrive_m1/docker.log \
+MOCK_GDRIVE_HAS_AGENTS=0 \
+SRV_ROOT=/tmp/test_gdrive_m1 \
+ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
+RCLONE_CONFIG_FILE=/tmp/test_gdrive_m1/rclone.conf \
+FUSE_CONF_FILE=/tmp/test_gdrive_m1/fuse.conf \
+SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m1/systemd \
+GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m1/gdrive \
+GDRIVE_CACHE_DIR=/tmp/test_gdrive_m1/cache \
+ENABLE_GDRIVE_MOUNT=ask \
+  bash -c 'printf "y\ny\nmy-client-id.apps.googleusercontent.com\nmy-client-secret\n{\"access_token\":\"tok1\",\"refresh_token\":\"ref1\"}\n" | /work/vps/install.sh --phase 6 --only gdrive --force-interactive' >"$OUT_M1" 2>&1
+assert_ok "M1: Interactive custom-key gdrive mount exits 0" test "$?" -eq 0
+assert_ok "M1: rclone.conf created with chmod 600" test "$(stat -c '%a' /tmp/test_gdrive_m1/rclone.conf)" = "600"
+assert_grep "M1: rclone.conf defines [gdrive] remote" '^\[gdrive\]$' /tmp/test_gdrive_m1/rclone.conf
+assert_grep "M1: rclone.conf stores custom client_id" '^client_id = my-client-id\.apps\.googleusercontent\.com$' /tmp/test_gdrive_m1/rclone.conf
+assert_grep "M1: rclone.conf stores custom client_secret" '^client_secret = my-client-secret$' /tmp/test_gdrive_m1/rclone.conf
+assert_grep "M1: rclone.conf stores OAuth JSON token" '^token = \{"access_token":"tok1","refresh_token":"ref1"\}$' /tmp/test_gdrive_m1/rclone.conf
+assert_grep "M1: user_allow_other enabled in fuse.conf" '^user_allow_other$' /tmp/test_gdrive_m1/fuse.conf
+assert_grep "M1: Created .agents folder in Google Drive" 'rclone .* mkdir gdrive:\.agents' /tmp/test_gdrive_m1/rclone.log
+assert_ok "M1: rclone-gdrive.service created" test -f /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
+assert_grep "M1: systemd service mounts gdrive:.agents with --allow-other" 'mount gdrive:\.agents /tmp/test_gdrive_m1/gdrive' /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
+assert_grep "M1: systemd service enables --vfs-cache-mode full" 'vfs-cache-mode full' /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
+assert_grep "M1: OpenBot compose binds gdrive to /workspace/gdrive:rslave" '/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave' /tmp/test_gdrive_m1/openbot/docker-compose.yml
+assert_ok "M1: OpenBot compose remains valid YAML" python3 -c 'import yaml; yaml.safe_load(open("/tmp/test_gdrive_m1/openbot/docker-compose.yml"))'
+assert_grep "M1: OpenBot restarted with --force-recreate" 'docker compose .* up -d --force-recreate' /tmp/test_gdrive_m1/docker.log
+
+# M2: Default shared rclone key + .agents already exists (skips mkdir)
+: > /tmp/test_gdrive_m2/rclone.log
+OUT_M2="/tmp/out_m2.log"
+PATH="/tmp/mock_gdrive_bin:${PATH}" \
+MOCK_RCLONE_LOG=/tmp/test_gdrive_m2/rclone.log \
+MOCK_GDRIVE_HAS_AGENTS=1 \
+SRV_ROOT=/tmp/test_gdrive_m2 \
+ENV_FILE=/tmp/test_gdrive_m2/infra/.env \
+RCLONE_CONFIG_FILE=/tmp/test_gdrive_m2/rclone.conf \
+FUSE_CONF_FILE=/tmp/test_gdrive_m2/fuse.conf \
+SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m2/systemd \
+GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m2/gdrive \
+GDRIVE_CACHE_DIR=/tmp/test_gdrive_m2/cache \
+ENABLE_GDRIVE_MOUNT=ask \
+  bash -c 'printf "y\nn\n{\"access_token\":\"tok2\"}\n" | /work/vps/install.sh --phase 6 --only gdrive --force-interactive' >"$OUT_M2" 2>&1
+assert_ok "M2: Shared-key gdrive mount exits 0" test "$?" -eq 0
+assert_grep "M2: rclone.conf defines [gdrive] remote" '^\[gdrive\]$' /tmp/test_gdrive_m2/rclone.conf
+assert_not_grep "M2: Shared-key mode omits client_id" '^client_id' /tmp/test_gdrive_m2/rclone.conf
+assert_not_grep "M2: Shared-key mode omits client_secret" '^client_secret' /tmp/test_gdrive_m2/rclone.conf
+assert_not_grep "M2: Skips mkdir when .agents already exists" 'mkdir gdrive:\.agents' /tmp/test_gdrive_m2/rclone.log
+assert_grep "M2: Logs .agents already exists" "Google Drive folder 'gdrive:\.agents' already exists" "$OUT_M2"
+
+# M3: Re-running OpenBot preserves /workspace/gdrive:rslave bind mount
+rm -f /tmp/test_gdrive_m1/openbot/docker-compose.yml
+SRV_ROOT=/tmp/test_gdrive_m1 \
+ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
+SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m1/systemd \
+GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m1/gdrive \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >/dev/null 2>&1
+assert_grep "M3: OpenBot re-run preserves /workspace/gdrive:rslave bind" '/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave' /tmp/test_gdrive_m1/openbot/docker-compose.yml
+
+# M4: safe_remove_file protects Google Drive mount path
+assert_ok "M4: safe_remove_file refuses deleting files inside gdrive mount" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  mkdir -p /tmp/test_gdrive_m1/gdrive
+  touch /tmp/test_gdrive_m1/gdrive/doc.txt
+  GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m1/gdrive
+  ! safe_remove_file /tmp/test_gdrive_m1/gdrive/doc.txt "test" 2>/dev/null &&
+  test -f /tmp/test_gdrive_m1/gdrive/doc.txt
+'
+
+# ---------------------------------------------------------------------------
 # Final Summary
 # ---------------------------------------------------------------------------
 echo ""

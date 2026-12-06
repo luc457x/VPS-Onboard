@@ -84,23 +84,27 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
+_wm_pw_sql="${WINDMILL_DB_PASSWORD//\'/\'\'}"
+_app_pw_sql="${APP_DB_PASSWORD//\'/\'\'}"
+_exp_pw_sql="${POSTGRES_EXPORTER_PASSWORD//\'/\'\'}"
+
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres <<-EOSQL
 DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${WINDMILL_DB_USER}') THEN
-    CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+    CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${_wm_pw_sql}';
   ELSE
-    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${_wm_pw_sql}';
   END IF;
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${APP_DB_USER}') THEN
-    CREATE ROLE ${APP_DB_USER} LOGIN PASSWORD '${APP_DB_PASSWORD}';
+    CREATE ROLE ${APP_DB_USER} LOGIN PASSWORD '${_app_pw_sql}';
   ELSE
-    ALTER ROLE ${APP_DB_USER} LOGIN PASSWORD '${APP_DB_PASSWORD}';
+    ALTER ROLE ${APP_DB_USER} LOGIN PASSWORD '${_app_pw_sql}';
   END IF;
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${POSTGRES_EXPORTER_USER}') THEN
-    CREATE ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${POSTGRES_EXPORTER_PASSWORD}';
+    CREATE ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${_exp_pw_sql}';
   ELSE
-    ALTER ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${POSTGRES_EXPORTER_PASSWORD}';
+    ALTER ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${_exp_pw_sql}';
   END IF;
 
   -- Windmill internal roles required by Windmill SQLx migrations & RLS (official init-db-as-superuser.sql)
@@ -246,6 +250,11 @@ EOF
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD \
     POSTGRES_EXPORTER_USER POSTGRES_EXPORTER_PASSWORD \
     JEV_MODEL_ID JEV_EMBEDDING_DIM || return 1
+
+  set_env_var "POSTGRES_SUPERUSER_PASSWORD" "$POSTGRES_SUPERUSER_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:

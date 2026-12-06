@@ -65,6 +65,7 @@ redis_apply() {
     VPS_TIMEZONE INTERNAL_NET_NAME \
     REDIS_IMAGE REDIS_MEM_LIMIT REDIS_MEMSWAP_LIMIT \
     REDIS_MAXMEMORY REDIS_MAXMEMORY_POLICY REDIS_PASSWORD || return 1
+  set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:

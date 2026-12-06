@@ -11,6 +11,16 @@ openbot_dir() {
   printf '%s/openbot\n' "${SRV_ROOT:-/srv}"
 }
 
+_openbot_gdrive_bind_enabled() {
+  [[ "${GDRIVE_BIND_OPENBOT:-true}" == "true" ]] || return 1
+  local gdrive_mount="${GDRIVE_MOUNT_PATH:-${SRV_ROOT:-/srv}/gdrive}"
+  local unit_dir="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+  [[ -f "${unit_dir}/rclone-gdrive.service" ]] && return 0
+  [[ "${ENABLE_GDRIVE_MOUNT:-}" == "yes" ]] && return 0
+  mountpoint -q "$gdrive_mount" 2>/dev/null && return 0
+  return 1
+}
+
 _OPENBOT_IMPORTED_DATA=0
 _OPENBOT_STAGED_TRANSFER_ZIP=""
 
@@ -639,6 +649,55 @@ openbot_fetch_seccomp() {
   return 0
 }
 
+_openbot_reconcile_postgres_db() {
+  if ! (cmd_exists docker && docker info >/dev/null 2>&1); then
+    return 0
+  fi
+  local pg_state=""
+  pg_state="$(docker inspect --format '{{.State.Status}}' postgres 2>/dev/null || true)"
+  if [[ "$pg_state" != "running" ]]; then
+    return 0
+  fi
+
+  local pg_super="${POSTGRES_SUPERUSER:-}"
+  if [[ -z "$pg_super" && -f "${SRV_ROOT:-/srv}/data/postgres/.env" ]]; then
+    pg_super="$(load_env_var "POSTGRES_SUPERUSER" "${SRV_ROOT:-/srv}/data/postgres/.env" 2>/dev/null || true)"
+  fi
+  pg_super="${pg_super:-postgres}"
+
+  local app_pw_sql="${APP_DB_PASSWORD//\'/\'\'}"
+  log_info "Reconciling OpenBot PostgreSQL role (${APP_DB_USER}), password & database (${APP_DB_NAME})..."
+  if ! docker exec -i postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres >/dev/null 2>&1 <<EOSQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${APP_DB_USER}') THEN
+    CREATE ROLE ${APP_DB_USER} LOGIN PASSWORD '${app_pw_sql}';
+  ELSE
+    ALTER ROLE ${APP_DB_USER} LOGIN PASSWORD '${app_pw_sql}';
+  END IF;
+END
+\$\$;
+EOSQL
+  then
+    log_warn "Could not reconcile OpenBot role '${APP_DB_USER}' on running postgres container."
+    return 1
+  fi
+
+  if ! docker exec postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${APP_DB_NAME}'" --username "$pg_super" --dbname postgres 2>/dev/null | grep -q 1; then
+    docker exec postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres -c "CREATE DATABASE ${APP_DB_NAME} OWNER ${APP_DB_USER};" >/dev/null 2>&1 || return 1
+  else
+    docker exec postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres -c "ALTER DATABASE ${APP_DB_NAME} OWNER TO ${APP_DB_USER};" >/dev/null 2>&1 || true
+  fi
+
+  docker exec -i postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname "${APP_DB_NAME}" >/dev/null 2>&1 <<EOSQL || true
+CREATE EXTENSION IF NOT EXISTS vector;
+GRANT ALL PRIVILEGES ON DATABASE ${APP_DB_NAME} TO ${APP_DB_USER};
+EOSQL
+
+  log_ok "OpenBot PostgreSQL role and database reconciled."
+  return 0
+}
+
 openbot_apply() {
   local dir srv_root default_image
   dir="$(openbot_dir)"
@@ -677,8 +736,8 @@ openbot_apply() {
 
   export APP_DB_NAME="${APP_DB_NAME:-openbot_memory}"
   export APP_DB_USER="${APP_DB_USER:-openbot_app}"
-  resolve_existing_or_generate_secret "APP_DB_PASSWORD" "${dir}/.env"
-  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "APP_DB_PASSWORD" "${srv_root}/data/postgres/.env" "${dir}/.env"
+  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${srv_root}/data/redis/.env" "${dir}/.env"
 
   require_env_vars JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM || return 1
 
@@ -720,6 +779,11 @@ openbot_apply() {
     OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS \
     OPENBOT_DOMAIN TRAEFIK_CERT_RESOLVER OPENBOT_TRAEFIK_ENTRYPOINT || return 1
 
+  set_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+
+  _openbot_reconcile_postgres_db || true
+
   if [[ "$OPENBOT_EXPOSE_TRAEFIK" == "true" ]]; then
     set_env_var "OPENBOT_DOMAIN" "$OPENBOT_DOMAIN" "${dir}/.env" || return 1
     set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
@@ -754,6 +818,18 @@ services:
     volumes:
       - ${srv_root}/openbot/workspace/data:/data
       - ${srv_root}/openbot/workspace:/workspace
+EOF
+
+  if _openbot_gdrive_bind_enabled; then
+    local gdrive_mount="${GDRIVE_MOUNT_PATH:-${srv_root}/gdrive}"
+    mkdir -p "${dir}/workspace/gdrive" || return 1
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/gdrive" 2>/dev/null || true
+    fi
+    printf '      - %s:/workspace/gdrive:rslave\n' "$gdrive_mount" >> "$compose_file"
+  fi
+
+  cat >> "$compose_file" <<'EOF'
     networks:
       - internal-net
 EOF
