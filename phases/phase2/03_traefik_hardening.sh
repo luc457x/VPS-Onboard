@@ -36,7 +36,21 @@ traefik_hardening_check() {
     local acme_mode=""
     acme_mode="$(traefik_effective_acme_mode)"
     if [[ "$acme_mode" == "dns01" ]]; then
+      local dns_prov=""
+      dns_prov="$(traefik_effective_dns_provider)"
+      [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
       grep -Fq 'dnsChallenge:' "$static_cfg" || return 1
+      grep -Fq "provider: ${dns_prov}" "$static_cfg" || return 1
+      if is_interactive && [[ -f "$TRAEFIK_ENV_FILE" ]]; then
+        local cur_tok=""
+        if [[ "$dns_prov" == "hostinger" ]]; then
+          cur_tok="$(load_env_var "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+          [[ -n "$cur_tok" || -n "${HOSTINGER_API_TOKEN:-}" ]] || return 1
+        else
+          cur_tok="$(load_env_var "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+          [[ -n "$cur_tok" || -n "${CF_DNS_API_TOKEN:-}" ]] || return 1
+        fi
+      fi
     elif [[ "$acme_mode" == "tailscale" ]]; then
       grep -Fq 'tailscale: {}' "$static_cfg" || return 1
       if _traefik_is_managed_compose "$compose_file"; then
@@ -49,6 +63,11 @@ traefik_hardening_check() {
       cur_dash="$(load_env_var "TRAEFIK_DASHBOARD_DOMAIN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
       local dmode="${TRAEFIK_DOMAIN_MODE:-ask}"
       if is_placeholder_domain "$cur_dash" && [[ "${dmode,,}" == "ask" ]]; then
+        return 1
+      fi
+      local raw_prov="${TRAEFIK_DNS_PROVIDER:-ask}"
+      if ! traefik_is_tailscale_mode && ! is_placeholder_domain "${BASE_DOMAIN:-}" \
+        && [[ "${raw_prov,,}" == "ask" && -z "${HOSTINGER_API_TOKEN:-}" && -z "${CF_DNS_API_TOKEN:-}" ]]; then
         return 1
       fi
     fi
@@ -105,9 +124,12 @@ EOF
 
     local acme_mode=""
     acme_mode="$(traefik_effective_acme_mode)"
+    local dns_prov=""
+    dns_prov="$(traefik_effective_dns_provider)"
+    [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
     local needs_static_rewrite=0
 
-    if [[ "$acme_mode" == "dns01" ]] && ! grep -Fq 'dnsChallenge:' "$static_cfg"; then
+    if [[ "$acme_mode" == "dns01" ]] && (! grep -Fq 'dnsChallenge:' "$static_cfg" || ! grep -Fq "provider: ${dns_prov}" "$static_cfg"); then
       needs_static_rewrite=1
     elif [[ "$acme_mode" == "tailscale" ]] && ! grep -Fq 'tailscale: {}' "$static_cfg"; then
       needs_static_rewrite=1
@@ -166,10 +188,20 @@ EOF
       log_warn "External/custom ${static_cfg} detected — leaving static config untouched for ${acme_mode}."
     fi
     if [[ "$acme_mode" == "dns01" ]]; then
-      if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
-        set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
-      elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
-        set_env_var "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+      local dns_prov=""
+      dns_prov="$(traefik_effective_dns_provider)"
+      if [[ "$dns_prov" == "hostinger" ]]; then
+        if [[ -n "${HOSTINGER_API_TOKEN:-}" ]]; then
+          set_env_var "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
+        elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*HOSTINGER_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
+          set_env_var "HOSTINGER_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+        fi
+      else
+        if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
+          set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
+        elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
+          set_env_var "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+        fi
       fi
     fi
   fi

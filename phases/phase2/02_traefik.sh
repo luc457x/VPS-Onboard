@@ -13,6 +13,14 @@ TRAEFIK_ENV_FILE="${TRAEFIK_ENV_FILE:-${TRAEFIK_DIR}/.env}"
 TRAEFIK_SKIP_DEFAULT_PATHS="${TRAEFIK_SKIP_DEFAULT_PATHS:-0}"
 TRAEFIK_DETECTED_REASON=""
 
+if ! declare -F traefik_maybe_sync_dns_records >/dev/null 2>&1; then
+  _TRAEFIK_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "${_TRAEFIK_MODULE_DIR}/04_dns_records.sh" ]]; then
+    # shellcheck source=04_dns_records.sh
+    source "${_TRAEFIK_MODULE_DIR}/04_dns_records.sh"
+  fi
+fi
+
 _traefik_persist_master_var() {
   local key="$1"
   local value="$2"
@@ -50,6 +58,56 @@ traefik_is_tailscale_mode() {
   [[ "$dmode" == "tailscale" || "$amode" == "tailscale" ]] || is_tailscale_dns_domain "${BASE_DOMAIN:-}"
 }
 
+traefik_effective_dns_provider() {
+  local prov="${TRAEFIK_DNS_PROVIDER:-}"
+  prov="${prov,,}"
+  case "$prov" in
+    hostinger|cloudflare|none|tailscale)
+      printf '%s\n' "$prov"
+      return 0
+      ;;
+  esac
+  if [[ -n "${HOSTINGER_API_TOKEN:-}" && -z "${CF_DNS_API_TOKEN:-}" ]]; then
+    printf 'hostinger\n'
+  else
+    printf 'cloudflare\n'
+  fi
+}
+
+_traefik_apply_tailscale_mode() {
+  local old_base="${1:-}"
+  local ts_dns=""
+  if is_tailscale_dns_domain "${BASE_DOMAIN:-}"; then
+    ts_dns="${BASE_DOMAIN%.}"
+  else
+    ts_dns="$(resolve_tailscale_dns_name 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$ts_dns" ]]; then
+    log_err "Could not fetch Tailscale MagicDNS hostname from 'tailscale status --json'. Ensure Tailscale is connected and MagicDNS is enabled."
+    return 1
+  fi
+
+  _traefik_persist_master_var "TRAEFIK_DOMAIN_MODE" "tailscale"
+  _traefik_persist_master_var "BASE_DOMAIN" "$ts_dns"
+  _traefik_persist_master_var "TRAEFIK_ACME_MODE" "tailscale"
+  _traefik_persist_master_var "TRAEFIK_DNS_PROVIDER" "tailscale"
+  _traefik_persist_master_var "TRAEFIK_CERT_RESOLVER" "tailscale"
+
+  local var="" cur=""
+  for var in TRAEFIK_DASHBOARD_DOMAIN PIHOLE_DOMAIN WINDMILL_DOMAIN OPENBOT_DOMAIN; do
+    cur="${!var:-}"
+    if is_placeholder_domain "$cur" || [[ -n "$old_base" && "$cur" == *".${old_base}" ]]; then
+      _traefik_persist_master_var "$var" "$ts_dns"
+    fi
+  done
+
+  log_ok "Using Tailscale MagicDNS hostname: ${ts_dns} (native Tailscale HTTPS certificates, zero API tokens on VPS)."
+  log_info "Ensure 'HTTPS Certificates' is enabled in Tailscale Admin Console (DNS -> HTTPS Certificates)."
+  log_info "Tailscale Web UI URLs: Windmill=https://${ts_dns}/  Pi-hole=https://${ts_dns}:8443/admin  Traefik=https://${ts_dns}:8444/dashboard/"
+  return 0
+}
+
 traefik_configure_domain_and_tls() {
   local domain_mode="${TRAEFIK_DOMAIN_MODE:-ask}"
   domain_mode="${domain_mode,,}"
@@ -64,23 +122,25 @@ traefik_configure_domain_and_tls() {
     elif is_interactive && [[ "$DRY_RUN" != "1" ]]; then
       local detected_ts_dns=""
       detected_ts_dns="$(resolve_tailscale_dns_name 2>/dev/null || true)"
-      local ts_option="Tailscale MagicDNS hostname (auto-fetch from tailscale)"
+      local ts_option="Tailscale MagicDNS (Recommended / Default — auto-fetch from tailscale, valid HTTPS certs, zero API tokens on VPS)"
       if [[ -n "$detected_ts_dns" ]]; then
-        ts_option="Tailscale MagicDNS hostname (auto-fetched: ${detected_ts_dns})"
+        ts_option="Tailscale MagicDNS (Recommended / Default — ${detected_ts_dns}, valid HTTPS certs, zero API tokens on VPS)"
       fi
 
       local choice=""
       choice="$(prompt_choice \
-        "Select domain mode for Traefik and internal web UIs (Traefik, Pi-hole, Windmill, OpenBot):
-  1) Custom domain I own (e.g. mydomain.com -> pihole.mydomain.com, windmill.mydomain.com)
-  2) ${ts_option}
+        "Select domain & HTTPS mode for Traefik and internal web UIs (Traefik, Pi-hole, Windmill, OpenBot):
+  1) ${ts_option}
+  2) Custom domain I own (e.g. mydomain.com — Hostinger DNS-01, Cloudflare DNS-01, or HTTP-01)
   3) Skip (keep current .env domain settings)" \
-        "Choose domain mode [1/2/3]" \
-        "Custom domain supports Cloudflare DNS-01 valid HTTPS certs; Tailscale MagicDNS uses native Tailscale HTTPS certs.")"
+        "Choose domain mode [1/2/3] (default: 1)" \
+        "Tailscale MagicDNS needs no DNS API tokens on the VPS; custom domains support Hostinger/Cloudflare DNS-01 & auto A records.")"
+      choice="${choice#"${choice%%[![:space:]]*}"}"
+      choice="${choice%"${choice##*[![:space:]]}"}"
       choice="${choice,,}"
       case "$choice" in
-        1|custom) domain_mode="custom" ;;
-        2|tailscale) domain_mode="tailscale" ;;
+        ""|1|tailscale) domain_mode="tailscale" ;;
+        2|custom) domain_mode="custom" ;;
         *) domain_mode="skip" ;;
       esac
     else
@@ -115,6 +175,75 @@ traefik_configure_domain_and_tls() {
         base="$input"
       fi
 
+      local acme_mode="${TRAEFIK_ACME_MODE:-ask}"
+      acme_mode="${acme_mode,,}"
+      local raw_dns_prov="${TRAEFIK_DNS_PROVIDER:-ask}"
+      raw_dns_prov="${raw_dns_prov,,}"
+      local dns_provider="$raw_dns_prov"
+
+      local needs_tls_provider_prompt=0
+      if [[ -z "$acme_mode" || "$acme_mode" == "ask" || "$acme_mode" == "tailscale" ]]; then
+        needs_tls_provider_prompt=1
+      elif [[ "$acme_mode" == "dns01" && "$dns_provider" != "hostinger" && "$dns_provider" != "cloudflare" ]]; then
+        needs_tls_provider_prompt=1
+      elif [[ "$acme_mode" == "http01" && "$dns_provider" == "ask" && -z "${HOSTINGER_API_TOKEN:-}" && -z "${CF_DNS_API_TOKEN:-}" ]]; then
+        needs_tls_provider_prompt=1
+      fi
+
+      if [[ "$needs_tls_provider_prompt" -eq 1 ]]; then
+        if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          local detected_ts_dns=""
+          detected_ts_dns="$(resolve_tailscale_dns_name 2>/dev/null || true)"
+          local ts_switch_label="Tailscale MagicDNS (Recommended / Default — zero API tokens on VPS, valid native Tailscale HTTPS certs)"
+          if [[ -n "$detected_ts_dns" ]]; then
+            ts_switch_label="Tailscale MagicDNS (Recommended / Default — ${detected_ts_dns}, zero API tokens on VPS)"
+          fi
+
+          local tls_choice=""
+          tls_choice="$(prompt_choice \
+            "Select HTTPS certificate & DNS provider mode for *.${base}:
+  1) ${ts_switch_label}
+  2) Hostinger DNS-01 (hPanel API token — valid HTTPS certs + auto Tailscale A records for *.${base})
+  3) Cloudflare DNS-01 (scoped Zone:DNS:Edit token — valid HTTPS certs + auto Tailscale A records for *.${base})
+  4) Standard HTTP-01 (requires public DNS A records pointing to this VPS on port 80; no API token)" \
+            "Choose mode [1/2/3/4] (default: 1)" \
+            "Option 1 avoids storing any DNS API token on the VPS; options 2-3 give valid certs for Tailscale-only subdomains.")"
+          tls_choice="${tls_choice#"${tls_choice%%[![:space:]]*}"}"
+          tls_choice="${tls_choice%"${tls_choice##*[![:space:]]}"}"
+          tls_choice="${tls_choice,,}"
+          case "$tls_choice" in
+            ""|1|tailscale)
+              _traefik_apply_tailscale_mode "$base"
+              return $?
+              ;;
+            2|hostinger)
+              acme_mode="dns01"
+              dns_provider="hostinger"
+              ;;
+            3|cloudflare|cf)
+              acme_mode="dns01"
+              dns_provider="cloudflare"
+              ;;
+            4|http01|http-01)
+              acme_mode="http01"
+              dns_provider="none"
+              ;;
+            *)
+              log_err "Invalid mode choice '${tls_choice}' (choose 1-4)."
+              return 1
+              ;;
+          esac
+        else
+          if [[ "$acme_mode" == "dns01" ]]; then
+            dns_provider="$(traefik_effective_dns_provider)"
+            [[ "$dns_provider" == "hostinger" ]] || dns_provider="cloudflare"
+          else
+            acme_mode="http01"
+            dns_provider="none"
+          fi
+        fi
+      fi
+
       _traefik_persist_master_var "TRAEFIK_DOMAIN_MODE" "custom"
       _traefik_persist_master_var "BASE_DOMAIN" "$base"
 
@@ -144,74 +273,47 @@ traefik_configure_domain_and_tls() {
         fi
       fi
 
-      local acme_mode="${TRAEFIK_ACME_MODE:-ask}"
-      acme_mode="${acme_mode,,}"
-      if [[ -z "$acme_mode" || "$acme_mode" == "ask" || "$acme_mode" == "tailscale" ]]; then
-        if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
-          local tls_choice=""
-          tls_choice="$(prompt_choice \
-            "Select HTTPS certificate (ACME) mode for *.${base}:
-  1) Cloudflare DNS-01 (Recommended — valid trusted HTTPS certs for Tailscale-only subdomains)
-  2) Standard HTTP-01 (requires public DNS A records pointing to this VPS on port 80)" \
-            "Choose ACME mode [1/2]" \
-            "DNS-01 lets Let's Encrypt issue valid certs even when A records point to private Tailscale IPs.")"
-          tls_choice="${tls_choice,,}"
-          case "$tls_choice" in
-            1|dns01|dns-01|cloudflare) acme_mode="dns01" ;;
-            *) acme_mode="http01" ;;
-          esac
-        else
-          acme_mode="http01"
-        fi
-      fi
-
       _traefik_persist_master_var "TRAEFIK_ACME_MODE" "$acme_mode"
       _traefik_persist_master_var "TRAEFIK_CERT_RESOLVER" "letsencrypt"
 
       if [[ "$acme_mode" == "dns01" ]]; then
-        if [[ -z "${CF_DNS_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
-          local cf_token=""
-          cf_token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit)" "")"
-          if [[ -n "$cf_token" ]]; then
-            _traefik_persist_master_var "CF_DNS_API_TOKEN" "$cf_token"
+        _traefik_persist_master_var "TRAEFIK_DNS_PROVIDER" "$dns_provider"
+
+        if [[ "$dns_provider" == "hostinger" ]]; then
+          if [[ -z "${HOSTINGER_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+            local hst_token=""
+            hst_token="$(prompt_secret_or_env HOSTINGER_API_TOKEN "Hostinger API Token (hPanel -> Profile -> API)" "")"
+            if [[ -n "$hst_token" ]]; then
+              _traefik_persist_master_var "HOSTINGER_API_TOKEN" "$hst_token"
+            fi
           fi
+          local ts_ip_hint=""
+          ts_ip_hint="$(resolve_tailscale_ip 2>/dev/null || printf '<VPS_TAILSCALE_IP>')"
+          log_info "Hostinger DNS-01 enabled for *.${base} (target Tailscale IP: ${ts_ip_hint})."
+        else
+          if [[ -z "${CF_DNS_API_TOKEN:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+            local cf_token=""
+            cf_token="$(prompt_secret_or_env CF_DNS_API_TOKEN "Cloudflare DNS API Token (Zone:DNS:Edit)" "")"
+            if [[ -n "$cf_token" ]]; then
+              _traefik_persist_master_var "CF_DNS_API_TOKEN" "$cf_token"
+            fi
+          fi
+          local ts_ip_hint=""
+          ts_ip_hint="$(resolve_tailscale_ip 2>/dev/null || printf '<VPS_TAILSCALE_IP>')"
+          log_info "Cloudflare DNS-01 enabled for *.${base} (target Tailscale IP: ${ts_ip_hint})."
         fi
-        local ts_ip_hint=""
-        ts_ip_hint="$(resolve_tailscale_ip 2>/dev/null || printf '<VPS_TAILSCALE_IP>')"
-        log_info "Cloudflare DNS-01 enabled: point A records for traefik.${base}, pihole.${base}, windmill.${base} to ${ts_ip_hint} for Tailscale-only access with valid HTTPS certs."
+
+        if declare -F traefik_maybe_sync_dns_records >/dev/null 2>&1; then
+          traefik_maybe_sync_dns_records
+        fi
       else
-        log_info "HTTP-01 enabled: note that Tailscale-only A records require DNS-01 for valid Let's Encrypt certs (switch anytime via --only traefik-hardening)."
+        _traefik_persist_master_var "TRAEFIK_DNS_PROVIDER" "none"
+        log_info "HTTP-01 enabled: note that Tailscale-only A records require DNS-01 or Tailscale MagicDNS for valid certs (switch anytime via --only traefik-hardening)."
       fi
       ;;
 
     tailscale)
-      local ts_dns=""
-      if is_tailscale_dns_domain "${BASE_DOMAIN:-}"; then
-        ts_dns="${BASE_DOMAIN%.}"
-      else
-        ts_dns="$(resolve_tailscale_dns_name 2>/dev/null || true)"
-      fi
-
-      if [[ -z "$ts_dns" ]]; then
-        log_err "Could not fetch Tailscale MagicDNS hostname from 'tailscale status --json'. Ensure Tailscale is connected and MagicDNS is enabled."
-        return 1
-      fi
-
-      _traefik_persist_master_var "TRAEFIK_DOMAIN_MODE" "tailscale"
-      _traefik_persist_master_var "BASE_DOMAIN" "$ts_dns"
-      _traefik_persist_master_var "TRAEFIK_ACME_MODE" "tailscale"
-      _traefik_persist_master_var "TRAEFIK_CERT_RESOLVER" "tailscale"
-
-      local var=""
-      for var in TRAEFIK_DASHBOARD_DOMAIN PIHOLE_DOMAIN WINDMILL_DOMAIN OPENBOT_DOMAIN; do
-        if is_placeholder_domain "${!var:-}"; then
-          _traefik_persist_master_var "$var" "$ts_dns"
-        fi
-      done
-
-      log_ok "Using Tailscale MagicDNS hostname: ${ts_dns} (native Tailscale HTTPS certificates)."
-      log_info "Ensure 'HTTPS Certificates' is enabled in Tailscale Admin Console (DNS -> HTTPS Certificates)."
-      log_info "Tailscale Web UI URLs: Windmill=https://${ts_dns}/  Pi-hole=https://${ts_dns}:8443/admin  Traefik=https://${ts_dns}:8444/dashboard/"
+      _traefik_apply_tailscale_mode "" || return 1
       ;;
 
     skip|*)
@@ -260,7 +362,15 @@ TRAEFIK_CERT_RESOLVER=${cert_resolver}
 TRAEFIK_DASHBOARD_ENTRYPOINT=${dashboard_ep}
 EOF
     if [[ "$acme_mode" == "dns01" ]]; then
-      printf 'CF_DNS_API_TOKEN=%s\n' "${CF_DNS_API_TOKEN:-}" >> "$target"
+      local dns_prov=""
+      dns_prov="$(traefik_effective_dns_provider)"
+      [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
+      printf 'TRAEFIK_DNS_PROVIDER=%s\n' "$dns_prov" >> "$target"
+      if [[ "$dns_prov" == "hostinger" ]]; then
+        printf 'HOSTINGER_API_TOKEN=%s\n' "${HOSTINGER_API_TOKEN:-}" >> "$target"
+      else
+        printf 'CF_DNS_API_TOKEN=%s\n' "${CF_DNS_API_TOKEN:-}" >> "$target"
+      fi
     fi
     if [[ -n "$ts_ip" ]]; then
       printf 'TAILSCALE_IP=%s\n' "$ts_ip" >> "$target"
@@ -286,10 +396,22 @@ EOF
   set_env_var "TRAEFIK_DASHBOARD_ENTRYPOINT" "$dashboard_ep" "$target" || return 1
 
   if [[ "$acme_mode" == "dns01" ]]; then
-    if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
-      set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$target" || return 1
-    elif ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$target"; then
-      set_env_var "CF_DNS_API_TOKEN" "" "$target" || return 1
+    local dns_prov=""
+    dns_prov="$(traefik_effective_dns_provider)"
+    [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
+    set_env_var "TRAEFIK_DNS_PROVIDER" "$dns_prov" "$target" || return 1
+    if [[ "$dns_prov" == "hostinger" ]]; then
+      if [[ -n "${HOSTINGER_API_TOKEN:-}" ]]; then
+        set_env_var "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$target" || return 1
+      elif ! grep -Eq '^[[:space:]]*HOSTINGER_API_TOKEN=' "$target"; then
+        set_env_var "HOSTINGER_API_TOKEN" "" "$target" || return 1
+      fi
+    else
+      if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
+        set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$target" || return 1
+      elif ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$target"; then
+        set_env_var "CF_DNS_API_TOKEN" "" "$target" || return 1
+      fi
     fi
   fi
   if [[ -n "$ts_ip" ]]; then
@@ -371,6 +493,9 @@ EOF
 EOF
       ;;
     dns01)
+      local dns_prov=""
+      dns_prov="$(traefik_effective_dns_provider)"
+      [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
       cat >> "$static_cfg" <<'EOF'
   letsencrypt:
     acme:
@@ -378,10 +503,10 @@ EOF
       if [[ -n "$acme_email" ]]; then
         printf '      email: "%s"\n' "$acme_email" >> "$static_cfg"
       fi
-      cat >> "$static_cfg" <<'EOF'
+      cat >> "$static_cfg" <<EOF
       storage: /acme/acme.json
       dnsChallenge:
-        provider: cloudflare
+        provider: ${dns_prov}
         resolvers:
           - "1.1.1.1:53"
           - "1.0.0.1:53"

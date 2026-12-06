@@ -17,11 +17,111 @@ _windmill_expected_cert_resolver() {
   resolve_traefik_cert_resolver "$dom"
 }
 
+_windmill_container_is_healthy_or_running() {
+  local name="$1"
+  local state="" health=""
+  state="$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)"
+  [[ "$state" == "running" ]] || return 1
+  health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name" 2>/dev/null || true)"
+  [[ "$health" != "unhealthy" ]] || return 1
+  return 0
+}
+
+_windmill_reconcile_postgres_db() {
+  if ! (cmd_exists docker && docker info >/dev/null 2>&1); then
+    return 0
+  fi
+  local pg_state=""
+  pg_state="$(docker inspect --format '{{.State.Status}}' postgres 2>/dev/null || true)"
+  if [[ "$pg_state" != "running" ]]; then
+    return 0
+  fi
+
+  local pg_super="${POSTGRES_SUPERUSER:-}"
+  if [[ -z "$pg_super" && -f "${SRV_ROOT:-/srv}/data/postgres/.env" ]]; then
+    pg_super="$(load_env_var "POSTGRES_SUPERUSER" "${SRV_ROOT:-/srv}/data/postgres/.env" 2>/dev/null || true)"
+  fi
+  pg_super="${pg_super:-postgres}"
+
+  log_info "Reconciling Windmill PostgreSQL roles (windmill_user, windmill_admin BYPASSRLS), grants & extensions..."
+  if ! docker exec -i postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres >/dev/null 2>&1 <<EOSQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${WINDMILL_DB_USER}') THEN
+    CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+  ELSE
+    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'windmill_user') THEN
+    CREATE ROLE windmill_user;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'windmill_admin') THEN
+    CREATE ROLE windmill_admin WITH BYPASSRLS;
+  ELSE
+    ALTER ROLE windmill_admin WITH BYPASSRLS;
+  END IF;
+END
+\$\$;
+GRANT windmill_user TO windmill_admin;
+GRANT windmill_user TO ${WINDMILL_DB_USER};
+GRANT windmill_admin TO ${WINDMILL_DB_USER};
+EOSQL
+  then
+    log_warn "Could not reconcile Windmill roles on running postgres container."
+    return 1
+  fi
+
+  if ! docker exec postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='${WINDMILL_DB_NAME}'" --username "$pg_super" --dbname postgres 2>/dev/null | grep -q 1; then
+    docker exec postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres -c "CREATE DATABASE ${WINDMILL_DB_NAME} OWNER ${WINDMILL_DB_USER};" >/dev/null 2>&1 || return 1
+  else
+    docker exec postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname postgres -c "ALTER DATABASE ${WINDMILL_DB_NAME} OWNER TO ${WINDMILL_DB_USER};" >/dev/null 2>&1 || true
+  fi
+
+  if ! docker exec -i postgres psql -v ON_ERROR_STOP=1 --username "$pg_super" --dbname "${WINDMILL_DB_NAME}" >/dev/null 2>&1 <<EOSQL
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+GRANT ALL PRIVILEGES ON DATABASE ${WINDMILL_DB_NAME} TO ${WINDMILL_DB_USER};
+ALTER SCHEMA public OWNER TO ${WINDMILL_DB_USER};
+GRANT ALL ON SCHEMA public TO windmill_admin;
+GRANT USAGE ON SCHEMA public TO windmill_user;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO windmill_user;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO windmill_user;
+GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON TABLES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON TABLES TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_user;
+EOSQL
+  then
+    log_warn "Could not reconcile Windmill database grants/extensions on running postgres container."
+    return 1
+  fi
+
+  log_ok "Windmill PostgreSQL roles, grants & extensions reconciled."
+  return 0
+}
+
 windmill_check() {
   local dir
   dir="$(windmill_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+  grep -Fq 'BASE_URL:' "${dir}/docker-compose.yml" || return 1
+  grep -Fq '/api/version' "${dir}/docker-compose.yml" || return 1
 
   local exp_dom="" exp_res="" cur_dom="" cur_res=""
   exp_dom="$(_windmill_expected_domain)"
@@ -33,7 +133,8 @@ windmill_check() {
   [[ "$cur_res" == "$exp_res" ]] || return 1
 
   if cmd_exists docker && docker info >/dev/null 2>&1; then
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'windmill_server' || return 1
+    _windmill_container_is_healthy_or_running "windmill_server" || return 1
+    _windmill_container_is_healthy_or_running "windmill_worker" || return 1
   fi
   return 0
 }
@@ -97,6 +198,9 @@ windmill_apply() {
 
   set_env_var "WINDMILL_DOMAIN" "$WINDMILL_DOMAIN" "${dir}/.env" || return 1
   set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+  set_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
+
+  _windmill_reconcile_postgres_db || true
 
   local compose_file="${dir}/docker-compose.yml"
   cat > "$compose_file" <<'EOF'
@@ -108,6 +212,7 @@ services:
     environment:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable
+      BASE_URL: https://${WINDMILL_DOMAIN}
       WM_BASE_URL: https://${WINDMILL_DOMAIN}
       MODE: server
     networks:
@@ -115,6 +220,12 @@ services:
       - internal-net
     mem_limit: ${WINDMILL_SERVER_MEM_LIMIT}
     memswap_limit: ${WINDMILL_SERVER_MEMSWAP_LIMIT}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/version >/dev/null || wget -qO- http://127.0.0.1:8000/api/version >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
@@ -142,6 +253,9 @@ EOF
     image: ${WINDMILL_IMAGE}
     container_name: windmill_worker
     restart: unless-stopped
+    depends_on:
+      windmill_server:
+        condition: service_healthy
     environment:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable
@@ -185,6 +299,12 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "Windmill" || return 1
+  wait_for_container_health "windmill_server" 90 || true
+  if cmd_exists docker && docker info >/dev/null 2>&1; then
+    if ! _windmill_container_is_healthy_or_running "windmill_worker"; then
+      log_warn "windmill_worker is not running cleanly — inspect logs with: docker logs windmill_worker --tail 50"
+    fi
+  fi
   log_info "Windmill UI (Tailscale-only): https://${WINDMILL_DOMAIN}"
   return 0
 }

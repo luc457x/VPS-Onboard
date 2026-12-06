@@ -9,13 +9,49 @@ jev_dir() {
   printf '%s/data/jev\n' "${SRV_ROOT:-/srv}"
 }
 
+_jev_is_legacy_broken_image() {
+  local img="${1:-}"
+  [[ "$img" == *:cpu-1.5 || "$img" == *:cpu-1.6 ]]
+}
+
+_jev_resolve_migrated_image() {
+  local cur_img="${1:-}"
+  if _jev_is_legacy_broken_image "$cur_img" && [[ -f "${ENV_EXAMPLE_FILE:-}" ]]; then
+    local example_img=""
+    example_img="$(load_env_var "JEV_IMAGE" "$ENV_EXAMPLE_FILE" 2>/dev/null || true)"
+    if [[ -n "$example_img" && "$example_img" != "$cur_img" && "${cur_img%:*}" == "${example_img%:*}" ]]; then
+      printf '%s\n' "$example_img"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$cur_img"
+}
+
+_jev_container_is_healthy_or_running() {
+  local name="$1"
+  local state="" health=""
+  state="$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null || true)"
+  [[ "$state" == "running" ]] || return 1
+  health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name" 2>/dev/null || true)"
+  [[ "$health" != "unhealthy" ]] || return 1
+  return 0
+}
+
 jev_check() {
   local dir
   dir="$(jev_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+  grep -Fq '/health' "${dir}/docker-compose.yml" || return 1
+
+  local cur_img=""
+  cur_img="$(load_env_var "JEV_IMAGE" "${dir}/.env" 2>/dev/null || true)"
+  if _jev_is_legacy_broken_image "$cur_img"; then
+    return 1
+  fi
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'jev_embeddings' || return 1
+    _jev_container_is_healthy_or_running "jev_embeddings" || return 1
   fi
   return 0
 }
@@ -50,10 +86,26 @@ jev_apply() {
   export JEV_MEMSWAP_LIMIT
   JEV_MEMSWAP_LIMIT="$(calc_memswap_limit "$JEV_MEM_LIMIT" "$JEV_SWAP_ADD")" || return 1
 
+  local migrated_img=""
+  migrated_img="$(_jev_resolve_migrated_image "$JEV_IMAGE")"
+  if [[ -n "$migrated_img" && "$migrated_img" != "$JEV_IMAGE" ]]; then
+    log_warn "JEV_IMAGE '${JEV_IMAGE}' is affected by the hf-hub 0.3.2 relative redirect bug; upgrading to '${migrated_img}'."
+    export JEV_IMAGE="$migrated_img"
+    if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]]; then
+      local master_img=""
+      master_img="$(load_env_var "JEV_IMAGE" "$ENV_FILE" 2>/dev/null || true)"
+      if _jev_is_legacy_broken_image "$master_img"; then
+        set_env_var "JEV_IMAGE" "$JEV_IMAGE" "$ENV_FILE" || true
+      fi
+    fi
+  fi
+
   render_env_file "${dir}/.env" \
     VPS_TIMEZONE INTERNAL_NET_NAME \
     JEV_IMAGE JEV_MODEL_ID JEV_EMBEDDING_DIM JEV_PORT JEV_THREADS \
     JEV_MEM_LIMIT JEV_MEMSWAP_LIMIT || return 1
+
+  set_env_var "JEV_IMAGE" "$JEV_IMAGE" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:
@@ -63,6 +115,7 @@ services:
     restart: unless-stopped
     environment:
       TZ: ${VPS_TIMEZONE}
+      HOSTNAME: 0.0.0.0
       MODEL_ID: ${JEV_MODEL_ID}
       EMBEDDING_DIM: ${JEV_EMBEDDING_DIM}
       PORT: "${JEV_PORT}"
@@ -73,6 +126,12 @@ services:
       - internal-net
     mem_limit: ${JEV_MEM_LIMIT}
     memswap_limit: ${JEV_MEMSWAP_LIMIT}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${JEV_PORT}/health >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
 
 networks:
   internal-net:
@@ -82,6 +141,12 @@ EOF
   chmod 644 "${dir}/docker-compose.yml"
 
   compose_up_stack "$dir" "JEV Embeddings" || return 1
+  wait_for_container_health "jev_embeddings" 120 || true
+  if cmd_exists docker && docker info >/dev/null 2>&1; then
+    if ! _jev_container_is_healthy_or_running "jev_embeddings"; then
+      log_warn "jev_embeddings is not running cleanly — inspect logs with: docker logs jev_embeddings --tail 50"
+    fi
+  fi
   return 0
 }
 

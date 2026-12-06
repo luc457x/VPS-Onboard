@@ -15,6 +15,7 @@ postgres_check() {
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/conf/postgresql.conf" ]] || return 1
   [[ -f "${dir}/initdb/01-init-databases.sh" ]] || return 1
+  grep -Fq 'windmill_admin' "${dir}/initdb/01-init-databases.sh" || return 1
   [[ -f "${dir}/initdb/02-jev-hybrid-schema.sh" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
   if cmd_exists docker && docker info >/dev/null 2>&1; then
@@ -77,27 +78,77 @@ DO \$\$
 BEGIN
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${WINDMILL_DB_USER}') THEN
     CREATE ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
+  ELSE
+    ALTER ROLE ${WINDMILL_DB_USER} LOGIN PASSWORD '${WINDMILL_DB_PASSWORD}';
   END IF;
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${APP_DB_USER}') THEN
     CREATE ROLE ${APP_DB_USER} LOGIN PASSWORD '${APP_DB_PASSWORD}';
+  ELSE
+    ALTER ROLE ${APP_DB_USER} LOGIN PASSWORD '${APP_DB_PASSWORD}';
   END IF;
   IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '${POSTGRES_EXPORTER_USER}') THEN
     CREATE ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${POSTGRES_EXPORTER_PASSWORD}';
+  ELSE
+    ALTER ROLE ${POSTGRES_EXPORTER_USER} LOGIN PASSWORD '${POSTGRES_EXPORTER_PASSWORD}';
+  END IF;
+
+  -- Windmill internal roles required by Windmill SQLx migrations & RLS (official init-db-as-superuser.sql)
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'windmill_user') THEN
+    CREATE ROLE windmill_user;
+  END IF;
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'windmill_admin') THEN
+    CREATE ROLE windmill_admin WITH BYPASSRLS;
+  ELSE
+    ALTER ROLE windmill_admin WITH BYPASSRLS;
   END IF;
 END
 \$\$;
 GRANT pg_monitor TO ${POSTGRES_EXPORTER_USER};
+GRANT windmill_user TO windmill_admin;
+GRANT windmill_user TO ${WINDMILL_DB_USER};
+GRANT windmill_admin TO ${WINDMILL_DB_USER};
 EOSQL
 
 if ! psql -tAc "SELECT 1 FROM pg_database WHERE datname='${WINDMILL_DB_NAME}'" --username "$POSTGRES_USER" --dbname postgres | grep -q 1; then
   psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres -c "CREATE DATABASE ${WINDMILL_DB_NAME} OWNER ${WINDMILL_DB_USER};"
+else
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres -c "ALTER DATABASE ${WINDMILL_DB_NAME} OWNER TO ${WINDMILL_DB_USER};"
 fi
 
 if ! psql -tAc "SELECT 1 FROM pg_database WHERE datname='${APP_DB_NAME}'" --username "$POSTGRES_USER" --dbname postgres | grep -q 1; then
   psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres -c "CREATE DATABASE ${APP_DB_NAME} OWNER ${APP_DB_USER};"
 fi
 
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${WINDMILL_DB_NAME}" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${WINDMILL_DB_NAME}" <<-EOSQL
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+GRANT ALL PRIVILEGES ON DATABASE ${WINDMILL_DB_NAME} TO ${WINDMILL_DB_USER};
+ALTER SCHEMA public OWNER TO ${WINDMILL_DB_USER};
+GRANT ALL ON SCHEMA public TO windmill_admin;
+GRANT USAGE ON SCHEMA public TO windmill_user;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO windmill_admin;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO windmill_user;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO windmill_user;
+GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_admin;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_user;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON TABLES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_admin;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON TABLES TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON SEQUENCES TO windmill_user;
+ALTER DEFAULT PRIVILEGES FOR ROLE ${WINDMILL_DB_USER} IN SCHEMA public GRANT ALL ON FUNCTIONS TO windmill_user;
+EOSQL
+
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${APP_DB_NAME}" -c "CREATE EXTENSION IF NOT EXISTS vector;"
 EOF
   chmod 755 "${dir}/initdb/01-init-databases.sh"
@@ -230,8 +281,20 @@ EOF
   compose_up_stack "$dir" "PostgreSQL + pgvector" || return 1
   wait_for_container_health "postgres" 60 || true
 
-  # Idempotently apply hybrid pgvector schema / active partial HNSW index on an already-running DB
+  # Idempotently reconcile roles/grants/extensions & hybrid pgvector schema on an already-running DB
   if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres'; then
+    docker exec \
+      -e POSTGRES_USER="${POSTGRES_SUPERUSER}" \
+      -e WINDMILL_DB_NAME="${WINDMILL_DB_NAME}" \
+      -e WINDMILL_DB_USER="${WINDMILL_DB_USER}" \
+      -e WINDMILL_DB_PASSWORD="${WINDMILL_DB_PASSWORD}" \
+      -e APP_DB_NAME="${APP_DB_NAME}" \
+      -e APP_DB_USER="${APP_DB_USER}" \
+      -e APP_DB_PASSWORD="${APP_DB_PASSWORD}" \
+      -e POSTGRES_EXPORTER_USER="${POSTGRES_EXPORTER_USER}" \
+      -e POSTGRES_EXPORTER_PASSWORD="${POSTGRES_EXPORTER_PASSWORD}" \
+      postgres /docker-entrypoint-initdb.d/01-init-databases.sh >/dev/null 2>&1 \
+      || log_warn "Could not auto-apply 01-init-databases.sh on running postgres."
     docker exec \
       -e POSTGRES_USER="${POSTGRES_SUPERUSER}" \
       -e APP_DB_NAME="${APP_DB_NAME}" \

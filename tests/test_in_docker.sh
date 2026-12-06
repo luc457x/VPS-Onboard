@@ -574,17 +574,143 @@ ENV_FILE=/tmp/test_custom_master.env \
 TRAEFIK_DIR=/tmp/srv/traefik_custom \
 TRAEFIK_ENV_FILE=/tmp/srv/traefik_custom/.env \
 TRAEFIK_SKIP_DEFAULT_PATHS=1 \
-  bash -c 'printf "y\n1\nmyvps.dev\nops@myvps.dev\n1\ncf_secret_tok\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6B" 2>&1
-assert_ok "Custom domain + DNS-01 interactive setup exits 0" test "$?" -eq 0
+  bash -c 'printf "y\n2\nmyvps.dev\n3\nops@myvps.dev\ncf_secret_tok\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6B" 2>&1
+assert_ok "Custom domain + Cloudflare DNS-01 interactive setup exits 0" test "$?" -eq 0
 assert_grep "Custom domain persists BASE_DOMAIN=myvps.dev" '^BASE_DOMAIN=myvps\.dev$' /tmp/test_custom_master.env
 assert_grep "Custom domain derives PIHOLE_DOMAIN=pihole.myvps.dev" '^PIHOLE_DOMAIN=pihole\.myvps\.dev$' /tmp/test_custom_master.env
 assert_grep "Custom domain derives WINDMILL_DOMAIN=windmill.myvps.dev" '^WINDMILL_DOMAIN=windmill\.myvps\.dev$' /tmp/test_custom_master.env
 assert_grep "Custom domain persists TRAEFIK_ACME_MODE=dns01" '^TRAEFIK_ACME_MODE=dns01$' /tmp/test_custom_master.env
+assert_grep "Custom domain persists TRAEFIK_DNS_PROVIDER=cloudflare" '^TRAEFIK_DNS_PROVIDER=cloudflare$' /tmp/test_custom_master.env
 assert_grep "Custom domain persists CF_DNS_API_TOKEN in traefik .env" '^CF_DNS_API_TOKEN=cf_secret_tok$' /tmp/srv/traefik_custom/.env
 assert_ok "Custom traefik .env has chmod 600" test "$(stat -c '%a' /tmp/srv/traefik_custom/.env)" = "600"
 assert_grep "Custom traefik.yml writes email in static config" 'email: "ops@myvps\.dev"' /tmp/srv/traefik_custom/conf/traefik.yml
 assert_grep "Custom traefik.yml configures cloudflare dnsChallenge" 'provider: cloudflare' /tmp/srv/traefik_custom/conf/traefik.yml
 assert_not_grep "Custom traefik compose omits conflicting CLI acme.email" '--certificatesresolvers\.letsencrypt\.acme\.email' /tmp/srv/traefik_custom/docker-compose.yml
+
+# Test Case C6b2: Interactive Custom Domain + Hostinger DNS-01 + Automatic Hostinger A Record Provisioning
+rm -rf /tmp/srv/traefik_hst /tmp/test_hst_master.env /tmp/mock_dns_api
+mkdir -p /tmp/mock_dns_api
+cat > /tmp/mock_dns_api/hst_zone.json <<'EOF'
+[
+  {"name": "@", "type": "A", "ttl": 14400, "records": [{"content": "203.0.113.10", "is_disabled": false}]},
+  {"name": "traefik", "type": "A", "ttl": 300, "records": [{"content": "100.80.90.100", "is_disabled": false}]}
+]
+EOF
+cat > /tmp/mock_dns_api/curl <<'EOF'
+#!/usr/bin/env bash
+echo "ARGV: $*" >> /tmp/mock_dns_api/curl_calls.log
+method="GET"
+out_file=""
+data_file=""
+cfg_file=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -X) method="$2"; shift 2 ;;
+    -o) out_file="$2"; shift 2 ;;
+    -K) cfg_file="$2"; shift 2 ;;
+    --data-binary) data_file="${2#@}"; shift 2 ;;
+    -w) shift 2 ;;
+    --max-time) shift 2 ;;
+    -sS) shift ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+if [[ -n "$cfg_file" && -f "$cfg_file" ]]; then
+  cat "$cfg_file" >> /tmp/mock_dns_api/curl_headers.log
+fi
+echo "${method} ${url}" >> /tmp/mock_dns_api/requests.log
+if [[ "$url" == *"hostinger"* ]]; then
+  if [[ "$method" == "GET" ]]; then
+    cp /tmp/mock_dns_api/hst_zone.json "$out_file"
+  elif [[ "$method" == "POST" && "$url" == *"/validate" ]]; then
+    cp "$data_file" /tmp/mock_dns_api/hst_validated.json
+    printf '{"message":"ok"}' > "$out_file"
+  elif [[ "$method" == "PUT" ]]; then
+    cp "$data_file" /tmp/mock_dns_api/hst_put.json
+    printf '{"message":"updated"}' > "$out_file"
+  fi
+  printf '200'
+  exit 0
+elif [[ "$url" == *"cloudflare"* ]]; then
+  if [[ "$url" == *"/zones?name="* ]]; then
+    printf '{"success":true,"result":[{"id":"zone_cf_123"}]}' > "$out_file"
+  elif [[ "$method" == "GET" && "$url" == *"type=A&name=traefik."* ]]; then
+    printf '{"success":true,"result":[{"id":"rec_tr","content":"100.80.90.100","proxied":false}]}' > "$out_file"
+  elif [[ "$method" == "GET" && "$url" == *"type=A&name=pihole."* ]]; then
+    printf '{"success":true,"result":[{"id":"rec_pi","content":"100.80.90.99","proxied":true}]}' > "$out_file"
+  elif [[ "$method" == "GET" ]]; then
+    printf '{"success":true,"result":[]}' > "$out_file"
+  elif [[ "$method" == "PUT" ]]; then
+    cp "$data_file" /tmp/mock_dns_api/cf_put.json
+    printf '{"success":true,"result":{"id":"rec_pi"}}' > "$out_file"
+  elif [[ "$method" == "POST" ]]; then
+    cp "$data_file" /tmp/mock_dns_api/cf_post.json
+    printf '{"success":true,"result":{"id":"rec_wm"}}' > "$out_file"
+  fi
+  printf '200'
+  exit 0
+fi
+printf '404'
+exit 0
+EOF
+chmod +x /tmp/mock_dns_api/curl
+
+OUT_C6B2="/tmp/out_c6b2.log"
+PATH="/tmp/mock_dns_api:${MOCK_DOCKER}:${PATH}" \
+TAILSCALE_IP=100.80.90.100 \
+ENV_FILE=/tmp/test_hst_master.env \
+TRAEFIK_DIR=/tmp/srv/traefik_hst \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_hst/.env \
+TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+  bash -c 'printf "y\n2\nlucas7x.cloud\n2\nadmin@lucas7x.cloud\nhst_secret_token_999\ny\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6B2" 2>&1
+assert_ok "Hostinger DNS-01 + auto A records interactive setup exits 0" test "$?" -eq 0
+assert_grep "Hostinger persists TRAEFIK_DNS_PROVIDER=hostinger" '^TRAEFIK_DNS_PROVIDER=hostinger$' /tmp/test_hst_master.env
+assert_grep "Hostinger persists HOSTINGER_API_TOKEN in traefik .env" '^HOSTINGER_API_TOKEN=hst_secret_token_999$' /tmp/srv/traefik_hst/.env
+assert_grep "Hostinger traefik.yml sets provider: hostinger" 'provider: hostinger' /tmp/srv/traefik_hst/conf/traefik.yml
+assert_not_grep "API token is NOT leaked on curl CLI argv" 'hst_secret_token_999' /tmp/mock_dns_api/curl_calls.log
+assert_ok "Hostinger PUT updates only drifted/missing pihole & windmill (skips traefik & untouched @)" python3 - <<'PY'
+import json
+with open("/tmp/mock_dns_api/hst_put.json") as f:
+    d = json.load(f)
+assert d["overwrite"] is True
+names = [item["name"] for item in d["zone"]]
+assert names == ["pihole", "windmill"], f"Unexpected Hostinger zone names: {names}"
+for item in d["zone"]:
+    assert item["type"] == "A"
+    assert item["records"] == [{"content": "100.80.90.100"}]
+PY
+
+# Re-run --only dns-records idempotently -> skips API calls via state stamp
+: > /tmp/mock_dns_api/requests.log
+PATH="/tmp/mock_dns_api:${PATH}" \
+TAILSCALE_IP=100.80.90.100 \
+ENV_FILE=/tmp/test_hst_master.env \
+TRAEFIK_DIR=/tmp/srv/traefik_hst \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_hst/.env \
+  /work/vps/install.sh --phase 2 --only dns-records --non-interactive >/tmp/out_c6b2_re.log 2>&1
+assert_grep "dns-records re-run logs [OK] and skips API" '\[OK\] Tailscale DNS A records on Hostinger .* — already configured\.' /tmp/out_c6b2_re.log
+assert_ok "dns-records idempotent re-run made zero HTTP requests" test ! -s /tmp/mock_dns_api/requests.log
+
+# Test Case C6b3: Standalone Cloudflare --only dns-records (skips matching traefik, PUTs stale/proxied pihole, POSTs missing windmill)
+PATH="/tmp/mock_dns_api:${PATH}" \
+TAILSCALE_IP=100.80.90.100 \
+ENABLE_DNS_AUTO_RECORDS=yes \
+ENV_FILE=/tmp/test_custom_master.env \
+TRAEFIK_DIR=/tmp/srv/traefik_custom \
+TRAEFIK_ENV_FILE=/tmp/srv/traefik_custom/.env \
+  /work/vps/install.sh --phase 2 --only dns-records --non-interactive >/tmp/out_c6b3.log 2>&1
+assert_ok "Cloudflare standalone --only dns-records exits 0" test "$?" -eq 0
+assert_ok "Cloudflare PUT & POST enforce proxied:false and Tailscale IP" python3 - <<'PY'
+import json
+with open("/tmp/mock_dns_api/cf_put.json") as f:
+    put_d = json.load(f)
+with open("/tmp/mock_dns_api/cf_post.json") as f:
+    post_d = json.load(f)
+assert put_d["name"] == "pihole.myvps.dev" and put_d["content"] == "100.80.90.100" and put_d["proxied"] is False
+assert post_d["name"] == "windmill.myvps.dev" and post_d["content"] == "100.80.90.100" and post_d["proxied"] is False
+PY
 
 # Test Case C6c: Interactive Tailscale MagicDNS + Native Tailscale TLS + downstream Pi-hole/Windmill
 rm -rf /tmp/srv/traefik_ts /tmp/test_ts_srv /tmp/mock_ts_dns_bin
@@ -607,7 +733,7 @@ ENV_FILE=/tmp/test_ts_srv/infra/.env \
 TRAEFIK_DIR=/tmp/srv/traefik_ts \
 TRAEFIK_ENV_FILE=/tmp/srv/traefik_ts/.env \
 TRAEFIK_SKIP_DEFAULT_PATHS=1 \
-  bash -c 'printf "y\n2\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6C" 2>&1
+  bash -c 'printf "y\n\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6C" 2>&1
 assert_ok "Tailscale MagicDNS interactive setup exits 0" test "$?" -eq 0
 assert_grep "Tailscale mode strips trailing dot for BASE_DOMAIN" '^BASE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/.env
 assert_grep "Tailscale mode sets TRAEFIK_ACME_MODE=tailscale" '^TRAEFIK_ACME_MODE=tailscale$' /tmp/test_ts_srv/infra/.env
@@ -932,7 +1058,7 @@ ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
 TRAEFIK_DIR=/tmp/test_upgrade_srv/traefik \
 TRAEFIK_ENV_FILE=/tmp/test_upgrade_srv/traefik/.env \
 ENABLE_TRAEFIK_HARDENING=yes \
-  bash -c 'printf "2\n" | /work/vps/install.sh --phase 2 --only traefik-hardening --force-interactive' >/tmp/out_h2_th.log 2>&1
+  bash -c 'printf "\n" | /work/vps/install.sh --phase 2 --only traefik-hardening --force-interactive' >/tmp/out_h2_th.log 2>&1
 assert_ok "Traefik hardening upgrade to Tailscale MagicDNS exits 0" test "$?" -eq 0
 assert_grep "Upgraded traefik.yml switches to tailscale certResolver" 'tailscale: \{\}' /tmp/test_upgrade_srv/traefik/conf/traefik.yml
 assert_grep "Upgraded master .env updates PIHOLE_DOMAIN to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/.env
@@ -1137,7 +1263,22 @@ jobs = {j["job_name"] for j in prom_cfg["scrape_configs"]}
 assert {"prometheus", "node_exporter", "cadvisor", "postgres_exporter", "redis_exporter", "traefik"}.issubset(jobs)
 with open(f"{srv}/data/postgres/initdb/01-init-databases.sh", "r", encoding="utf-8") as f:
     init_sql = f.read()
-assert "GRANT pg_monitor TO" in init_sql
+for wm_tok in [
+    "GRANT pg_monitor TO",
+    "CREATE ROLE windmill_user;",
+    "CREATE ROLE windmill_admin WITH BYPASSRLS;",
+    "GRANT windmill_admin TO",
+    "ALTER DEFAULT PRIVILEGES",
+    "CREATE EXTENSION IF NOT EXISTS pgcrypto;",
+    'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";',
+    "CREATE EXTENSION IF NOT EXISTS pg_trgm;",
+]:
+    assert wm_tok in init_sql, f"Missing Windmill init SQL token: {wm_tok}"
+
+wm_svcs = compiled[f"{srv}/windmill"]["services"]
+assert wm_svcs["windmill_server"]["environment"]["BASE_URL"].startswith("https://")
+assert "/api/version" in " ".join(wm_svcs["windmill_server"]["healthcheck"]["test"])
+assert wm_svcs["windmill_worker"]["depends_on"]["windmill_server"]["condition"] == "service_healthy"
 hybrid_path = f"{srv}/data/postgres/initdb/02-jev-hybrid-schema.sh"
 assert os.path.isfile(hybrid_path) and os.access(hybrid_path, os.X_OK), "02-jev-hybrid-schema.sh must exist and be executable"
 with open(hybrid_path, "r", encoding="utf-8") as f:
@@ -1155,6 +1296,7 @@ for token in [
     assert token in hybrid_sql, f"Missing hybrid schema token: {token}"
 PY
 
+assert_ok "01-init-databases.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/01-init-databases.sh
 assert_ok "02-jev-hybrid-schema.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/02-jev-hybrid-schema.sh
 
 # Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to ghcr.io/nightly-labs/openbot:latest
@@ -1238,6 +1380,8 @@ assert jev["environment"]["MODEL_ID"] == "BAAI/bge-m3"
 assert str(jev["environment"]["EMBEDDING_DIM"]) == "512"
 assert str(jev["environment"]["PORT"]) == "9080"
 assert str(jev["environment"]["OMP_NUM_THREADS"]) == "4"
+assert jev["environment"]["HOSTNAME"] == "0.0.0.0"
+assert "http://127.0.0.1:9080/health" in " ".join(jev["healthcheck"]["test"])
 assert jev["mem_limit"] == "768m"
 assert jev["memswap_limit"] == "1024m"
 assert "ports" not in jev and "labels" not in jev and "cpus" not in jev
@@ -1252,6 +1396,22 @@ assert pg["environment"]["JEV_MODEL_ID"] == "BAAI/bge-m3"
 assert str(pg["environment"]["JEV_EMBEDDING_DIM"]) == "512"
 assert "ports" not in pg and "labels" not in pg and "cpus" not in pg
 PY
+
+# Test Case 4.10b: Legacy JEV_IMAGE cpu-1.5 migrates cleanly to cpu-1.9
+rm -rf /tmp/test_jev_migrate
+mkdir -p /tmp/test_jev_migrate/infra /tmp/test_jev_migrate/data/jev
+cp /tmp/test_srv/infra/.env /tmp/test_jev_migrate/infra/.env
+sed -i 's|^JEV_IMAGE=.*|JEV_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.5|' /tmp/test_jev_migrate/infra/.env
+chmod 600 /tmp/test_jev_migrate/infra/.env
+printf 'JEV_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.5\n' > /tmp/test_jev_migrate/data/jev/.env
+chmod 600 /tmp/test_jev_migrate/data/jev/.env
+SRV_ROOT=/tmp/test_jev_migrate \
+ENV_FILE=/tmp/test_jev_migrate/infra/.env \
+ENABLE_JEV=yes \
+  /work/vps/install.sh --phase 4 --only jev --non-interactive >/tmp/out_h_jev_migrate.log 2>&1
+assert_ok "Legacy JEV_IMAGE cpu-1.5 migration exits 0" test "$?" -eq 0
+assert_grep "Legacy migration updates master .env JEV_IMAGE to cpu-1.9" '^JEV_IMAGE=ghcr\.io/huggingface/text-embeddings-inference:cpu-1\.9$' /tmp/test_jev_migrate/infra/.env
+assert_grep "Legacy migration updates service .env JEV_IMAGE to cpu-1.9" '^JEV_IMAGE=ghcr\.io/huggingface/text-embeddings-inference:cpu-1\.9$' /tmp/test_jev_migrate/data/jev/.env
 
 # Test Case 4.8: Strict Tailscale 9090 binding guard for Prometheus
 rm -rf /tmp/test_prom_guard

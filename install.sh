@@ -27,7 +27,7 @@ Options:
   --only <modules>      Comma-separated modules to run:
                           Phase 1:   1|ssh, admin-user, 2|network, 3|swap, 4|disk
                           Phase 1.5: hostname, unattended-upgrades, timezone, fail2ban
-                          Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening
+                          Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening, dns-records
                           Phase 3:   postgres, redis, pihole, prometheus
                           Phase 4:   windmill, jev, openbot
                           Phase 5:   backup (restic, backup-timer)
@@ -60,7 +60,8 @@ Available Phases & Modules:
     - 5, docker               Docker Engine + Compose, daemon.json local log driver & shared networks
                               (granular: docker-engine, log-driver, networks)
     - 6, traefik              Traefik v3 detection ("do not touch") & optional /srv/traefik scaffold
-    - traefik-hardening       Dynamic middlewares (tailscale-only@file, sec-headers@file) & DNS-01
+    - traefik-hardening       Dynamic middlewares (tailscale-only@file, sec-headers@file) & Hostinger/Cloudflare/Tailscale TLS
+    - dns-records (dns-sync)  Automatic Tailscale DNS A records via Hostinger or Cloudflare API
   phase3 (3) — Core Data & DNS Infrastructure
     - postgres (pgvector, pg) PostgreSQL 16 + pgvector on internal-net (8 GB tuned)
     - redis                   Redis 7 with password auth & maxmemory guard on internal-net
