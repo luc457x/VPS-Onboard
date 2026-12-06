@@ -20,7 +20,9 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Idempotent, interactive Debian 13 VPS installer.
+Idempotent, interactive Debian 13 VPS installer and reconfiguration tool.
+In interactive mode, already-configured parts prompt [y/N] to reconfigure and
+safely archive/clean older config files without touching persistent data.
 
 Options:
   --phase <phases>      Comma-separated phases to run (1, 1.5, 2, 3, 4, 5, 6, phase1..phase6). Default: all.
@@ -73,7 +75,7 @@ Available Phases & Modules:
     - openbot (bot)           OpenBot container (4 GB max RAM + 2 GB max swap)
   phase5 (5) — Automated Encrypted Cloudflare R2 Backups
     - backup (restic)         Install restic, deploy backup/restore scripts & init R2 repo
-    - backup-timer (timer)    systemd service & daily randomized timer + 8 GB cap guard
+    - backup-timer (timer)    systemd daily/weekly/monthly timers + 4 GB->3 GB monthly cap guard
   phase6 (6) — Optional Interactive Agents CLI & Developer Tools
     - agents-cli (cli)        Per-tool interactive install/skip: Agy, Codex, Claude Code, herdr, tokless
 EOF
@@ -179,6 +181,8 @@ should_run_module() {
 # Source shared helpers and phase runners
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=lib/cleanup.sh
+source "${SCRIPT_DIR}/lib/cleanup.sh"
 # shellcheck source=lib/compose.sh
 source "${SCRIPT_DIR}/lib/compose.sh"
 # shellcheck source=phases/phase1/run.sh
@@ -256,12 +260,17 @@ if should_run_phase "6" "phase6"; then
   run_phase6
 fi
 
+cleanup_post_reconfigure_summary
+
 log_section "Installation Summary"
 printf '  [OK]   %d\n' "$COUNT_OK"
 printf '  [RUN]  %d\n' "$COUNT_RUN"
 printf '  [SKIP] %d\n' "$COUNT_SKIP"
 printf '  [WARN] %d\n' "$COUNT_WARN"
 printf '  [ERR]  %d\n' "$COUNT_ERR"
+if [[ "${COUNT_CLEANED:-0}" -gt 0 ]]; then
+  printf '  [CLN]  %d\n' "$COUNT_CLEANED"
+fi
 
 if [[ "$COUNT_ERR" -gt 0 ]]; then
   exit 1

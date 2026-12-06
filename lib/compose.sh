@@ -32,6 +32,16 @@ render_env_file() {
     return 0
   fi
 
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    local k=""
+    for k in "$@"; do
+      set_env_var "$k" "${!k:-}" "$target" || return 1
+    done
+    chmod 600 "$target" || true
+    log_ok "Synchronized service env file $target (chmod 600)."
+    return 0
+  fi
+
   local appended=0
   local k="" val="" formatted=""
   for k in "$@"; do
@@ -92,14 +102,22 @@ compose_up_stack() {
     return 1
   fi
 
+  local up_args=(up -d)
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    up_args+=(--remove-orphans)
+  fi
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     if docker compose version >/dev/null 2>&1; then
-      docker compose -f "$compose_file" "${env_arg[@]}" up -d || return 1
+      docker compose -f "$compose_file" "${env_arg[@]}" "${up_args[@]}" || return 1
     elif cmd_exists docker-compose; then
-      docker-compose -f "$compose_file" "${env_arg[@]}" up -d || return 1
+      docker-compose -f "$compose_file" "${env_arg[@]}" "${up_args[@]}" || return 1
     else
       log_warn "Docker daemon is active but no Compose binary is installed; start ${stack_label} manually."
       return 0
+    fi
+    if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+      _VPS_RECONFIGURED_DOCKER=1
     fi
     log_ok "${stack_label} stack started."
   else

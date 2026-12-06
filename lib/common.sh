@@ -8,6 +8,7 @@
 DRY_RUN="${DRY_RUN:-0}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 FORCE_INTERACTIVE="${FORCE_INTERACTIVE:-0}"
+VPS_RECONFIGURING="${VPS_RECONFIGURING:-0}"
 
 ENV_FILE="${ENV_FILE:-/srv/infra/.env}"
 VPS_REPO_ROOT="${VPS_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -177,8 +178,30 @@ run_with_retry() {
   done
 }
 
+# prompt_reconfigure "<label>" ["<question>"] ["<note>"]
+# Called when a check passes (already configured).
+# - Dry-run: logs what would be prompted and returns 1.
+# - Non-interactive: returns 1 silently (preserves safe automated idempotency).
+# - Interactive: prompts [y/N] to ask whether the user wants to reconfigure.
+prompt_reconfigure() {
+  local label="$1"
+  local question="${2:-Reconfigure ${label}?}"
+  local note="${3:-Skip (default) to keep current configuration untouched.}"
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log_skip "[dry-run] Would prompt: $question"
+    return 1
+  fi
+
+  if ! is_interactive; then
+    return 1
+  fi
+
+  prompt_yes_no "$question" "$note"
+}
+
 # run_check_or_prompt "<label>" "<check_fn>" "<status_fn>" "<prompt_msg>" "<skip_reason>" "<apply_fn>"
-# Checks state first; if already valid -> [OK] & skip.
+# Checks state first; if already valid -> [OK], then prompts to reconfigure in interactive mode.
 # Otherwise displays status (if status_fn != "-" and non-empty), prompts [y/N], and applies (with interactive retry).
 # Never aborts the script on failure; increments counters accurately.
 run_check_or_prompt() {
@@ -192,6 +215,21 @@ run_check_or_prompt() {
   if "$check_fn"; then
     log_ok "$label — already configured."
     COUNT_OK=$((COUNT_OK + 1))
+    if ! prompt_reconfigure "$label" "Reconfigure ${label}?" "Skip (default) to keep current configuration untouched."; then
+      return 0
+    fi
+    log_run "Reconfiguring: $label"
+    local prev_reconf="${VPS_RECONFIGURING:-0}"
+    export VPS_RECONFIGURING=1
+    if run_with_retry "$label" "$apply_fn"; then
+      export VPS_RECONFIGURING="$prev_reconf"
+      log_ok "$label — reconfigured."
+      COUNT_RUN=$((COUNT_RUN + 1))
+    else
+      export VPS_RECONFIGURING="$prev_reconf"
+      log_warn "$label — reconfiguration failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
     return 0
   fi
 
@@ -287,6 +325,64 @@ ensure_fstab_entry() {
 
   printf '%s\n' "$full_line" >> "$FSTAB_FILE"
   log_ok "Added fstab entry: $full_line"
+}
+
+# remove_fstab_entry <source_or_mount_match>
+# Safely removes uncommented lines in $FSTAB_FILE where field 1 or field 2 equals <match>.
+remove_fstab_entry() {
+  local match="$1"
+  [[ -n "$match" && -f "$FSTAB_FILE" ]] || return 0
+
+  if ! awk -v target="$match" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    $1 == target || $2 == target { found=1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$FSTAB_FILE"; then
+    return 0
+  fi
+
+  if [[ "$DRY_RUN" == "1" ]]; then
+    log_skip "[dry-run] Would remove fstab entry for '$match'."
+    return 0
+  fi
+
+  if declare -F archive_config_file >/dev/null 2>&1; then
+    archive_config_file "$FSTAB_FILE" "system" || true
+  fi
+
+  local fstab_dir tmp_fstab=""
+  fstab_dir="$(dirname "$FSTAB_FILE")"
+  tmp_fstab="$(mktemp "${fstab_dir}/.fstab.tmp.XXXXXX")" || return 1
+
+  awk -v target="$match" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
+    $1 == target || $2 == target { next }
+    { print }
+  ' "$FSTAB_FILE" > "$tmp_fstab" || { rm -f "$tmp_fstab"; return 1; }
+
+  chmod 644 "$tmp_fstab" 2>/dev/null || true
+  mv "$tmp_fstab" "$FSTAB_FILE" || { rm -f "$tmp_fstab"; return 1; }
+  if declare -F prune_old_archives >/dev/null 2>&1; then
+    prune_old_archives "system" "$(basename "$FSTAB_FILE")" || true
+  fi
+  log_ok "Removed fstab entry for '$match'."
+}
+
+# resolve_existing_or_generate_secret <var_name> <service_env_file>
+# Resolution order: caller/master env -> existing service .env -> fresh 48-hex secret.
+# Prevents accidental password rotation during reconfiguration.
+resolve_existing_or_generate_secret() {
+  local var_name="$1"
+  local svc_env="$2"
+  local val="${!var_name:-}"
+  if [[ -z "$val" && -f "$svc_env" ]]; then
+    val="$(load_env_var "$var_name" "$svc_env" 2>/dev/null || true)"
+  fi
+  if [[ -z "$val" ]]; then
+    val="$(generate_secret_hex24)"
+  fi
+  printf -v "$var_name" '%s' "$val"
+  export "$var_name"
 }
 
 # generate_secret_hex24
@@ -503,6 +599,36 @@ set_env_var() {
   if [[ "$replaced" -eq 0 ]]; then
     printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
   fi
+
+  mv "$tmp_file" "$file" || { rm -f "$tmp_file"; return 1; }
+  chmod 600 "$file"
+}
+
+# remove_env_var <key> [path]
+# Safely removes any KEY=... line from [path] without disturbing other keys, keeping chmod 600.
+remove_env_var() {
+  local key="$1"
+  local file="${2:-$ENV_FILE}"
+
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  [[ -f "$file" ]] || return 0
+  if ! grep -Eq "^[[:space:]]*${key}=" "$file"; then
+    return 0
+  fi
+
+  local parent_dir tmp_file=""
+  parent_dir="$(dirname "$file")"
+  tmp_file="$(mktemp "${parent_dir}/.env.set.XXXXXX")" || return 1
+  chmod 600 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+
+  local raw_line="" line=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="${raw_line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*${key}= ]]; then
+      continue
+    fi
+    printf '%s\n' "$line" >> "$tmp_file"
+  done < "$file"
 
   mv "$tmp_file" "$file" || { rm -f "$tmp_file"; return 1; }
   chmod 600 "$file"
@@ -807,6 +933,21 @@ run_check_or_prompt_env() {
   if "$check_fn"; then
     log_ok "$label — already configured."
     COUNT_OK=$((COUNT_OK + 1))
+    if ! prompt_reconfigure "$label" "Reconfigure ${label}?" "Skip (default) to keep current configuration untouched."; then
+      return 0
+    fi
+    log_run "Reconfiguring: $label"
+    local prev_reconf="${VPS_RECONFIGURING:-0}"
+    export VPS_RECONFIGURING=1
+    if run_with_retry "$label" "$apply_fn"; then
+      export VPS_RECONFIGURING="$prev_reconf"
+      log_ok "$label — reconfigured."
+      COUNT_RUN=$((COUNT_RUN + 1))
+    else
+      export VPS_RECONFIGURING="$prev_reconf"
+      log_warn "$label — reconfiguration failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
     return 0
   fi
 
