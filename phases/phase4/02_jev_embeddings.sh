@@ -74,6 +74,35 @@ jev_apply() {
     JEV_IMAGE JEV_MODEL_ID JEV_EMBEDDING_DIM JEV_PORT \
     JEV_THREADS JEV_MEM_LIMIT JEV_SWAP_ADD || return 1
 
+  local old_model=""
+  if [[ -f "${dir}/.env" ]]; then
+    old_model="$(load_env_var "JEV_MODEL_ID" "${dir}/.env" 2>/dev/null || true)"
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local in_val=""
+    printf 'JEV embedding model ID [%s]: ' "$JEV_MODEL_ID"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export JEV_MODEL_ID="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "JEV_MODEL_ID" "$JEV_MODEL_ID" "$ENV_FILE" || true
+    fi
+    printf 'JEV embedding dimension [%s]: ' "$JEV_EMBEDDING_DIM"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export JEV_EMBEDDING_DIM="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "JEV_EMBEDDING_DIM" "$JEV_EMBEDDING_DIM" "$ENV_FILE" || true
+    fi
+    printf 'JEV CPU threads (OMP_NUM_THREADS) [%s]: ' "$JEV_THREADS"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      export JEV_THREADS="$in_val"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "JEV_THREADS" "$JEV_THREADS" "$ENV_FILE" || true
+    fi
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/docker-compose.yml" "jev" || true
+    archive_config_file "${dir}/.env" "jev" || true
+  fi
+
   if [[ ! "${JEV_EMBEDDING_DIM}" =~ ^[1-9][0-9]*$ ]]; then
     log_err "Invalid JEV_EMBEDDING_DIM='${JEV_EMBEDDING_DIM}' (must be a positive integer)."
     return 1
@@ -141,6 +170,18 @@ EOF
   chmod 644 "${dir}/docker-compose.yml"
 
   compose_up_stack "$dir" "JEV Embeddings" || return 1
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "jev" || true
+    cleanup_stale_temp_files "$dir" || true
+    if [[ -n "$old_model" && "$old_model" != "$JEV_MODEL_ID" && -d "${dir}/models" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      if prompt_yes_no \
+        "JEV_MODEL_ID changed (${old_model} -> ${JEV_MODEL_ID}). Clear old cached model files in ${dir}/models?" \
+        "Skip (default) to keep cached weights on disk."; then
+        find "${dir}/models" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+        log_ok "Cleared old cached model files in ${dir}/models."
+      fi
+    fi
+  fi
   wait_for_container_health "jev_embeddings" 120 || true
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     if ! _jev_container_is_healthy_or_running "jev_embeddings"; then

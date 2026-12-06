@@ -11,6 +11,521 @@ openbot_dir() {
   printf '%s/openbot\n' "${SRV_ROOT:-/srv}"
 }
 
+_OPENBOT_IMPORTED_DATA=0
+_OPENBOT_STAGED_TRANSFER_ZIP=""
+
+_openbot_ensure_download_deps() {
+  local need_ca=0
+  if [[ "${1:-}" == *https://* && ! -f /etc/ssl/certs/ca-certificates.crt ]]; then
+    need_ca=1
+  fi
+  if (! cmd_exists curl || ! cmd_exists python3 || [[ "$need_ca" -eq 1 ]]) && [[ "$(id -u)" -eq 0 ]]; then
+    log_info "Installing curl, python3, and ca-certificates for OpenBot server import..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl python3 ca-certificates || return 1
+  fi
+  if ! cmd_exists curl || ! cmd_exists python3; then
+    log_err "curl and python3 are required to download an OpenBot server export."
+    return 1
+  fi
+  return 0
+}
+
+_openbot_download_from_curl_or_url() {
+  local raw_source="$1"
+  local dest_file="$2"
+
+  python3 - "$raw_source" "$dest_file" <<'PY'
+import os
+import re
+import shlex
+import subprocess
+import sys
+from urllib.parse import urlparse
+
+raw = sys.argv[1].strip()
+dest = sys.argv[2]
+
+if not raw:
+    print("Empty OpenBot import URL/curl input.", file=sys.stderr)
+    sys.exit(1)
+
+def infer_name(url: str) -> str:
+    parsed = urlparse(url)
+    base = os.path.basename(parsed.path.rstrip("/"))
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return base or "openbot-import"
+
+if raw.startswith(("http://", "https://", "file://")):
+    if any(ch.isspace() for ch in raw):
+        print("URL must not contain whitespace.", file=sys.stderr)
+        sys.exit(1)
+    cmd = ["curl", "-fsSL", "--max-time", "300", "-o", dest, "--", raw]
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    print(infer_name(raw))
+    sys.exit(0)
+
+# Pasted curl command: reject any unquoted shell control operators or command substitution
+if "$(" in raw or "`" in raw:
+    print("Rejected unsafe shell substitution in pasted curl command.", file=sys.stderr)
+    sys.exit(1)
+
+lexer = shlex.shlex(raw, posix=True, punctuation_chars=True)
+lexer.whitespace_split = False
+try:
+    raw_tokens = list(lexer)
+except ValueError as exc:
+    print(f"Invalid quoting in pasted curl command: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+shell_ops = {";", "&&", "||", "|", "&", ">", ">>", "<", "<<", "(", ")"}
+for tok in raw_tokens:
+    if tok in shell_ops:
+        print(f"Rejected unsafe shell operator '{tok}' in pasted curl command.", file=sys.stderr)
+        sys.exit(1)
+
+try:
+    tokens = shlex.split(raw)
+except ValueError as exc:
+    print(f"Could not parse pasted curl command: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not tokens or tokens[0] not in ("curl", "/usr/bin/curl"):
+    print("Pasted command must start with 'curl'.", file=sys.stderr)
+    sys.exit(1)
+
+value_flags = {
+    "-H", "--header",
+    "-u", "--user",
+    "-A", "--user-agent",
+    "-e", "--referer",
+    "-b", "--cookie",
+    "-X", "--request",
+    "-d", "--data", "--data-raw", "--data-urlencode",
+    "-m", "--max-time", "--connect-timeout",
+    "--retry", "--retry-delay",
+}
+bool_flags = {
+    "-L", "--location",
+    "-s", "--silent",
+    "-S", "--show-error",
+    "-f", "--fail",
+    "-k", "--insecure",
+    "--compressed",
+    "-4", "-6",
+}
+ignore_bool_flags = {"-O", "--remote-name", "-i", "--include", "-v", "--verbose", "-#", "--progress-bar"}
+ignore_value_flags = {"-o", "--output"}
+
+safe_flags = []
+urls = []
+i = 1
+while i < len(tokens):
+    tok = tokens[i]
+    if tok == "--":
+        urls.extend(tokens[i + 1:])
+        break
+    if tok in ignore_value_flags:
+        i += 2
+        continue
+    if tok in ignore_bool_flags:
+        i += 1
+        continue
+    if tok in value_flags:
+        if i + 1 >= len(tokens):
+            print(f"Flag '{tok}' requires a value.", file=sys.stderr)
+            sys.exit(1)
+        val = tokens[i + 1]
+        if tok in ("-d", "--data") and val.startswith("@"):
+            print("Rejected file-reading @ argument in curl --data.", file=sys.stderr)
+            sys.exit(1)
+        safe_flags.extend([tok, val])
+        i += 2
+        continue
+    if tok in bool_flags:
+        safe_flags.append(tok)
+        i += 1
+        continue
+    # Handle combined short bool flags like -fsSL or -sSL
+    if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+        allowed_short = set("LsSfk46Oiv#")
+        if all(ch in allowed_short for ch in tok[1:]):
+            kept = "".join(ch for ch in tok[1:] if ch in "LsSfk46")
+            if kept:
+                safe_flags.append("-" + kept)
+            i += 1
+            continue
+    if tok.startswith("-"):
+        print(f"Unsupported or disallowed curl flag: '{tok}'.", file=sys.stderr)
+        sys.exit(1)
+    urls.append(tok)
+    i += 1
+
+if len(urls) != 1 or not urls[0].startswith(("http://", "https://", "file://")):
+    print("Pasted curl command must contain exactly one http://, https://, or file:// URL.", file=sys.stderr)
+    sys.exit(1)
+
+url = urls[0]
+cmd = ["curl", "-fsSL", "--max-time", "300", *safe_flags, "-o", dest, "--", url]
+res = subprocess.run(cmd)
+if res.returncode != 0:
+    sys.exit(res.returncode)
+print(infer_name(url))
+PY
+}
+
+_openbot_stage_or_extract_import() {
+  local source_input="$1"
+  local dir="$2"
+
+  source_input="${source_input#"${source_input%%[![:space:]]*}"}"
+  source_input="${source_input%"${source_input##*[![:space:]]}"}"
+  if [[ -z "$source_input" ]]; then
+    log_err "OpenBot import source is empty."
+    return 1
+  fi
+
+  local tmp_work=""
+  tmp_work="$(mktemp -d "${dir}/.import-tmp.XXXXXX")" || return 1
+
+  local resolved_path=""
+  local hint_name="openbot-import"
+
+  if [[ "$source_input" == http://* || "$source_input" == https://* || "$source_input" == file://* || "$source_input" =~ ^(curl|/usr/bin/curl)[[:space:]]+ ]]; then
+    if ! _openbot_ensure_download_deps "$source_input"; then
+      rm -rf "$tmp_work"
+      return 1
+    fi
+    log_info "Downloading OpenBot server export via curl..."
+    if ! hint_name="$(_openbot_download_from_curl_or_url "$source_input" "${tmp_work}/downloaded_payload")"; then
+      rm -rf "$tmp_work"
+      log_err "Failed to download OpenBot server export."
+      return 1
+    fi
+    resolved_path="${tmp_work}/downloaded_payload"
+  else
+    resolved_path="$source_input"
+    if [[ "$resolved_path" == "~/"* ]]; then
+      resolved_path="${HOME:-/root}/${resolved_path#\~/}"
+    elif [[ "$resolved_path" == "~" ]]; then
+      resolved_path="${HOME:-/root}"
+    fi
+    if [[ ! -f "$resolved_path" && ! -d "$resolved_path" ]]; then
+      rm -rf "$tmp_work"
+      log_err "OpenBot import path not found: ${resolved_path}"
+      return 1
+    fi
+    hint_name="$(basename "${resolved_path%/}")"
+  fi
+
+  if ! cmd_exists python3; then
+    rm -rf "$tmp_work"
+    log_err "python3 is required to safely validate and unpack OpenBot server exports."
+    return 1
+  fi
+
+  local archive_root="${VPS_ARCHIVE_DIR:-${SRV_ROOT:-/srv}/infra/.reconfig-archives}"
+  local result=""
+  if ! result="$(python3 - "$resolved_path" "$dir" "$tmp_work" "$hint_name" "$archive_root" <<'PY'
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+
+src_path, ob_dir, tmp_work, hint_name, archive_root = sys.argv[1:6]
+
+def clean_stem(name: str) -> str:
+    stem = name
+    for ext in (".tar.gz", ".tar.zst", ".tgz", ".tar", ".zip"):
+        if stem.lower().endswith(ext):
+            stem = stem[:-len(ext)]
+            break
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+    return stem or "openbot-import"
+
+def is_safe_relpath(p: str) -> bool:
+    if not p or p.startswith(("/", "\\")):
+        return False
+    if re.match(r"^[A-Za-z]:", p):
+        return False
+    norm = os.path.normpath(p.replace("\\", "/"))
+    if norm in ("..", ".") or norm.startswith("../") or norm.startswith("..\\"):
+        return False
+    parts = norm.split("/")
+    return ".." not in parts
+
+def detect_kind(path: str) -> str:
+    if os.path.isdir(path):
+        return "dir"
+    with open(path, "rb") as f:
+        magic = f.read(8)
+    if magic.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if magic.startswith(b"\x1f\x8b"):
+        return "tar.gz"
+    if magic.startswith(b"\x28\xb5\x2f\xfd"):
+        return "tar.zst"
+    if tarfile.is_tarfile(path):
+        return "tar"
+    return "unknown"
+
+kind = detect_kind(src_path)
+if kind == "unknown":
+    print("Unsupported OpenBot import format; expected a .zip, .tar.gz/.tar archive, or directory.", file=sys.stderr)
+    sys.exit(1)
+
+unpacked = os.path.join(tmp_work, "unpacked")
+os.makedirs(unpacked, exist_ok=True)
+
+if kind == "zip":
+    try:
+        with zipfile.ZipFile(src_path, "r") as zf:
+            infos = zf.infolist()
+            if not infos:
+                print("ZIP archive is empty.", file=sys.stderr)
+                sys.exit(1)
+            for info in infos:
+                name = info.filename
+                if name.endswith("/"):
+                    if not is_safe_relpath(name.rstrip("/")):
+                        print(f"Unsafe path in ZIP archive: {name}", file=sys.stderr)
+                        sys.exit(1)
+                    continue
+                if not is_safe_relpath(name):
+                    print(f"Unsafe path in ZIP archive: {name}", file=sys.stderr)
+                    sys.exit(1)
+                mode = info.external_attr >> 16
+                if stat.S_ISLNK(mode):
+                    print(f"Rejected symlink inside ZIP archive: {name}", file=sys.stderr)
+                    sys.exit(1)
+            zf.extractall(unpacked)
+    except zipfile.BadZipFile as exc:
+        print(f"Invalid ZIP archive: {exc}", file=sys.stderr)
+        sys.exit(1)
+elif kind in ("tar.gz", "tar", "tar.zst"):
+    tar_src = src_path
+    if kind == "tar.zst":
+        if not shutil.which("zstd"):
+            print("zstd is required to unpack .tar.zst archives.", file=sys.stderr)
+            sys.exit(1)
+        tar_src = os.path.join(tmp_work, "decompressed.tar")
+        res = subprocess.run(["zstd", "-dc", src_path, "-o", tar_src])
+        if res.returncode != 0:
+            print("Failed to decompress .tar.zst archive.", file=sys.stderr)
+            sys.exit(1)
+    try:
+        with tarfile.open(tar_src, "r:*") as tf:
+            members = tf.getmembers()
+            if not members:
+                print("Tar archive is empty.", file=sys.stderr)
+                sys.exit(1)
+            for m in members:
+                clean_m = m.name.lstrip("./")
+                if not clean_m:
+                    continue
+                if not is_safe_relpath(clean_m):
+                    print(f"Unsafe path in tar archive: {m.name}", file=sys.stderr)
+                    sys.exit(1)
+                if m.issym() or m.islnk():
+                    print(f"Rejected symlink/hardlink inside tar archive: {m.name}", file=sys.stderr)
+                    sys.exit(1)
+            tf.extractall(unpacked)
+    except tarfile.TarError as exc:
+        print(f"Invalid tar archive: {exc}", file=sys.stderr)
+        sys.exit(1)
+else:
+    # Directory input: copy safely into unpacked
+    entries = os.listdir(src_path)
+    if not entries:
+        print("Import directory is empty.", file=sys.stderr)
+        sys.exit(1)
+    shutil.copytree(src_path, unpacked, dirs_exist_ok=True, symlinks=False)
+
+# Locate transfer manifest (root or 1 level deep)
+def find_transfer_root(base_dir: str):
+    for mf in ("openbot-transfer.json", "openbot-import.json"):
+        if os.path.isfile(os.path.join(base_dir, mf)):
+            return base_dir, os.path.join(base_dir, mf)
+    top = [e for e in os.listdir(base_dir) if e != "__MACOSX"]
+    if len(top) == 1:
+        sub = os.path.join(base_dir, top[0])
+        if os.path.isdir(sub):
+            for mf in ("openbot-transfer.json", "openbot-import.json"):
+                if os.path.isfile(os.path.join(sub, mf)):
+                    return sub, os.path.join(sub, mf)
+    return None, None
+
+transfer_root, manifest_path = find_transfer_root(unpacked)
+
+if transfer_root and manifest_path:
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            json.load(f)
+    except Exception as exc:
+        print(f"Invalid JSON in {os.path.basename(manifest_path)}: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    imports_dir = os.path.join(ob_dir, "workspace", "imports")
+    os.makedirs(imports_dir, exist_ok=True)
+    zip_name = clean_stem(hint_name) + ".zip"
+    dest_zip = os.path.join(imports_dir, zip_name)
+
+    if kind == "zip" and transfer_root == unpacked:
+        shutil.copy2(src_path, dest_zip)
+    else:
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for root_d, _dirs, files in os.walk(transfer_root):
+                for fn in files:
+                    full = os.path.join(root_d, fn)
+                    rel = os.path.relpath(full, transfer_root)
+                    zout.write(full, rel)
+    os.chmod(dest_zip, 0o644)
+    print(f"TRANSFER_ZIP:{zip_name}")
+    sys.exit(0)
+
+# Otherwise treat as OpenBot /data server directory / backup
+data_src = unpacked
+top = [e for e in os.listdir(unpacked) if e != "__MACOSX"]
+if len(top) == 1:
+    sub = os.path.join(unpacked, top[0])
+    if os.path.isdir(sub) and (top[0] == "data" or os.path.isfile(os.path.join(sub, "openbot.db"))):
+        data_src = sub
+
+data_dest = os.path.join(ob_dir, "workspace", "data")
+os.makedirs(data_dest, exist_ok=True)
+
+existing_items = [e for e in os.listdir(data_dest) if e not in (".", "..")]
+if existing_items:
+    ob_arch_dir = os.path.join(archive_root, "openbot")
+    os.makedirs(ob_arch_dir, exist_ok=True)
+    ts = time.strftime("%Y%m%d%H%M%S")
+    bak_tar = os.path.join(ob_arch_dir, f"data-pre-import-{ts}.tar.gz")
+    with tarfile.open(bak_tar, "w:gz") as tf:
+        tf.add(data_dest, arcname="data")
+    os.chmod(bak_tar, 0o600)
+
+shutil.copytree(data_src, data_dest, dirs_exist_ok=True)
+print("DATA_RESTORED")
+PY
+)"; then
+    rm -rf "$tmp_work"
+    return 1
+  fi
+
+  rm -rf "$tmp_work"
+
+  if [[ "$result" == TRANSFER_ZIP:* ]]; then
+    local zip_name="${result#TRANSFER_ZIP:}"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown -R "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/imports" || return 1
+    fi
+    _OPENBOT_STAGED_TRANSFER_ZIP="/workspace/imports/${zip_name}"
+    log_ok "Staged OpenBot transfer package at ${dir}/workspace/imports/${zip_name} (container path: ${_OPENBOT_STAGED_TRANSFER_ZIP})."
+    return 0
+  elif [[ "$result" == "DATA_RESTORED" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown -R "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/data" || return 1
+    fi
+    _OPENBOT_IMPORTED_DATA=1
+    log_ok "Imported OpenBot server /data into ${dir}/workspace/data (owned by ${OPENBOT_UID}:${OPENBOT_GID})."
+    return 0
+  fi
+
+  log_err "Unexpected OpenBot import result: ${result}"
+  return 1
+}
+
+_openbot_prompt_and_stage_import() {
+  local dir="$1"
+  _OPENBOT_IMPORTED_DATA=0
+  _OPENBOT_STAGED_TRANSFER_ZIP=""
+
+  local import_toggle="${ENABLE_OPENBOT_IMPORT:-ask}"
+  if [[ -n "${OPENBOT_IMPORT_SOURCE:-}" && ( -z "$import_toggle" || "${import_toggle,,}" == "ask" ) ]]; then
+    import_toggle="yes"
+  fi
+
+  local prev_toggle="${ENABLE_OPENBOT_IMPORT:-}"
+  export ENABLE_OPENBOT_IMPORT="$import_toggle"
+  if ! prompt_yn_or_env \
+    "ENABLE_OPENBOT_IMPORT" \
+    "Do you want to import an existing OpenBot server (zipped/unzipped export, host path, URL, or curl command)?" \
+    "Skip to start a fresh OpenBot server."; then
+    export ENABLE_OPENBOT_IMPORT="$prev_toggle"
+    return 0
+  fi
+  export ENABLE_OPENBOT_IMPORT="$prev_toggle"
+
+  _openbot_import_attempt() {
+    local src="${OPENBOT_IMPORT_SOURCE:-}"
+    if [[ -z "$src" ]]; then
+      if ! is_interactive || [[ "$DRY_RUN" == "1" ]]; then
+        log_err "OPENBOT_IMPORT_SOURCE is empty in non-interactive mode."
+        return 1
+      fi
+      printf 'OpenBot server export path (local .zip/folder), URL, or curl command: '
+      if ! IFS= read -r src; then
+        printf '\n'
+        return 1
+      fi
+    fi
+
+    if _openbot_stage_or_extract_import "$src" "$dir"; then
+      return 0
+    fi
+
+    if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      OPENBOT_IMPORT_SOURCE=""
+    fi
+    return 1
+  }
+
+  if ! run_with_retry "OpenBot server import" _openbot_import_attempt; then
+    log_warn "OpenBot server import was not completed (continuing with OpenBot setup)."
+  fi
+  return 0
+}
+
+_openbot_apply_staged_transfer_in_container() {
+  local dir="$1"
+  [[ -n "${_OPENBOT_STAGED_TRANSFER_ZIP:-}" ]] || return 0
+
+  local host_zip="${dir}/workspace/imports/$(basename "$_OPENBOT_STAGED_TRANSFER_ZIP")"
+  if cmd_exists docker && docker info >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
+    local help_out=""
+    help_out="$(docker exec openbot openbot --help 2>&1 || true)"
+    if printf '%s\n' "$help_out" | grep -Eq '^[[:space:]]+import([[:space:]]|$)'; then
+      log_run "Importing OpenBot transfer package inside container (${_OPENBOT_STAGED_TRANSFER_ZIP})"
+      if run_with_retry "OpenBot CLI import" docker exec openbot openbot import "$_OPENBOT_STAGED_TRANSFER_ZIP"; then
+        log_ok "Imported OpenBot server via container CLI (${_OPENBOT_STAGED_TRANSFER_ZIP})."
+        return 0
+      fi
+      log_warn "OpenBot CLI import did not complete — package remains staged at ${host_zip}."
+      return 0
+    elif printf '%s\n' "$help_out" | grep -Eq '^[[:space:]]+transfer([[:space:]]|$)'; then
+      log_run "Importing OpenBot transfer package via 'openbot transfer import' (${_OPENBOT_STAGED_TRANSFER_ZIP})"
+      if run_with_retry "OpenBot CLI transfer import" docker exec openbot openbot transfer import "$_OPENBOT_STAGED_TRANSFER_ZIP"; then
+        log_ok "Imported OpenBot server via 'openbot transfer import'."
+        return 0
+      fi
+      log_warn "OpenBot CLI transfer import did not complete — package remains staged at ${host_zip}."
+      return 0
+    fi
+  fi
+
+  log_ok "OpenBot transfer package ready at ${host_zip} (container path: ${_OPENBOT_STAGED_TRANSFER_ZIP})."
+  log_info "Finish importing via OpenBot UI: Server settings -> Transfer / Import."
+  return 0
+}
+
 _openbot_expected_domain() {
   resolve_service_domain "${OPENBOT_DOMAIN:-}" "openbot"
 }
@@ -65,7 +580,7 @@ openbot_fetch_seccomp() {
   local dir="$1"
   local seccomp_file="${dir}/seccomp.json"
 
-  if [[ -s "$seccomp_file" ]]; then
+  if [[ -s "$seccomp_file" && "${VPS_RECONFIGURING:-0}" != "1" ]]; then
     log_ok "OpenBot seccomp profile already present at ${seccomp_file}."
     return 0
   fi
@@ -80,18 +595,20 @@ openbot_fetch_seccomp() {
   tmp_file="$(mktemp "${dir}/.seccomp.json.XXXXXX")" || return 1
 
   log_info "Downloading OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}..."
+  local dl_ok=0
   if cmd_exists curl; then
-    if ! curl -fsSL --max-time 30 "$OPENBOT_SECCOMP_URL" -o "$tmp_file"; then
-      rm -f "$tmp_file"
-      log_err "Failed to download OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}."
-      return 1
-    fi
+    curl -fsSL --max-time 30 "$OPENBOT_SECCOMP_URL" -o "$tmp_file" && dl_ok=1
   else
-    if ! wget -qO "$tmp_file" --timeout=30 "$OPENBOT_SECCOMP_URL"; then
-      rm -f "$tmp_file"
-      log_err "Failed to download OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}."
-      return 1
+    wget -qO "$tmp_file" --timeout=30 "$OPENBOT_SECCOMP_URL" && dl_ok=1
+  fi
+  if [[ "$dl_ok" -ne 1 ]]; then
+    rm -f "$tmp_file"
+    if [[ "${VPS_RECONFIGURING:-0}" == "1" && -s "$seccomp_file" ]]; then
+      log_warn "Could not refresh seccomp profile from ${OPENBOT_SECCOMP_URL}; keeping existing valid ${seccomp_file}."
+      return 0
     fi
+    log_err "Failed to download OpenBot seccomp profile from ${OPENBOT_SECCOMP_URL}."
+    return 1
   fi
 
   local valid_json=0
@@ -113,6 +630,9 @@ openbot_fetch_seccomp() {
     return 1
   fi
 
+  if [[ -s "$seccomp_file" && "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "$seccomp_file" "openbot" || true
+  fi
   chmod 644 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
   mv "$tmp_file" "$seccomp_file" || { rm -f "$tmp_file"; return 1; }
   log_ok "Downloaded OpenBot seccomp profile to ${seccomp_file}."
@@ -133,6 +653,8 @@ openbot_apply() {
     fi
     chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace" "${dir}/workspace/data" || return 1
   fi
+
+  _openbot_prompt_and_stage_import "$dir"
 
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
@@ -155,8 +677,8 @@ openbot_apply() {
 
   export APP_DB_NAME="${APP_DB_NAME:-openbot_memory}"
   export APP_DB_USER="${APP_DB_USER:-openbot_app}"
-  export APP_DB_PASSWORD="${APP_DB_PASSWORD:-$(generate_secret_hex24)}"
-  export REDIS_PASSWORD="${REDIS_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "APP_DB_PASSWORD" "${dir}/.env"
+  resolve_existing_or_generate_secret "REDIS_PASSWORD" "${dir}/.env"
 
   require_env_vars JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM || return 1
 
@@ -166,6 +688,20 @@ openbot_apply() {
   OPENBOT_MEMSWAP_LIMIT="$(calc_memswap_limit "$OPENBOT_MEM_LIMIT" "$OPENBOT_SWAP_ADD")" || return 1
   export OPENBOT_CPUS="${OPENBOT_CPUS:-}"
   export OPENBOT_EXPOSE_TRAEFIK="${OPENBOT_EXPOSE_TRAEFIK:-false}"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    if prompt_yes_no "Expose OpenBot via Traefik (Tailscale-only) (currently: ${OPENBOT_EXPOSE_TRAEFIK})?" "Skip (default) to keep OpenBot on internal-net only."; then
+      export OPENBOT_EXPOSE_TRAEFIK="true"
+    else
+      export OPENBOT_EXPOSE_TRAEFIK="false"
+    fi
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "OPENBOT_EXPOSE_TRAEFIK" "$OPENBOT_EXPOSE_TRAEFIK" "$ENV_FILE" || true
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/docker-compose.yml" "openbot" || true
+    archive_config_file "${dir}/.env" "openbot" || true
+  fi
   export OPENBOT_DOMAIN
   OPENBOT_DOMAIN="$(_openbot_expected_domain)"
   export TRAEFIK_CERT_RESOLVER
@@ -264,6 +800,11 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "OpenBot" || return 1
+  _openbot_apply_staged_transfer_in_container "$dir"
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "openbot" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
 
   if cmd_exists docker && docker info >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
     if is_interactive && [[ -t 0 && -t 1 ]]; then

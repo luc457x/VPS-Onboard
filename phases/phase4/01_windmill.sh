@@ -171,7 +171,36 @@ windmill_apply() {
   export WINDMILL_WORKERS="${WINDMILL_WORKERS:-1}"
   export WINDMILL_DB_NAME="${WINDMILL_DB_NAME:-windmill}"
   export WINDMILL_DB_USER="${WINDMILL_DB_USER:-windmill}"
-  export WINDMILL_DB_PASSWORD="${WINDMILL_DB_PASSWORD:-$(generate_secret_hex24)}"
+  resolve_existing_or_generate_secret "WINDMILL_DB_PASSWORD" "${dir}/.env"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local in_val=""
+    printf 'Windmill worker count [%s]: ' "$WINDMILL_WORKERS"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      if [[ "$in_val" =~ ^[1-9][0-9]*$ ]]; then
+        export WINDMILL_WORKERS="$in_val"
+        [[ -f "${ENV_FILE:-}" ]] && set_env_var "WINDMILL_WORKERS" "$WINDMILL_WORKERS" "$ENV_FILE" || true
+      fi
+    fi
+    if prompt_yes_no "Enable Windmill LSP container (currently: ${WINDMILL_ENABLE_LSP:-true})?" "Disabling removes the windmill_lsp container cleanly."; then
+      export WINDMILL_ENABLE_LSP="true"
+    else
+      export WINDMILL_ENABLE_LSP="false"
+    fi
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "WINDMILL_ENABLE_LSP" "$WINDMILL_ENABLE_LSP" "$ENV_FILE" || true
+
+    if prompt_yes_no "Expose public Windmill webhooks (/api/w/*/jobs/run/*) (currently: ${WINDMILL_PUBLIC_WEBHOOKS:-false})?" "Skip (default) to keep Windmill strictly Tailscale-only."; then
+      export WINDMILL_PUBLIC_WEBHOOKS="true"
+    else
+      export WINDMILL_PUBLIC_WEBHOOKS="false"
+    fi
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "WINDMILL_PUBLIC_WEBHOOKS" "$WINDMILL_PUBLIC_WEBHOOKS" "$ENV_FILE" || true
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${dir}/docker-compose.yml" "windmill" || true
+    archive_config_file "${dir}/.env" "windmill" || true
+  fi
 
   export WINDMILL_SERVER_MEM_LIMIT="${WINDMILL_SERVER_MEM_LIMIT:-512m}"
   export WINDMILL_SERVER_SWAP_ADD="${WINDMILL_SERVER_SWAP_ADD:-512m}"
@@ -299,6 +328,10 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "Windmill" || return 1
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "windmill" || true
+    cleanup_stale_temp_files "$dir" || true
+  fi
   wait_for_container_health "windmill_server" 90 || true
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     if ! _windmill_container_is_healthy_or_running "windmill_worker"; then
