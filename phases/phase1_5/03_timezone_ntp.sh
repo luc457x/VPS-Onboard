@@ -54,6 +54,29 @@ timezone_ntp_apply() {
   return 0
 }
 
+timezone_ntp_reconfigure_apply() {
+  local cur_tz="${VPS_TIMEZONE:-UTC}"
+  if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local new_tz=""
+    printf 'New IANA timezone (e.g. America/Sao_Paulo, UTC) [%s]: ' "$cur_tz"
+    if ! IFS= read -r new_tz; then
+      printf '\n'
+      return 1
+    fi
+    new_tz="${new_tz#"${new_tz%%[![:space:]]*}"}"
+    new_tz="${new_tz%"${new_tz##*[![:space:]]}"}"
+    new_tz="${new_tz:-$cur_tz}"
+    export VPS_TIMEZONE="$new_tz"
+  fi
+
+  timezone_ntp_apply || return 1
+
+  if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]]; then
+    set_env_var "VPS_TIMEZONE" "${VPS_TIMEZONE}" "$ENV_FILE" || true
+  fi
+  return 0
+}
+
 run_block_timezone_ntp() {
   log_section "Phase 1.5 Block 3: Timezone & NTP"
 
@@ -64,6 +87,22 @@ run_block_timezone_ntp() {
   if timezone_ntp_check; then
     log_ok "Timezone (${resolved_tz}) & NTP — already configured."
     COUNT_OK=$((COUNT_OK + 1))
+    if prompt_reconfigure \
+      "Timezone & NTP (${resolved_tz})" \
+      "Reconfigure Timezone & NTP (current: ${resolved_tz})?" \
+      "Skip (default) to keep current timezone (${resolved_tz}) untouched."; then
+      log_run "Reconfiguring Timezone & NTP"
+      local prev_reconf="${VPS_RECONFIGURING:-0}"
+      export VPS_RECONFIGURING=1
+      if run_with_retry "Timezone & NTP" timezone_ntp_reconfigure_apply; then
+        export VPS_RECONFIGURING="$prev_reconf"
+        COUNT_RUN=$((COUNT_RUN + 1))
+      else
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_warn "Timezone & NTP reconfiguration failed (continuing)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+      fi
+    fi
     return 0
   fi
 

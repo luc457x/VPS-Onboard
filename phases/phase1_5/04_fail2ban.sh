@@ -32,14 +32,36 @@ fail2ban_apply() {
 
   local backup_file=""
   if [[ -f "$FAIL2BAN_JAIL_FILE" ]]; then
-    backup_file="${FAIL2BAN_JAIL_FILE}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$FAIL2BAN_JAIL_FILE" "$backup_file"
+    archive_config_file "$FAIL2BAN_JAIL_FILE" "fail2ban" inline || return 1
+    backup_file="$_LAST_ARCHIVE_PATH"
   fi
 
   local ssh_port="${SSH_PORT:-22}"
   local maxretry="${FAIL2BAN_MAXRETRY:-5}"
   local findtime="${FAIL2BAN_FINDTIME:-10m}"
   local bantime="${FAIL2BAN_BANTIME:-1h}"
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local in_val=""
+    printf 'Fail2ban maxretry [%s]: ' "$maxretry"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      maxretry="$in_val"
+      export FAIL2BAN_MAXRETRY="$maxretry"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "FAIL2BAN_MAXRETRY" "$maxretry" "$ENV_FILE" || true
+    fi
+    printf 'Fail2ban findtime [%s]: ' "$findtime"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      findtime="$in_val"
+      export FAIL2BAN_FINDTIME="$findtime"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "FAIL2BAN_FINDTIME" "$findtime" "$ENV_FILE" || true
+    fi
+    printf 'Fail2ban bantime [%s]: ' "$bantime"
+    if IFS= read -r in_val && [[ -n "$in_val" ]]; then
+      bantime="$in_val"
+      export FAIL2BAN_BANTIME="$bantime"
+      [[ -f "${ENV_FILE:-}" ]] && set_env_var "FAIL2BAN_BANTIME" "$bantime" "$ENV_FILE" || true
+    fi
+  fi
 
   cat > "$FAIL2BAN_JAIL_FILE" <<EOF
 [sshd]
@@ -67,6 +89,7 @@ EOF
   if has_systemd; then
     systemctl enable --now fail2ban || systemctl restart fail2ban || log_warn "Could not start fail2ban service."
   fi
+  prune_inline_backups "$FAIL2BAN_JAIL_FILE" || true
   return 0
 }
 

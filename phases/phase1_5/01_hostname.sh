@@ -91,18 +91,31 @@ hostname_status() {
 
 hostname_apply() {
   local target="${VPS_HOSTNAME:-}"
-  if [[ -z "$target" ]]; then
+  local current=""
+  current="$(_get_current_hostname)"
+  if [[ -z "$target" ]] || [[ "${VPS_RECONFIGURING:-0}" == "1" && "$DRY_RUN" != "1" ]] && is_interactive; then
     if ! is_interactive; then
       log_err "VPS_HOSTNAME is empty in non-interactive mode."
       return 1
     fi
     local input=""
-    printf 'New hostname (RFC 1123, e.g. vps-debian13): '
+    if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+      printf 'New hostname (RFC 1123, current: %s) [%s]: ' "$current" "$current"
+    else
+      printf 'New hostname (RFC 1123, e.g. vps-debian13): '
+    fi
     if ! IFS= read -r input; then
       printf '\n'
       return 1
     fi
-    target="$(printf '%s' "$input" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    input="$(printf '%s' "$input" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ -n "$input" ]]; then
+      target="$input"
+    elif [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+      target="$current"
+    else
+      target=""
+    fi
   fi
 
   if ! _is_valid_hostname "$target"; then
@@ -128,7 +141,10 @@ hostname_apply() {
   fi
   chmod 644 "$HOSTNAME_FILE" 2>/dev/null || true
 
+  archive_config_file "$HOSTS_FILE" "hostname" || true
   _sync_hosts_entry "$target" || return 1
+  prune_old_archives "hostname" "$(basename "$HOSTS_FILE")" || true
+  cleanup_stale_temp_files "$(dirname "$HOSTS_FILE")" || true
 
   export VPS_HOSTNAME="$target"
   if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]]; then

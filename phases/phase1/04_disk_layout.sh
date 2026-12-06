@@ -94,6 +94,72 @@ openbot_disk_apply() {
   local img_path="${OPENBOT_IMG_DIR}/openbot.img"
   local mount_path="${SRV_ROOT}/openbot/workspace"
 
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && mountpoint -q "$mount_path" && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local cur_size=""
+    cur_size="$(du -h --apparent-size "$img_path" 2>/dev/null | awk '{print $1}')"
+    log_info "Current OpenBot loop disk: ${img_path} (${cur_size:-unknown}) mounted at ${mount_path}"
+    local disk_choice=""
+    disk_choice="$(prompt_choice \
+      "OpenBot isolated disk reconfiguration:
+  [1] Grow existing loop image non-destructively (preserves ${mount_path} data)
+  [2] Rebuild loop image from scratch (DESTRUCTIVE — wipes ${mount_path})
+  [3] Skip / keep current disk untouched (default)" \
+      "Select option [1/2/3]" \
+      "Option 1 safely resizes ext4 without data loss; Option 2 requires typing REBUILD.")"
+    case "$disk_choice" in
+      1)
+        local new_gb=""
+        printf 'New total size in GB (must be larger than current %s): ' "${cur_size:-current}"
+        if ! IFS= read -r new_gb; then
+          printf '\n'
+          return 0
+        fi
+        if [[ ! "$new_gb" =~ ^[1-9][0-9]*$ ]]; then
+          log_err "Invalid size '${new_gb}' (expected positive integer GB)."
+          return 1
+        fi
+        local was_running=0
+        if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
+          was_running=1
+          docker stop openbot >/dev/null 2>&1 || true
+        fi
+        if ! umount "$mount_path"; then
+          log_err "Could not unmount ${mount_path} (in use); aborting resize safely."
+          [[ "$was_running" -eq 1 ]] && docker start openbot >/dev/null 2>&1 || true
+          return 1
+        fi
+        truncate -s "${new_gb}G" "$img_path" || { mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true; return 1; }
+        e2fsck -f -y "$img_path" >/dev/null 2>&1 || true
+        resize2fs "$img_path" >/dev/null || { mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true; return 1; }
+        mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || return 1
+        [[ "$was_running" -eq 1 ]] && docker start openbot >/dev/null 2>&1 || true
+        log_ok "Resized OpenBot loop image to ${new_gb}G safely."
+        return 0
+        ;;
+      2)
+        local confirm=""
+        printf "Type 'REBUILD' to confirm wiping %s and recreating %s: " "$mount_path" "$img_path"
+        if ! IFS= read -r confirm || [[ "$confirm" != "REBUILD" ]]; then
+          log_skip "OpenBot loop image rebuild cancelled."
+          return 0
+        fi
+        if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
+          docker stop openbot >/dev/null 2>&1 || true
+        fi
+        if ! umount "$mount_path"; then
+          log_err "Could not unmount ${mount_path}; refusing to delete active loop image."
+          return 1
+        fi
+        safe_remove_file "$img_path" "rebuilding OpenBot loop image" || return 1
+        remove_fstab_entry "$mount_path" || true
+        ;;
+      *)
+        log_skip "OpenBot isolated disk reconfiguration"
+        return 0
+        ;;
+    esac
+  fi
+
   mkdir -p "$OPENBOT_IMG_DIR" "$mount_path" || return 1
 
   if [[ ! -f "$img_path" ]]; then
@@ -205,4 +271,5 @@ run_block_disk_layout() {
   # 4C. Modular /srv directory structure & .env template
   ensure_srv_directories
   ensure_env_file "$ENV_FILE"
+  cleanup_stale_temp_files "$(dirname "$ENV_FILE")" || true
 }

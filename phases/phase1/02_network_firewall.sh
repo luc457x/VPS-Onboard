@@ -46,6 +46,19 @@ tailscale_connected_apply() {
   if [[ -z "$authkey" ]]; then
     authkey="$(load_env_var "TAILSCALE_AUTHKEY" 2>/dev/null || true)"
   fi
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local new_key=""
+    printf 'Tailscale auth key (leave empty to use interactive login / existing key): ' >&2
+    if [[ -t 0 ]]; then
+      IFS= read -rs new_key || true
+      printf '\n' >&2
+    else
+      IFS= read -r new_key || true
+    fi
+    if [[ -n "$new_key" ]]; then
+      authkey="$new_key"
+    fi
+  fi
   if [[ -n "$authkey" ]]; then
     log_info "Using TAILSCALE_AUTHKEY..."
     tailscale up --authkey="$authkey"
@@ -172,6 +185,45 @@ run_block_network_firewall() {
       COUNT_OK=$((COUNT_OK + 1))
       if tailscale_connected_check && [[ -f "$RESOLV_CONF_FILE" ]] && ! grep -q '100\.100\.100\.100' "$RESOLV_CONF_FILE"; then
         log_warn "CorpDNS is enabled, but 100.100.100.100 was not seen in $RESOLV_CONF_FILE (check systemd-resolved/resolvconf)."
+      fi
+      if prompt_reconfigure \
+        "Tailscale DNS" \
+        "Reconfigure Tailscale DNS (--accept-dns)?" \
+        "Skip (default) to keep Tailscale DNS enabled."; then
+        local dns_choice=""
+        dns_choice="$(prompt_choice \
+          "Tailscale DNS options:
+  [1] Enable Tailscale DNS (--accept-dns=true)
+  [2] Disable Tailscale DNS (--accept-dns=false)
+  [3] Skip / keep current setting (default)" \
+          "Select option [1/2/3]" \
+          "Disable only if you intentionally use host/ISP DNS.")"
+        case "$dns_choice" in
+          1)
+            if tailscale set --accept-dns=true; then
+              [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]] && set_env_var "TAILSCALE_ACCEPT_DNS" "yes" "$ENV_FILE" || true
+              log_ok "Tailscale DNS — enabled."
+              COUNT_RUN=$((COUNT_RUN + 1))
+            else
+              log_warn "Tailscale DNS — failed (continuing)."
+              COUNT_WARN=$((COUNT_WARN + 1))
+            fi
+            ;;
+          2)
+            if tailscale set --accept-dns=false; then
+              [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]] && set_env_var "TAILSCALE_ACCEPT_DNS" "no" "$ENV_FILE" || true
+              log_ok "Tailscale DNS — disabled."
+              COUNT_RUN=$((COUNT_RUN + 1))
+            else
+              log_warn "Tailscale DNS — failed (continuing)."
+              COUNT_WARN=$((COUNT_WARN + 1))
+            fi
+            ;;
+          *)
+            log_skip "Tailscale DNS reconfiguration"
+            COUNT_SKIP=$((COUNT_SKIP + 1))
+            ;;
+        esac
       fi
     else
       tailscale_dns_status

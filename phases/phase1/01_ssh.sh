@@ -144,9 +144,8 @@ ssh_import_github_keys_for_user() {
 
   if [[ "$mode" == "overwrite" ]]; then
     if [[ -f "$auth_file" ]]; then
-      local auth_bak="${auth_file}.bak.$(date +%Y%m%d%H%M%S)"
-      cp -a "$auth_file" "$auth_bak" || return 1
-      chmod 600 "$auth_bak" || return 1
+      archive_config_file "$auth_file" "ssh" inline || return 1
+      chmod 600 "$_LAST_ARCHIVE_PATH" || return 1
     fi
 
     local tmp_auth
@@ -174,6 +173,8 @@ ssh_import_github_keys_for_user() {
     }
     chmod 600 "$auth_file" || return 1
     chown -R "${target_user}:${target_group}" "$ssh_dir" || return 1
+    prune_inline_backups "$auth_file" || true
+    cleanup_stale_temp_files "$ssh_dir" || true
     log_ok "Overwrote ${auth_file} with ${written} SSH public key(s) from GitHub user '${gh_user}' (chmod 600)."
     return 0
   fi
@@ -315,13 +316,33 @@ ssh_apply() {
     ssh-keygen -A || return 1
   fi
 
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local cur_port="${SSH_PORT:-22}"
+    local new_port=""
+    printf 'SSH port [%s]: ' "$cur_port"
+    if IFS= read -r new_port; then
+      new_port="${new_port#"${new_port%%[![:space:]]*}"}"
+      new_port="${new_port%"${new_port##*[![:space:]]}"}"
+      new_port="${new_port:-$cur_port}"
+      if [[ "$new_port" =~ ^[0-9]+$ && "$new_port" -ge 1 && "$new_port" -le 65535 ]]; then
+        export SSH_PORT="$new_port"
+        if [[ -f "${ENV_FILE:-}" ]]; then
+          set_env_var "SSH_PORT" "$new_port" "$ENV_FILE" || true
+        fi
+      else
+        log_err "Invalid SSH port '${new_port}' (must be 1-65535)."
+        return 1
+      fi
+    fi
+  fi
+
   local conf_dir
   conf_dir="$(dirname "$SSH_HARDENING_CONF")"
   mkdir -p "$conf_dir"
 
   # Ensure main sshd_config includes drop-in directory
   if [[ -f "$SSH_MAIN_CONF" ]] && ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$SSH_MAIN_CONF"; then
-    cp -a "$SSH_MAIN_CONF" "${SSH_MAIN_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    archive_config_file "$SSH_MAIN_CONF" "ssh" inline || return 1
     local tmp_main
     tmp_main="$(mktemp)"
     {
@@ -333,8 +354,8 @@ ssh_apply() {
 
   local backup_file=""
   if [[ -f "$SSH_HARDENING_CONF" ]]; then
-    backup_file="${SSH_HARDENING_CONF}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$SSH_HARDENING_CONF" "$backup_file"
+    archive_config_file "$SSH_HARDENING_CONF" "ssh" inline || return 1
+    backup_file="$_LAST_ARCHIVE_PATH"
   fi
 
   cat > "$SSH_HARDENING_CONF" <<'EOF'
@@ -366,6 +387,8 @@ EOF
   effective_cfg="$(sshd -T 2>/dev/null)" || return 1
   printf '%s\n' "$effective_cfg" | grep -qx 'passwordauthentication no' || return 1
   printf '%s\n' "$effective_cfg" | grep -qx 'pubkeyauthentication yes' || return 1
+  prune_inline_backups "$SSH_HARDENING_CONF" || true
+  prune_inline_backups "$SSH_MAIN_CONF" || true
   return 0
 }
 
@@ -540,7 +563,7 @@ root_ssh_lock_apply() {
   mkdir -p "$conf_dir" || return 1
 
   if [[ -f "$SSH_MAIN_CONF" ]] && ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$SSH_MAIN_CONF"; then
-    cp -a "$SSH_MAIN_CONF" "${SSH_MAIN_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+    archive_config_file "$SSH_MAIN_CONF" "ssh" inline || return 1
     local tmp_main
     tmp_main="$(mktemp)"
     {
@@ -552,8 +575,8 @@ root_ssh_lock_apply() {
 
   local backup_file=""
   if [[ -f "$SSH_ROOT_LOCK_CONF" ]]; then
-    backup_file="${SSH_ROOT_LOCK_CONF}.bak.$(date +%Y%m%d%H%M%S)"
-    cp -a "$SSH_ROOT_LOCK_CONF" "$backup_file"
+    archive_config_file "$SSH_ROOT_LOCK_CONF" "ssh" inline || return 1
+    backup_file="$_LAST_ARCHIVE_PATH"
   fi
 
   cat > "$SSH_ROOT_LOCK_CONF" <<'EOF'
@@ -577,6 +600,33 @@ EOF
   local post_cfg=""
   post_cfg="$(sshd -T 2>/dev/null)" || return 1
   printf '%s\n' "$post_cfg" | grep -qx 'permitrootlogin no' || return 1
+  prune_inline_backups "$SSH_ROOT_LOCK_CONF" || true
+  return 0
+}
+
+root_ssh_unlock_apply() {
+  if [[ ! -f "$SSH_ROOT_LOCK_CONF" ]]; then
+    return 0
+  fi
+  archive_config_file "$SSH_ROOT_LOCK_CONF" "ssh" || return 1
+  local backup_file="$_LAST_ARCHIVE_PATH"
+  rm -f "$SSH_ROOT_LOCK_CONF" || return 1
+
+  if ! sshd -t; then
+    log_err "sshd -t failed after removing ${SSH_ROOT_LOCK_CONF}! Reverting."
+    if [[ -n "$backup_file" && -f "$backup_file" ]]; then
+      cp -a "$backup_file" "$SSH_ROOT_LOCK_CONF"
+    fi
+    return 1
+  fi
+
+  service_reload_or_restart ssh || service_reload_or_restart sshd || return 1
+  if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]]; then
+    set_env_var "LOCK_ROOT_SSH" "no" "$ENV_FILE" || true
+  fi
+  prune_old_archives "ssh" "$(basename "$SSH_ROOT_LOCK_CONF")" || true
+  prune_inline_backups "$SSH_ROOT_LOCK_CONF" 0 || true
+  log_ok "Re-enabled root SSH login (removed ${SSH_ROOT_LOCK_CONF})."
   return 0
 }
 
@@ -608,6 +658,42 @@ _ssh_step_admin_user() {
     COUNT_OK=$((COUNT_OK + 1))
     _SSH_TARGET_USER="$user"
     _SSH_ADMIN_SELECTED=1
+    if prompt_reconfigure \
+      "Admin user '${user}'" \
+      "Reconfigure admin user '${user}' (refresh groups/sudoers or switch admin user)?" \
+      "Skip (default) to keep '${user}' untouched."; then
+      local old_user="$user"
+      if is_interactive; then
+        if ! run_with_retry "Admin username" _ssh_prompt_admin_username; then
+          COUNT_WARN=$((COUNT_WARN + 1))
+          return 0
+        fi
+      fi
+      user="${ADMIN_USER:-deploy}"
+      log_run "Reconfiguring admin user (${user})"
+      local prev_reconf="${VPS_RECONFIGURING:-0}"
+      export VPS_RECONFIGURING=1
+      if run_with_retry "Admin user provisioning (${user})" admin_user_apply; then
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_ok "Admin user '${user}' — reconfigured."
+        COUNT_RUN=$((COUNT_RUN + 1))
+        _SSH_TARGET_USER="$user"
+        _SSH_ADMIN_SELECTED=1
+        if [[ "$user" != "$old_user" && "$old_user" != "${SUDO_USER:-}" && -f "${SUDOERS_DIR}/90-vps-onboard-${old_user}" ]]; then
+          if prompt_yes_no \
+            "Remove old managed sudoers drop-in for '${old_user}' (${SUDOERS_DIR}/90-vps-onboard-${old_user})?" \
+            "Safe — archives the old sudoers file first and never deletes the Linux user or home directory."; then
+            archive_config_file "${SUDOERS_DIR}/90-vps-onboard-${old_user}" "ssh" || true
+            safe_remove_file "${SUDOERS_DIR}/90-vps-onboard-${old_user}" "replaced by admin user '${user}'" || true
+            prune_old_archives "ssh" "90-vps-onboard-${old_user}" || true
+          fi
+        fi
+      else
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_warn "Admin user reconfiguration (${user}) — failed (continuing)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+      fi
+    fi
     return 0
   fi
 
@@ -711,6 +797,23 @@ _ssh_step_hardening() {
   if ssh_check; then
     log_ok "SSH access & key-only hardening — already configured."
     COUNT_OK=$((COUNT_OK + 1))
+    if prompt_reconfigure \
+      "SSH access & key-only hardening" \
+      "Reconfigure SSH access & key-only hardening (or SSH port)?" \
+      "Skip (default) to keep current SSH hardening untouched."; then
+      log_run "Reconfiguring SSH access & key-only hardening"
+      local prev_reconf="${VPS_RECONFIGURING:-0}"
+      export VPS_RECONFIGURING=1
+      if run_with_retry "SSH access & key-only hardening" ssh_apply; then
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_ok "SSH access & key-only hardening — reconfigured."
+        COUNT_RUN=$((COUNT_RUN + 1))
+      else
+        export VPS_RECONFIGURING="$prev_reconf"
+        log_warn "SSH access & key-only hardening — reconfiguration failed (continuing)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+      fi
+    fi
     return 0
   fi
 
@@ -736,6 +839,45 @@ _ssh_step_root_lock() {
   if root_ssh_lock_check; then
     log_ok "Root SSH login lockdown (PermitRootLogin no) — already configured."
     COUNT_OK=$((COUNT_OK + 1))
+    if prompt_reconfigure \
+      "Root SSH login lockdown" \
+      "Reconfigure root SSH login lockdown (currently locked: PermitRootLogin no)?" \
+      "Skip (default) to keep root SSH login disabled."; then
+      local rl_choice=""
+      rl_choice="$(prompt_choice \
+        "Root SSH login lockdown options:
+  [1] Re-apply PermitRootLogin no
+  [2] Re-enable root SSH login (remove ${SSH_ROOT_LOCK_CONF})
+  [3] Skip / keep current setting (default)" \
+        "Select option [1/2/3]" \
+        "Keeping root SSH login disabled is recommended.")"
+      local prev_reconf="${VPS_RECONFIGURING:-0}"
+      export VPS_RECONFIGURING=1
+      case "$rl_choice" in
+        1)
+          if run_with_retry "Root SSH login lockdown" root_ssh_lock_apply; then
+            log_ok "Root SSH login lockdown — reconfigured."
+            COUNT_RUN=$((COUNT_RUN + 1))
+          else
+            log_warn "Root SSH login lockdown — reconfiguration failed (continuing)."
+            COUNT_WARN=$((COUNT_WARN + 1))
+          fi
+          ;;
+        2)
+          if run_with_retry "Re-enable root SSH login" root_ssh_unlock_apply; then
+            COUNT_RUN=$((COUNT_RUN + 1))
+          else
+            log_warn "Re-enabling root SSH login failed (continuing)."
+            COUNT_WARN=$((COUNT_WARN + 1))
+          fi
+          ;;
+        *)
+          log_skip "Root SSH login lockdown reconfiguration"
+          COUNT_SKIP=$((COUNT_SKIP + 1))
+          ;;
+      esac
+      export VPS_RECONFIGURING="$prev_reconf"
+    fi
     return 0
   fi
 

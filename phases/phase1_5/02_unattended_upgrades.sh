@@ -28,9 +28,30 @@ unattended_upgrades_apply() {
   fi
 
   local auto_reboot="${UNATTENDED_AUTO_REBOOT:-false}"
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    local ar_in=""
+    printf 'Allow automatic reboot after security upgrades? (true/false) [%s]: ' "$auto_reboot"
+    if IFS= read -r ar_in; then
+      ar_in="${ar_in#"${ar_in%%[![:space:]]*}"}"
+      ar_in="${ar_in%"${ar_in##*[![:space:]]}"}"
+      ar_in="${ar_in,,}"
+      if [[ "$ar_in" == "true" || "$ar_in" == "false" ]]; then
+        auto_reboot="$ar_in"
+        export UNATTENDED_AUTO_REBOOT="$auto_reboot"
+        if [[ -f "${ENV_FILE:-}" ]]; then
+          set_env_var "UNATTENDED_AUTO_REBOOT" "$auto_reboot" "$ENV_FILE" || true
+        fi
+      fi
+    fi
+  fi
+
   local conf_dir
   conf_dir="$(dirname "$UNATTENDED_CONF_FILE")"
   mkdir -p "$conf_dir" || return 1
+
+  # Archive outside /etc/apt/apt.conf.d/ so APT never reads backup files
+  archive_config_file "$UNATTENDED_CONF_FILE" "apt" || true
+  local backup_file="$_LAST_ARCHIVE_PATH"
 
   cat > "$UNATTENDED_CONF_FILE" <<EOF
 Unattended-Upgrade::Origins-Pattern {
@@ -56,8 +77,17 @@ EOF
   fi
 
   if cmd_exists apt-config; then
-    apt-config dump >/dev/null || return 1
+    if ! apt-config dump >/dev/null; then
+      log_err "apt-config validation failed! Reverting ${UNATTENDED_CONF_FILE}."
+      if [[ -n "$backup_file" && -f "$backup_file" ]]; then
+        cp -a "$backup_file" "$UNATTENDED_CONF_FILE"
+      fi
+      return 1
+    fi
   fi
+
+  prune_old_archives "apt" "$(basename "$UNATTENDED_CONF_FILE")" || true
+  prune_inline_backups "$UNATTENDED_CONF_FILE" 0 || true
 
   if has_systemd; then
     systemctl enable --now unattended-upgrades.service || log_warn "Could not enable unattended-upgrades.service."
