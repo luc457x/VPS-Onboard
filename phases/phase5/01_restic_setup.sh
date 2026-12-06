@@ -3,14 +3,17 @@
 # - Installs restic if missing
 # - Deploys /srv/infra/backup/{excludes.txt,run-backup.sh,restore-runbook.sh}
 # - Initializes encrypted Restic repository when R2 credentials are configured
+# - Supports GFS daily -> weekly -> monthly promotion and 4 GiB -> 3 GiB monthly-only cap guard
 
 BACKUP_DIR="${BACKUP_DIR:-${SRV_ROOT:-/srv}/infra/backup}"
 BACKUP_LOG_FILE="${BACKUP_LOG_FILE:-/var/log/vps-backup.log}"
+_RESTIC_AUTH_RETRY=0
 
 restic_setup_check() {
   cmd_exists restic || return 1
   [[ -f "${BACKUP_DIR}/excludes.txt" ]] || return 1
   [[ -x "${BACKUP_DIR}/run-backup.sh" ]] || return 1
+  grep -Fq 'enforce_repo_size_cap' "${BACKUP_DIR}/run-backup.sh" || return 1
   [[ -x "${BACKUP_DIR}/restore-runbook.sh" ]] || return 1
   return 0
 }
@@ -19,8 +22,69 @@ restic_setup_status() {
   if ! cmd_exists restic; then
     log_info "Package 'restic' is not installed."
   else
-    log_info "Backup scripts in ${BACKUP_DIR} are not yet deployed."
+    log_info "Backup scripts in ${BACKUP_DIR} are missing or need update for daily/weekly/monthly rotation."
   fi
+}
+
+_restic_prompt_credentials() {
+  if ! is_interactive || [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
+
+  local missing=0
+  if [[ -z "${R2_ACCOUNT_ID:-}" || -z "${R2_BUCKET:-}" || -z "${R2_ACCESS_KEY_ID:-}" || -z "${R2_SECRET_ACCESS_KEY:-}" || -z "${RESTIC_PASSWORD:-}" ]]; then
+    missing=1
+  fi
+
+  local edit_all=0
+  if [[ "${_RESTIC_AUTH_RETRY:-0}" == "1" ]]; then
+    _RESTIC_AUTH_RETRY=0
+    edit_all=1
+    log_info "Re-enter Cloudflare R2 / Restic credentials (press Enter to keep existing value):"
+  elif [[ "${VPS_RECONFIGURING:-0}" == "1" && "$missing" -eq 0 ]]; then
+    if ! prompt_yes_no \
+      "Update Cloudflare R2 / Restic backup credentials in ${ENV_FILE}?" \
+      "Skip (default) to keep existing R2 credentials."; then
+      return 0
+    fi
+    edit_all=1
+  elif [[ "$missing" -eq 1 ]]; then
+    if ! prompt_yes_no \
+      "Cloudflare R2 credentials are incomplete in ${ENV_FILE}. Enter the missing values now to initialize the Restic repository?" \
+      "Skip to deploy backup scripts only and configure R2 credentials later."; then
+      return 0
+    fi
+  else
+    return 0
+  fi
+
+  if [[ "$edit_all" -eq 1 ]]; then
+    local cur_acc="${R2_ACCOUNT_ID:-}" cur_bkt="${R2_BUCKET:-vps-onboard-backups}"
+    local cur_key="${R2_ACCESS_KEY_ID:-}" cur_sec="${R2_SECRET_ACCESS_KEY:-}" cur_pw="${RESTIC_PASSWORD:-}"
+    R2_ACCOUNT_ID="" R2_BUCKET="" R2_ACCESS_KEY_ID="" R2_SECRET_ACCESS_KEY="" RESTIC_PASSWORD=""
+
+    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID" "$cur_acc")"
+    R2_BUCKET="$(prompt_value_or_env R2_BUCKET "Cloudflare R2 Bucket name" "$cur_bkt")"
+    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID" "$cur_key")"
+    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key${cur_sec:+ (Enter to keep existing)}" "$cur_sec")"
+    RESTIC_PASSWORD="$(prompt_secret_or_env RESTIC_PASSWORD "Restic repository encryption password${cur_pw:+ (Enter to keep existing)}" "$cur_pw")"
+  else
+    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID" "")"
+    R2_BUCKET="$(prompt_value_or_env R2_BUCKET "Cloudflare R2 Bucket name" "vps-onboard-backups")"
+    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID" "")"
+    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key" "")"
+    RESTIC_PASSWORD="$(prompt_secret_or_env RESTIC_PASSWORD "Restic repository encryption password" "")"
+  fi
+
+  export R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY RESTIC_PASSWORD
+  if [[ -f "${ENV_FILE:-}" ]]; then
+    [[ -n "$R2_ACCOUNT_ID" ]] && set_env_var "R2_ACCOUNT_ID" "$R2_ACCOUNT_ID" "$ENV_FILE" || true
+    [[ -n "$R2_BUCKET" ]] && set_env_var "R2_BUCKET" "$R2_BUCKET" "$ENV_FILE" || true
+    [[ -n "$R2_ACCESS_KEY_ID" ]] && set_env_var "R2_ACCESS_KEY_ID" "$R2_ACCESS_KEY_ID" "$ENV_FILE" || true
+    [[ -n "$R2_SECRET_ACCESS_KEY" ]] && set_env_var "R2_SECRET_ACCESS_KEY" "$R2_SECRET_ACCESS_KEY" "$ENV_FILE" || true
+    [[ -n "$RESTIC_PASSWORD" ]] && set_env_var "RESTIC_PASSWORD" "$RESTIC_PASSWORD" "$ENV_FILE" || true
+  fi
+  return 0
 }
 
 restic_setup_apply() {
@@ -33,6 +97,12 @@ restic_setup_apply() {
   local srv_root="${SRV_ROOT:-/srv}"
   mkdir -p "$BACKUP_DIR" "$(dirname "$BACKUP_LOG_FILE")" || return 1
   touch "$BACKUP_LOG_FILE" || return 1
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    archive_config_file "${BACKUP_DIR}/excludes.txt" "backup" || true
+    archive_config_file "${BACKUP_DIR}/run-backup.sh" "backup" || true
+    archive_config_file "${BACKUP_DIR}/restore-runbook.sh" "backup" || true
+  fi
 
   cat > "${BACKUP_DIR}/excludes.txt" <<EOF
 ${srv_root}/openbot
@@ -47,12 +117,22 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
+MODE="${1:-daily}"
+case "$MODE" in
+  daily|weekly|monthly) ;;
+  *)
+    printf '[ERR] Usage: %s [daily|weekly|monthly]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${ENV_FILE:-/srv/infra/.env}"
 SRV_ROOT="${SRV_ROOT:-/srv}"
 BACKUP_LOG_FILE="${BACKUP_LOG_FILE:-/var/log/vps-backup.log}"
 EXCLUDES_FILE="${EXCLUDES_FILE:-${SCRIPT_DIR}/excludes.txt}"
 STAGING_DIR="/tmp/vps-backup-staging"
+BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${TMPDIR:-/tmp}/vps-backup.lock}"
 
 _parse_env_value() {
   local raw="$1"
@@ -119,81 +199,207 @@ else
   export RESTIC_REPOSITORY
 fi
 
+mkdir -p "$(dirname "$BACKUP_LOG_FILE")" 2>/dev/null || true
+
+if command -v flock >/dev/null 2>&1; then
+  if exec 9>"$BACKUP_LOCK_FILE" 2>/dev/null; then
+    flock -w 300 9 || {
+      printf '%s [ERR] Could not acquire backup lock %s.\n' "$(date -Is)" "$BACKUP_LOCK_FILE" | tee -a "$BACKUP_LOG_FILE" >&2
+      exit 1
+    }
+  fi
+fi
+
 cleanup() {
   rm -rf "$STAGING_DIR"
 }
 trap cleanup EXIT
 
-rm -rf "$STAGING_DIR"
-mkdir -p "$STAGING_DIR"
-chmod 700 "$STAGING_DIR"
-
-if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres'; then
-  docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER:-postgres}" --clean --if-exists > "${STAGING_DIR}/pg_dumpall.sql"
-fi
-
-candidates=(
-  "${STAGING_DIR}/pg_dumpall.sql"
-  "${ENV_FILE}"
-  "${SRV_ROOT}/infra/.env"
-  "${SRV_ROOT}/traefik/.env"
-  "${SRV_ROOT}/traefik/acme/acme.json"
-  "${SRV_ROOT}/traefik/conf"
-  "${SRV_ROOT}/traefik/dynamic"
-  "${SRV_ROOT}/infra/pihole/etc-pihole"
-  "${SRV_ROOT}/infra/pihole/etc-dnsmasq.d"
-  "${SRV_ROOT}/infra/prometheus/prometheus.yml"
-  "${SRV_ROOT}/infra/prometheus/docker-compose.yml"
-  "${SRV_ROOT}/data/jev/docker-compose.yml"
-  "/etc/docker/daemon.json"
-  "/etc/fstab"
-  "/etc/fail2ban/jail.d"
-)
-
-targets=()
-declare -A seen=()
-for p in "${candidates[@]}"; do
-  if [[ -e "$p" && -z "${seen[$p]+x}" ]]; then
-    targets+=("$p")
-    seen["$p"]=1
+get_oldest_snapshot_id_by_tag() {
+  local tag="$1"
+  local snap_json=""
+  snap_json="$(restic snapshots --tag "$tag" --json 2>/dev/null || printf '[]')"
+  if [[ -z "$snap_json" || "$snap_json" == "null" ]]; then
+    printf ''
+    return 0
   fi
-done
 
-if [[ "${#targets[@]}" -eq 0 ]]; then
-  printf '[WARN] No backup target paths exist yet.\n' >&2
-  exit 0
-fi
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$snap_json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(data, list) or not data:
+    sys.exit(0)
+data.sort(key=lambda s: str(s.get("time", "")))
+first = data[0]
+print(first.get("id") or first.get("short_id") or "")
+'
+    return 0
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$snap_json" | jq -r '(. // []) | sort_by(.time) | .[0] | (.id // .short_id // empty)' 2>/dev/null || true
+    return 0
+  fi
+  printf ''
+}
 
-restic backup --exclude-file "$EXCLUDES_FILE" "${targets[@]}"
+get_repo_size_bytes() {
+  local stats_json=""
+  stats_json="$(restic stats --mode raw-data --json)"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$stats_json" | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("total_size", 0)))'
+  elif command -v jq >/dev/null 2>&1; then
+    printf '%s' "$stats_json" | jq -r '.total_size // 0'
+  else
+    printf '%s' "$stats_json" | grep -Eo '"total_size"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 | grep -Eo '[0-9]+' || printf '0'
+  fi
+}
 
-restic forget \
-  --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
-  --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
-  --keep-monthly "${BACKUP_KEEP_MONTHLY:-3}" \
-  --prune
+enforce_repo_size_cap() {
+  local r2_max_gb="${R2_MAX_GB:-4}"
+  local r2_target_gb="${R2_PRUNE_TARGET_GB:-3}"
 
-stats_json="$(restic stats --mode raw-data --json)"
-total_bytes=""
-if command -v python3 >/dev/null 2>&1; then
-  total_bytes="$(printf '%s' "$stats_json" | python3 -c 'import json,sys; print(int(json.load(sys.stdin).get("total_size", 0)))')"
-elif command -v jq >/dev/null 2>&1; then
-  total_bytes="$(printf '%s' "$stats_json" | jq -r '.total_size // 0')"
-else
-  total_bytes="$(printf '%s' "$stats_json" | grep -Eo '"total_size"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 | grep -Eo '[0-9]+' || printf '0')"
-fi
+  if [[ ! "$r2_max_gb" =~ ^[1-9][0-9]*$ ]]; then
+    r2_max_gb=4
+  fi
+  if [[ ! "$r2_target_gb" =~ ^[1-9][0-9]*$ ]] || [[ "$r2_target_gb" -ge "$r2_max_gb" ]]; then
+    if [[ "$r2_max_gb" -gt 1 ]]; then
+      r2_target_gb=$((r2_max_gb - 1))
+    else
+      r2_target_gb=1
+    fi
+  fi
 
-r2_max_gb="${R2_MAX_GB:-8}"
-max_bytes=$((r2_max_gb * 1073741824))
+  local max_bytes=$((r2_max_gb * 1073741824))
+  local target_bytes=$((r2_target_gb * 1073741824))
+  local total_bytes=""
+  total_bytes="$(get_repo_size_bytes)"
+  total_bytes="${total_bytes:-0}"
 
-if [[ "${total_bytes:-0}" -gt "$max_bytes" ]]; then
-  msg="[CRITICAL] Restic repository size (${total_bytes} bytes) exceeds R2_MAX_GB=${r2_max_gb} GiB (${max_bytes} bytes). Running emergency prune."
-  printf '%s %s\n' "$(date -Is)" "$msg" | tee -a "$BACKUP_LOG_FILE" >&2
-  restic forget --keep-daily 3 --keep-weekly 1 --keep-monthly 1 --prune || true
-  exit 1
-fi
+  if [[ "$total_bytes" -le "$max_bytes" ]]; then
+    printf '%s [OK] Backup (%s) completed cleanly (raw-data size: %s bytes / limit: %s bytes).\n' \
+      "$(date -Is)" "$MODE" "$total_bytes" "$max_bytes" >> "$BACKUP_LOG_FILE"
+    return 0
+  fi
 
-printf '%s [OK] Backup completed cleanly (raw-data size: %s bytes / limit: %s bytes).\n' \
-  "$(date -Is)" "${total_bytes:-0}" "$max_bytes" >> "$BACKUP_LOG_FILE"
+  printf '%s [WARN] Restic repository size (%s bytes) exceeds R2_MAX_GB=%s GiB (%s bytes). Pruning oldest monthly snapshots down to %s GiB (%s bytes).\n' \
+    "$(date -Is)" "$total_bytes" "$r2_max_gb" "$max_bytes" "$r2_target_gb" "$target_bytes" | tee -a "$BACKUP_LOG_FILE" >&2
+
+  local pruned_count=0
+  local last_pruned_id=""
+  local oldest_monthly=""
+
+  while [[ "$total_bytes" -gt "$target_bytes" ]]; do
+    oldest_monthly="$(get_oldest_snapshot_id_by_tag "monthly")"
+    if [[ -z "$oldest_monthly" ]]; then
+      if [[ "$total_bytes" -gt "$max_bytes" ]]; then
+        printf '%s [CRITICAL] Restic repository size (%s bytes) exceeds R2_MAX_GB=%s GiB (%s bytes) and no monthly snapshots remain to prune (daily/weekly snapshots preserved).\n' \
+          "$(date -Is)" "$total_bytes" "$r2_max_gb" "$max_bytes" | tee -a "$BACKUP_LOG_FILE" >&2
+        return 1
+      fi
+      printf '%s [WARN] No remaining monthly snapshots to prune; repo size is %s bytes (under %s GiB max cap).\n' \
+        "$(date -Is)" "$total_bytes" "$r2_max_gb" | tee -a "$BACKUP_LOG_FILE" >&2
+      return 0
+    fi
+
+    if [[ "$oldest_monthly" == "$last_pruned_id" || "$pruned_count" -ge 500 ]]; then
+      printf '%s [CRITICAL] Aborting monthly prune loop (stuck on snapshot %s after %s iterations; size=%s bytes).\n' \
+        "$(date -Is)" "$oldest_monthly" "$pruned_count" "$total_bytes" | tee -a "$BACKUP_LOG_FILE" >&2
+      return 1
+    fi
+
+    restic forget "$oldest_monthly" --prune
+    last_pruned_id="$oldest_monthly"
+    pruned_count=$((pruned_count + 1))
+
+    total_bytes="$(get_repo_size_bytes)"
+    total_bytes="${total_bytes:-0}"
+  done
+
+  printf '%s [OK] Pruned %s oldest monthly snapshot(s); repo size is now %s bytes (target <= %s bytes).\n' \
+    "$(date -Is)" "$pruned_count" "$total_bytes" "$target_bytes" >> "$BACKUP_LOG_FILE"
+  return 0
+}
+
+run_daily() {
+  rm -rf "$STAGING_DIR"
+  mkdir -p "$STAGING_DIR"
+  chmod 700 "$STAGING_DIR"
+
+  if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres'; then
+    docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER:-postgres}" --clean --if-exists > "${STAGING_DIR}/pg_dumpall.sql"
+  fi
+
+  local candidates=(
+    "${STAGING_DIR}/pg_dumpall.sql"
+    "${ENV_FILE}"
+    "${SRV_ROOT}/infra/.env"
+    "${SRV_ROOT}/traefik/.env"
+    "${SRV_ROOT}/traefik/acme/acme.json"
+    "${SRV_ROOT}/traefik/conf"
+    "${SRV_ROOT}/traefik/dynamic"
+    "${SRV_ROOT}/infra/pihole/etc-pihole"
+    "${SRV_ROOT}/infra/pihole/etc-dnsmasq.d"
+    "${SRV_ROOT}/infra/prometheus/prometheus.yml"
+    "${SRV_ROOT}/infra/prometheus/docker-compose.yml"
+    "${SRV_ROOT}/data/jev/docker-compose.yml"
+    "/etc/docker/daemon.json"
+    "/etc/fstab"
+    "/etc/fail2ban/jail.d"
+  )
+
+  local targets=()
+  local p=""
+  declare -A seen=()
+  for p in "${candidates[@]}"; do
+    if [[ -e "$p" && -z "${seen[$p]+x}" ]]; then
+      targets+=("$p")
+      seen["$p"]=1
+    fi
+  done
+
+  if [[ "${#targets[@]}" -eq 0 ]]; then
+    printf '[WARN] No backup target paths exist yet.\n' >&2
+    return 0
+  fi
+
+  restic backup --tag daily --exclude-file "$EXCLUDES_FILE" "${targets[@]}"
+  restic forget --tag daily --keep-last "${BACKUP_KEEP_DAILY:-6}" --prune
+  enforce_repo_size_cap
+}
+
+run_weekly() {
+  local oldest_daily=""
+  oldest_daily="$(get_oldest_snapshot_id_by_tag "daily")"
+  if [[ -z "$oldest_daily" ]]; then
+    printf '%s [WARN] No daily snapshot available to promote to weekly.\n' "$(date -Is)" | tee -a "$BACKUP_LOG_FILE" >&2
+    return 0
+  fi
+
+  restic tag --add weekly --remove daily "$oldest_daily"
+  restic forget --tag weekly --keep-last "${BACKUP_KEEP_WEEKLY:-3}" --prune
+  enforce_repo_size_cap
+}
+
+run_monthly() {
+  local oldest_weekly=""
+  oldest_weekly="$(get_oldest_snapshot_id_by_tag "weekly")"
+  if [[ -z "$oldest_weekly" ]]; then
+    printf '%s [WARN] No weekly snapshot available to promote to monthly.\n' "$(date -Is)" | tee -a "$BACKUP_LOG_FILE" >&2
+    return 0
+  fi
+
+  restic tag --add monthly --remove weekly "$oldest_weekly"
+  enforce_repo_size_cap
+}
+
+case "$MODE" in
+  daily)   run_daily ;;
+  weekly)  run_weekly ;;
+  monthly) run_monthly ;;
+esac
 EOF
   chmod 700 "${BACKUP_DIR}/run-backup.sh"
 
@@ -243,19 +449,33 @@ echo "Disaster recovery restore completed successfully."
 EOF
   chmod 700 "${BACKUP_DIR}/restore-runbook.sh"
 
+  _restic_prompt_credentials
+
   if [[ -n "${R2_ACCOUNT_ID:-}" && -n "${R2_BUCKET:-}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" && -n "${RESTIC_PASSWORD:-}" ]]; then
     export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
     export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
     export RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-s3:https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}}"
     export RESTIC_PASSWORD
     if ! restic snapshots >/dev/null 2>&1; then
-      restic init || return 1
+      if ! restic init; then
+        if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          _RESTIC_AUTH_RETRY=1
+        fi
+        return 1
+      fi
       log_ok "Initialized encrypted Restic repository at ${RESTIC_REPOSITORY}."
     else
       log_ok "Restic repository already initialized at ${RESTIC_REPOSITORY}."
     fi
   else
     log_warn "R2 credentials not yet populated in ${ENV_FILE}; skipping 'restic init' (scripts deployed)."
+  fi
+
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    prune_old_archives "backup" || true
+    if [[ -d /tmp/vps-backup-staging ]] && ! pgrep -f 'run-backup\.sh' >/dev/null 2>&1; then
+      rm -rf /tmp/vps-backup-staging 2>/dev/null || true
+    fi
   fi
 
   return 0
