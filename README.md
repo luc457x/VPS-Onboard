@@ -1,6 +1,6 @@
 # Debian 13 VPS Idempotent Installer (`VPS-Onboard`)
 
-An idempotent, check-first, interactive Bash installer for **Debian 13 (`trixie`)** (8 GB RAM / 100 GB disk target), organized into modular phases (Phases 1, 1.5, 2, 3, 4, 5, and 6) with a single entrypoint (`install.sh`). See [SPEC.md](SPEC.md) for the full technical specification.
+An idempotent, check-first, interactive Bash installer for **Debian 13 (`trixie`)** (8 GB RAM / 100 GB disk target), organized into modular phases (Phases 1–6) with a single entrypoint (`install.sh`). See [SPEC.md](SPEC.md) for the full technical specification.
 
 ## 1. How to Use (Quick Start on a Fresh VPS)
 
@@ -51,18 +51,17 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   ├── common.sh                           # Safe .env parser, prompts, tz resolver, swap & CGNAT helpers
 │   └── compose.sh                          # Compose rendering, validation & health-wait helpers
 ├── phases/
-│   ├── phase1/                             # Phase 1: Base VPS Setup
+│   ├── phase1/                             # Phase 1: Base VPS Setup & Host Hardening
 │   │   ├── run.sh
-│   │   ├── 01_ssh.sh                       # Admin user (sudo/docker) -> SSH keys -> hardening -> root lock
-│   │   ├── 02_network_firewall.sh          # Tailscale, Tailscale DNS & UFW allow-list
-│   │   ├── 03_swap.sh                      # Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM) & swappiness
-│   │   └── 04_disk_layout.sh               # OpenBot loop image (45G Linux reserve + auto remainder), /srv layout & .env
-│   ├── phase1_5/                           # Phase 1.5: OS Hygiene & Host Hardening
-│   │   ├── run.sh
-│   │   ├── 01_hostname.sh                  # Optional RFC 1123 hostname + /etc/hosts 127.0.1.1 sync
+│   │   ├── 01_apt_upgrade.sh               # System apt-get update && apt-get upgrade
 │   │   ├── 02_unattended_upgrades.sh       # Debian 13 trixie-security unattended-upgrades
-│   │   ├── 03_timezone_ntp.sh              # VPS_TIMEZONE resolution + systemd-timesyncd
-│   │   └── 04_fail2ban.sh                  # systemd-backend sshd jail ignoring 100.64.0.0/10
+│   │   ├── 03_hostname.sh                  # Optional RFC 1123 hostname + /etc/hosts 127.0.1.1 sync
+│   │   ├── 04_timezone_ntp.sh              # VPS_TIMEZONE resolution + systemd-timesyncd
+│   │   ├── 05_swap.sh                      # Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM) & swappiness
+│   │   ├── 06_disk_layout.sh               # OpenBot loop image (45G Linux reserve + auto remainder), /srv layout & .env
+│   │   ├── 07_ssh.sh                       # Admin user (sudo/docker) -> SSH keys -> hardening -> root lock
+│   │   ├── 08_network_firewall.sh          # Tailscale, Tailscale DNS & UFW allow-list
+│   │   └── 09_fail2ban.sh                  # systemd-backend sshd jail ignoring 100.64.0.0/10
 │   ├── phase2/                             # Phase 2: Docker & Traefik
 │   │   ├── run.sh
 │   │   ├── 01_docker.sh                    # Docker CE + Compose, daemon.json local log driver, networks
@@ -105,9 +104,8 @@ sudo ./install.sh --dry-run
 # Interactive run (all phases)
 sudo ./install.sh
 
-# Run a single phase (1, 1.5, 2, 3, 4, 5, 6)
+# Run a single phase (1, 2, 3, 4, 5, 6)
 sudo ./install.sh --phase 1
-sudo ./install.sh --phase 1.5
 sudo ./install.sh --phase 2
 sudo ./install.sh --phase 3
 sudo ./install.sh --phase 4
@@ -143,7 +141,7 @@ No secrets are embedded in any script:
 ## 5. Post-Run Verification Checklist
 
 ```bash
-# Phase 1 & 1.5: SSH, Admin User, Tailscale, UFW, Swap, Disk, Hardening
+# Phase 1: APT, Hostname, Timezone, Swap, Disk, SSH, Tailscale, UFW, Fail2ban
 sudo sshd -t && sudo sshd -T | grep -E '^(passwordauthentication|pubkeyauthentication|permitrootlogin) '
 tailscale status
 sudo ufw status verbose

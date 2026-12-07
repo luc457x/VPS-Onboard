@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 1.5 Block 4: Fail2ban SSH Protection
+# Phase 1 Block 9: Fail2ban SSH Protection
 # - Installs fail2ban (+ python3-systemd for backend = systemd on Debian 13)
 # - Configures /etc/fail2ban/jail.d/sshd.local ignoring loopback & Tailscale CGNAT (100.64.0.0/10)
 # - Validates via `fail2ban-client -t` before enabling/restarting
@@ -94,7 +94,7 @@ EOF
 }
 
 run_block_fail2ban() {
-  log_section "Phase 1.5 Block 4: Fail2ban SSH Jail"
+  log_section "Phase 1 Block 9: Fail2ban SSH Jail"
 
   run_check_or_prompt_env \
     "ENABLE_FAIL2BAN" \

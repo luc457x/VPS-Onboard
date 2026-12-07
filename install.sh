@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Main VPS Installer Orchestrator for Debian 13 (8 GB RAM, 100 GB disk).
-# Coordinates modular phases under phases/phase1/, phase1_5/, phase2/, phase3/, phase4/, phase5/, phase6/.
+# Coordinates modular phases under phases/phase1/, phase2/, phase3/, phase4/, phase5/, phase6/.
 # Safe to re-run repeatedly on both clean and partially configured systems.
 
 set -uo pipefail
@@ -25,10 +25,9 @@ In interactive mode, already-configured parts prompt [y/N] to reconfigure and
 safely archive/clean older config files without touching persistent data.
 
 Options:
-  --phase <phases>      Comma-separated phases to run (1, 1.5, 2, 3, 4, 5, 6, phase1..phase6). Default: all.
+  --phase <phases>      Comma-separated phases to run (1, 2, 3, 4, 5, 6, phase1..phase6). Default: all.
   --only <modules>      Comma-separated modules to run:
-                          Phase 1:   1|ssh, admin-user, 2|network, 3|swap, 4|disk
-                          Phase 1.5: hostname, unattended-upgrades, timezone, fail2ban
+                          Phase 1:   apt-upgrade, unattended-upgrades, hostname, timezone, 3|swap, 4|disk, 1|ssh, admin-user, 2|network, fail2ban
                           Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening, dns-records
                           Phase 3:   postgres, redis, pihole, prometheus
                           Phase 4:   windmill, jev, openbot
@@ -47,16 +46,16 @@ EOF
 print_phases_list() {
   cat <<'EOF'
 Available Phases & Modules:
-  phase1 (1) — Base VPS Setup
-    - 1, ssh                  Admin user (sudo/docker) → SSH key import → key-only hardening → guarded root lock
-    - admin-user (admin)      Standalone: admin user provisioning + guarded root SSH lockdown
-    - 2, network              Tailscale install/up, Tailscale DNS & UFW allow-list
-    - 3, swap                 Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM), fstab & vm.swappiness
-    - 4, disk                 OpenBot loop-image isolation (auto remainder after 45G Linux reserve), /srv layout & .env
-  phase1.5 (1.5) — OS Hygiene & Host Hardening
-    - hostname (host)         Optional RFC 1123 hostname (hostnamectl + /etc/hosts 127.0.1.1 sync)
+  phase1 (1) — Base VPS Setup & Host Hardening
+    - apt-upgrade (apt)       System `apt-get update && apt-get upgrade` with safe conffile defaults
     - unattended-upgrades     Debian 13 trixie-security unattended-upgrades
+    - hostname (host)         Optional RFC 1123 hostname (hostnamectl + /etc/hosts 127.0.1.1 sync)
     - timezone (ntp, tz)      VPS_TIMEZONE resolution + systemd-timesyncd
+    - swap (3)                Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM), fstab & vm.swappiness
+    - disk (4)                OpenBot loop-image isolation (auto remainder after 45G Linux reserve), /srv layout & .env
+    - ssh (1)                 Admin user (sudo/docker) → SSH key import → key-only hardening → guarded root lock
+    - admin-user (admin)      Standalone: admin user provisioning + guarded root SSH lockdown
+    - network (2)             Tailscale install/up, Tailscale DNS & UFW allow-list
     - fail2ban (f2b)          systemd-backend sshd jail ignoring Tailscale CGNAT
   phase2 (2) — Docker & Traefik
     - 5, docker               Docker Engine + Compose, daemon.json local log driver & shared networks
@@ -188,8 +187,6 @@ source "${SCRIPT_DIR}/lib/cleanup.sh"
 source "${SCRIPT_DIR}/lib/compose.sh"
 # shellcheck source=phases/phase1/run.sh
 source "${SCRIPT_DIR}/phases/phase1/run.sh"
-# shellcheck source=phases/phase1_5/run.sh
-source "${SCRIPT_DIR}/phases/phase1_5/run.sh"
 # shellcheck source=phases/phase2/run.sh
 source "${SCRIPT_DIR}/phases/phase2/run.sh"
 # shellcheck source=phases/phase3/run.sh
@@ -235,10 +232,6 @@ fi
 
 if should_run_phase "1" "phase1"; then
   run_phase1
-fi
-
-if should_run_phase "1.5" "phase1.5" "phase1_5"; then
-  run_phase1_5
 fi
 
 if should_run_phase "2" "phase2"; then

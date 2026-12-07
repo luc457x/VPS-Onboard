@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 1.5 Block 2: Unattended Security Upgrades (Debian 13 Trixie)
+# Phase 1 Block 2: Unattended Security Upgrades (Debian 13 Trixie)
 # - Installs unattended-upgrades, apt-listchanges, bsd-mailx
 # - Configures /etc/apt/apt.conf.d/52vps-onboard-security for Debian-Security
 # - Enables unattended-upgrades.service when systemd is active
@@ -96,7 +96,7 @@ EOF
 }
 
 run_block_unattended_upgrades() {
-  log_section "Phase 1.5 Block 2: Unattended Security Upgrades"
+  log_section "Phase 1 Block 2: Unattended Security Upgrades"
 
   run_check_or_prompt_env \
     "ENABLE_UNATTENDED_UPGRADES" \

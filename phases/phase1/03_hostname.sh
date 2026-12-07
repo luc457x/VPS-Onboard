@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 1.5 Block 1: Hostname Configuration & /etc/hosts 127.0.1.1 Sync
+# Phase 1 Block 3: Hostname Configuration & /etc/hosts 127.0.1.1 Sync
 # - Evaluates ENABLE_HOSTNAME (yes | no | ask) and VPS_HOSTNAME (RFC 1123)
 # - Applies via hostnamectl set-hostname (or /etc/hostname fallback inside containers)
 # - Idempotently updates 127.0.1.1 in /etc/hosts and persists VPS_HOSTNAME to /srv/infra/.env
@@ -156,7 +156,7 @@ hostname_apply() {
 }
 
 run_block_hostname() {
-  log_section "Phase 1.5 Block 1: Hostname Configuration"
+  log_section "Phase 1 Block 3: Hostname Configuration"
 
   local current=""
   current="$(_get_current_hostname)"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block 2: Tailscale, Tailscale DNS, and Firewall (UFW)
+# Phase 1 Block 8: Tailscale, Tailscale DNS, and Firewall (UFW)
 # - Tailscale install & connection check + optional interactive setup
 # - Tailscale DNS inspection (/etc/resolv.conf + CorpDNS) + optional enable
 # - UFW status check + optional strict allow-list (80/tcp, 443/tcp, tailscale0, 41641/udp, SSH)
@@ -159,7 +159,7 @@ ufw_apply() {
 }
 
 run_block_network_firewall() {
-  log_section "Block 2: Tailscale, Tailscale DNS & Firewall (UFW)"
+  log_section "Phase 1 Block 8: Tailscale, Tailscale DNS & Firewall (UFW)"
 
   # 2A. Tailscale install
   run_check_or_prompt \

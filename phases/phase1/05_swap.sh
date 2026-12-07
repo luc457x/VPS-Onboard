@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block 3: Swap Configuration (Full 1x, Half 1/2, or Quarter 1/4 of Total RAM)
+# Phase 1 Block 5: Swap Configuration (Full 1x, Half 1/2, or Quarter 1/4 of Total RAM)
 # - Detects total RAM from /proc/meminfo and computes 1x (recommended), 1/2, and 1/4 RAM targets.
 # - If active swap already matches the target (default 1x RAM, within tolerance), logs [OK] and skips.
 # - Otherwise shows current state and prompts user to choose 1x RAM, 1/2 RAM, 1/4 RAM, or skip.
@@ -167,7 +167,7 @@ apply_swap_size() {
 }
 
 run_block_swap() {
-  log_section "Block 3: Swap Configuration"
+  log_section "Phase 1 Block 5: Swap Configuration"
 
   local ram_mib=""
   ram_mib="$(get_total_ram_mib)" || {

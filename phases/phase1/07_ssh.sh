@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block 1: SSH Access & Hardening
+# Phase 1 Block 7: Admin User, SSH Keys & Hardening
 # - Checks for valid SSH public keys in authorized_keys; if missing, prompts to import
 #   keys from a GitHub account (https://github.com/<username>.keys).
 # - Refuses to disable PasswordAuthentication if no valid authorized_keys exist (anti-lockout guard).
@@ -908,7 +908,7 @@ _ssh_step_root_lock() {
 }
 
 run_block_ssh() {
-  log_section "Block 1: Admin User, SSH Keys & Hardening"
+  log_section "Phase 1 Block 7: Admin User, SSH Keys & Hardening"
   _ssh_step_admin_user
   _ssh_step_keys
   _ssh_step_hardening

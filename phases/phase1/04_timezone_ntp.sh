@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 1.5 Block 3: Timezone & NTP Synchronization
+# Phase 1 Block 4: Timezone & NTP Synchronization
 # - Resolves VPS_TIMEZONE (default from .env, OS fallback, or UTC)
 # - Applies timezone via timedatectl or /etc/localtime + /etc/timezone fallback
 # - Enables systemd-timesyncd when systemd is available
@@ -78,7 +78,7 @@ timezone_ntp_reconfigure_apply() {
 }
 
 run_block_timezone_ntp() {
-  log_section "Phase 1.5 Block 3: Timezone & NTP"
+  log_section "Phase 1 Block 4: Timezone & NTP"
 
   local resolved_tz=""
   resolved_tz="$(resolve_vps_timezone "$ENV_FILE")"

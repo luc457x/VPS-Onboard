@@ -100,10 +100,10 @@ assert_ok "dry-run did not create /srv/infra" test ! -d /srv/infra
 assert_ok "dry-run did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
 
 # ---------------------------------------------------------------------------
-# Suite C1: Block 1 (Admin user → SSH keys → hardening → root lock) + idempotent re-run
+# Suite C1: Phase 1 Block 7 (Admin user → SSH keys → hardening → root lock) + idempotent re-run
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite C1: Block 1 (Admin User, SSH Keys & Hardening) ==="
+echo "=== Suite C1: Phase 1 Block 7 (Admin User, SSH Keys & Hardening) ==="
 cleanup_ssh_state() {
   userdel -r deploy >/dev/null 2>&1 || true
   rm -f /etc/sudoers.d/90-vps-onboard-deploy \
@@ -195,10 +195,10 @@ assert_ok "Root fallback still sets passwordauthentication no" bash -c "sshd -T 
 assert_ok "Root fallback never writes PermitRootLogin no conf" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 
 # ---------------------------------------------------------------------------
-# Suite C2: Block 2 (Tailscale + DNS + UFW) with mocked binaries
+# Suite C2: Phase 1 Block 8 (Tailscale + DNS + UFW) with mocked binaries
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite C2: Block 2 (Network & UFW) ==="
+echo "=== Suite C2: Phase 1 Block 8 (Network & UFW) ==="
 MOCK_NET="/tmp/mock_net_bin"
 mkdir -p "$MOCK_NET"
 UFW_LOG="/tmp/ufw_calls.log"
@@ -281,10 +281,10 @@ assert_grep "Network re-run logs [OK] Tailscale DNS" '\[OK\] Tailscale DNS' "$OU
 assert_grep "Network re-run logs [OK] UFW" '\[OK\] Firewall \(UFW allow-list\)' "$OUT_C2_RE"
 
 # ---------------------------------------------------------------------------
-# Suite C3: Block 3 (Swap) RAM detection, 1/4, 1/2, and [OK] skip
+# Suite C3: Phase 1 Block 5 (Swap) RAM detection, 1/4, 1/2, and [OK] skip
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite C3: Block 3 (Swap) ==="
+echo "=== Suite C3: Phase 1 Block 5 (Swap) ==="
 MOCK_SWAP="/tmp/mock_swap_bin"
 mkdir -p "$MOCK_SWAP"
 printf 'MemTotal:        8388608 kB\n' > /tmp/test_meminfo
@@ -388,10 +388,10 @@ SWAP_MODE=full \
 assert_grep "SWAP_MODE=full non-interactive configures 8192 MiB" '8192 MiB' "$OUT_C3_ENV"
 
 # ---------------------------------------------------------------------------
-# Suite C4: Block 4 (Disk Isolation, /srv Layout, .env)
+# Suite C4: Phase 1 Block 6 (Disk Isolation, /srv Layout, .env)
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite C4: Block 4 (Disk, Dirs & .env) ==="
+echo "=== Suite C4: Phase 1 Block 6 (Disk, Dirs & .env) ==="
 MOCK_DISK="/tmp/mock_disk_bin"
 mkdir -p "$MOCK_DISK"
 rm -rf /tmp/srv /tmp/openbot-imgs /tmp/mounted_paths /tmp/test_fstab_disk
@@ -448,7 +448,7 @@ assert_grep "Existing .env content preserved" '^CUSTOM_SECRET=keepme$' /tmp/srv/
 # Auto remainder calculation (OPENBOT_DISK_GB=auto with LINUX_RESERVE_GB=45) & explicit GB override
 assert_ok "OPENBOT_DISK_GB=auto resolves 92G avail - 45G reserve = 47G" bash -c '
   source /work/vps/lib/common.sh
-  source /work/vps/phases/phase1/04_disk_layout.sh
+  source /work/vps/phases/phase1/06_disk_layout.sh
   OPENBOT_IMG_DIR=/tmp/nonexistent_openbot_imgs
   OPENBOT_DISK_GB=auto
   LINUX_RESERVE_GB=45
@@ -457,7 +457,7 @@ assert_ok "OPENBOT_DISK_GB=auto resolves 92G avail - 45G reserve = 47G" bash -c 
 '
 assert_ok "OPENBOT_DISK_GB=30 resolves explicit 30G" bash -c '
   source /work/vps/lib/common.sh
-  source /work/vps/phases/phase1/04_disk_layout.sh
+  source /work/vps/phases/phase1/06_disk_layout.sh
   OPENBOT_IMG_DIR=/tmp/nonexistent_openbot_imgs
   OPENBOT_DISK_GB=30
   test "$(_resolve_openbot_disk_size)" = "30G"
@@ -800,6 +800,24 @@ OUT_D_P1="/tmp/out_d_p1.log"
 assert_ok "install.sh --phase 1 --dry-run exits 0" test "$?" -eq 0
 assert_grep "install.sh --phase 1 runs PHASE 1" 'PHASE 1:' "$OUT_D_P1"
 assert_not_grep "install.sh --phase 1 skips PHASE 2" 'PHASE 2:' "$OUT_D_P1"
+assert_ok "install.sh --phase 1 runs all 9 blocks in exact order" bash -c '
+  f="'"$OUT_D_P1"'"
+  l1="$(grep -n "Phase 1 Block 1: System APT Update & Upgrade" "$f" | head -n1 | cut -d: -f1)"
+  l2="$(grep -n "Phase 1 Block 2: Unattended Security Upgrades" "$f" | head -n1 | cut -d: -f1)"
+  l3="$(grep -n "Phase 1 Block 3: Hostname Configuration" "$f" | head -n1 | cut -d: -f1)"
+  l4="$(grep -n "Phase 1 Block 4: Timezone & NTP" "$f" | head -n1 | cut -d: -f1)"
+  l5="$(grep -n "Phase 1 Block 5: Swap Configuration" "$f" | head -n1 | cut -d: -f1)"
+  l6="$(grep -n "Phase 1 Block 6: Disk Isolation" "$f" | head -n1 | cut -d: -f1)"
+  l7="$(grep -n "Phase 1 Block 7: Admin User, SSH Keys & Hardening" "$f" | head -n1 | cut -d: -f1)"
+  l8="$(grep -n "Phase 1 Block 8: Tailscale" "$f" | head -n1 | cut -d: -f1)"
+  l9="$(grep -n "Phase 1 Block 9: Fail2ban SSH Jail" "$f" | head -n1 | cut -d: -f1)"
+  test -n "$l1" && test -n "$l9" && (( l1 < l2 && l2 < l3 && l3 < l4 && l4 < l5 && l5 < l6 && l6 < l7 && l7 < l8 && l8 < l9 ))
+'
+OUT_D_P1_ONLY="/tmp/out_d_p1_only.log"
+/work/vps/install.sh --phase 1 --only hostname --dry-run >"$OUT_D_P1_ONLY" 2>&1
+assert_ok "install.sh --phase 1 --only hostname --dry-run exits 0" test "$?" -eq 0
+assert_grep "install.sh --phase 1 --only hostname runs Block 3" 'Phase 1 Block 3: Hostname Configuration' "$OUT_D_P1_ONLY"
+assert_not_grep "install.sh --phase 1 --only hostname skips Block 1" 'Phase 1 Block 1: System APT Update & Upgrade' "$OUT_D_P1_ONLY"
 
 OUT_D_P2="/tmp/out_d_p2.log"
 /work/vps/install.sh --phase 2 --dry-run >"$OUT_D_P2" 2>&1
@@ -811,7 +829,7 @@ OUT_D_NONINT="/tmp/out_d_nonint.log"
 /work/vps/install.sh --phase 2 --non-interactive >"$OUT_D_NONINT" 2>&1
 assert_ok "install.sh --phase 2 --non-interactive exits 0" test "$?" -eq 0
 
-assert_grep "install.sh --list shows phase1.5..phase5" 'phase5' "$OUT_D_LIST"
+assert_grep "install.sh --list shows phase1..phase5" 'phase5' "$OUT_D_LIST"
 OUT_D_P3="/tmp/out_d_p3.log"
 /work/vps/install.sh --phase 3 --dry-run >"$OUT_D_P3" 2>&1
 assert_ok "install.sh --phase 3 --dry-run exits 0" test "$?" -eq 0
@@ -913,7 +931,7 @@ rm -f /tmp/tz_test.env
 cp /work/vps/.env.example /tmp/tz_test.env
 chmod 600 /tmp/tz_test.env
 VPS_TIMEZONE=America/Sao_Paulo ENV_FILE=/tmp/tz_test.env \
-  /work/vps/install.sh --phase 1.5 --only timezone --non-interactive >"$OUT_F1" 2>&1
+  /work/vps/install.sh --phase 1 --only timezone --non-interactive >"$OUT_F1" 2>&1
 assert_ok "Timezone explicit America/Sao_Paulo exits 0" test "$?" -eq 0
 assert_grep "/etc/timezone set to America/Sao_Paulo" '^America/Sao_Paulo$' /etc/timezone
 assert_ok "/etc/localtime points to America/Sao_Paulo" bash -c 'readlink -f /etc/localtime | grep -q "America/Sao_Paulo$"'
@@ -932,17 +950,17 @@ assert_ok "resolve_vps_timezone reads /etc/timezone then falls back to UTC" bash
 '
 
 # ---------------------------------------------------------------------------
-# Suite G: Section 7.3 — Phase 1.5 System Hardening Verification
+# Suite G: Section 7.3 — Phase 1 Host Hardening Verification
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Suite G: Section 7.3 (Phase 1.5 Host Hardening) ==="
+echo "=== Suite G: Section 7.3 (Phase 1 Host Hardening) ==="
 # Test Case 3.2 (Guard): refuse PermitRootLogin no when admin user has no authorized_keys
 userdel -r deploy >/dev/null 2>&1 || true
 rm -f /etc/sudoers.d/90-vps-onboard-deploy /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 rm -f /root/.ssh/authorized_keys
 OUT_G_GUARD="/tmp/out_g_guard.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes GITHUB_USER="" \
-  /work/vps/install.sh --phase 1.5 --only admin-user --non-interactive >"$OUT_G_GUARD" 2>&1
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_GUARD" 2>&1
 assert_ok "Admin user deploy created" id -u deploy >/dev/null 2>&1
 assert_ok "Admin user deploy in sudo and docker groups" bash -c 'id -nG deploy | grep -qw sudo && id -nG deploy | grep -qw docker'
 assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
@@ -956,22 +974,47 @@ chmod 600 /home/deploy/.ssh/authorized_keys
 chown -R deploy:deploy /home/deploy/.ssh
 OUT_G_LOCK="/tmp/out_g_lock.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
-  /work/vps/install.sh --phase 1.5 --only admin-user --non-interactive >"$OUT_G_LOCK" 2>&1
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_LOCK" 2>&1
 assert_ok "99-vps-onboard-root.conf created" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 assert_ok "sshd -t passes after root lock" sshd -t
 assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
 
+# Test Case 3.2b: System APT update & upgrade (mocked apt-get + stamp idempotency)
+MOCK_APT="/tmp/mock_apt_bin"
+rm -rf "$MOCK_APT" /tmp/test_apt_stamp /tmp/mock_apt.log
+mkdir -p "$MOCK_APT"
+cat > "${MOCK_APT}/apt-get" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> /tmp/mock_apt.log
+if [[ "$*" == *"-s upgrade"* ]]; then
+  echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."
+fi
+exit 0
+EOF
+chmod +x "${MOCK_APT}/apt-get"
+OUT_G_APT="/tmp/out_g_apt.log"
+PATH="${MOCK_APT}:${PATH}" ENABLE_APT_UPGRADE=yes APT_UPGRADE_STAMP=/tmp/test_apt_stamp \
+  /work/vps/install.sh --phase 1 --only apt-upgrade --non-interactive >"$OUT_G_APT" 2>&1
+assert_ok "apt-upgrade exits 0" test "$?" -eq 0
+assert_ok "apt-upgrade creates stamp file" test -f /tmp/test_apt_stamp
+assert_grep "apt-upgrade ran apt-get update" '^update ' /tmp/mock_apt.log
+assert_grep "apt-upgrade ran apt-get upgrade" '^upgrade ' /tmp/mock_apt.log
+OUT_G_APT_RE="/tmp/out_g_apt_re.log"
+PATH="${MOCK_APT}:${PATH}" ENABLE_APT_UPGRADE=yes APT_UPGRADE_STAMP=/tmp/test_apt_stamp \
+  /work/vps/install.sh --phase 1 --only apt-upgrade --non-interactive >"$OUT_G_APT_RE" 2>&1
+assert_grep "apt-upgrade re-run logs [OK] and skips" '\[OK\] System APT update & upgrade — already configured\.' "$OUT_G_APT_RE"
+
 # Test Case 3.3: Debian 13 unattended-upgrades
 OUT_G_UU="/tmp/out_g_uu.log"
 ENABLE_UNATTENDED_UPGRADES=yes UNATTENDED_AUTO_REBOOT=false \
-  /work/vps/install.sh --phase 1.5 --only unattended-upgrades --non-interactive >"$OUT_G_UU" 2>&1
+  /work/vps/install.sh --phase 1 --only unattended-upgrades --non-interactive >"$OUT_G_UU" 2>&1
 assert_ok "unattended-upgrades package installed" dpkg -s unattended-upgrades >/dev/null 2>&1
 assert_grep "52vps-onboard-security uses distro_codename-security" 'codename=\$\{distro_codename\}-security' /etc/apt/apt.conf.d/52vps-onboard-security
 
 # Test Case 3.4: Fail2ban configuration
 OUT_G_F2B="/tmp/out_g_f2b.log"
 ENABLE_FAIL2BAN=yes \
-  /work/vps/install.sh --phase 1.5 --only fail2ban --non-interactive >"$OUT_G_F2B" 2>&1
+  /work/vps/install.sh --phase 1 --only fail2ban --non-interactive >"$OUT_G_F2B" 2>&1
 assert_grep "sshd.local sets backend = systemd" '^backend = systemd$' /etc/fail2ban/jail.d/sshd.local
 assert_grep "sshd.local whitelists Tailscale CGNAT" '100\.64\.0\.0/10' /etc/fail2ban/jail.d/sshd.local
 assert_ok "fail2ban-client -t passes cleanly" fail2ban-client -t
@@ -988,7 +1031,7 @@ HOSTS_FILE=/tmp/test_hosts \
 ENV_FILE=/tmp/test_host.env \
 ENABLE_HOSTNAME=ask \
 VPS_HOSTNAME="" \
-  bash -c 'printf "y\nbad_host!\ny\nvps-prod-01\n" | /work/vps/install.sh --phase 1.5 --only hostname --force-interactive' >"$OUT_G_HOST" 2>&1
+  bash -c 'printf "y\nbad_host!\ny\nvps-prod-01\n" | /work/vps/install.sh --phase 1 --only hostname --force-interactive' >"$OUT_G_HOST" 2>&1
 assert_ok "Hostname block exits 0 after interactive retry" test "$?" -eq 0
 assert_grep "Invalid hostname rejected and retried" 'Invalid hostname' "$OUT_G_HOST"
 assert_grep "/tmp/test_hostname updated to vps-prod-01" '^vps-prod-01$' /tmp/test_hostname
@@ -1001,7 +1044,7 @@ OUT_G_HOST_RE="/tmp/out_g_host_re.log"
 HOSTNAME_FILE=/tmp/test_hostname \
 HOSTS_FILE=/tmp/test_hosts \
 ENV_FILE=/tmp/test_host.env \
-  /work/vps/install.sh --phase 1.5 --only hostname --non-interactive >"$OUT_G_HOST_RE" 2>&1
+  /work/vps/install.sh --phase 1 --only hostname --non-interactive >"$OUT_G_HOST_RE" 2>&1
 assert_grep "Hostname re-run logs [OK] and skips" '\[OK\] Host hostname \(vps-prod-01\) — already configured\.' "$OUT_G_HOST_RE"
 assert_ok "/tmp/test_hosts still has exactly 1 127.0.1.1 entry" test "$(grep -c '^127\.0\.1\.1' /tmp/test_hosts)" -eq 1
 
@@ -1853,7 +1896,7 @@ HOSTNAME_FILE=/tmp/test_hostname \
 HOSTS_FILE=/tmp/test_hosts \
 ENV_FILE=/tmp/test_host.env \
 VPS_ARCHIVE_DIR=/tmp/test_k_archives \
-  bash -c 'printf "y\nvps-prod-02\n" | /work/vps/install.sh --phase 1.5 --only hostname --force-interactive' >"$OUT_K1_HOST" 2>&1
+  bash -c 'printf "y\nvps-prod-02\n" | /work/vps/install.sh --phase 1 --only hostname --force-interactive' >"$OUT_K1_HOST" 2>&1
 assert_ok "K1a: Hostname interactive reconfiguration exits 0" test "$?" -eq 0
 assert_grep "K1a: Hostname updated to vps-prod-02" '^vps-prod-02$' /tmp/test_hostname
 assert_grep "K1a: /etc/hosts updated to vps-prod-02" '^127\.0\.1\.1 vps-prod-02$' /tmp/test_hosts
@@ -1862,7 +1905,7 @@ assert_grep "K1a: .env updated to VPS_HOSTNAME=vps-prod-02" '^VPS_HOSTNAME=vps-p
 # K1b: Reconfigure already-configured timezone interactively
 OUT_K1_TZ="/tmp/out_k1_tz.log"
 ENV_FILE=/tmp/tz_test.env \
-  bash -c 'printf "y\nUTC\n" | /work/vps/install.sh --phase 1.5 --only timezone --force-interactive' >"$OUT_K1_TZ" 2>&1
+  bash -c 'printf "y\nUTC\n" | /work/vps/install.sh --phase 1 --only timezone --force-interactive' >"$OUT_K1_TZ" 2>&1
 assert_ok "K1b: Timezone interactive reconfiguration exits 0" test "$?" -eq 0
 assert_grep "K1b: /etc/timezone updated to UTC" '^UTC$' /etc/timezone
 assert_grep "K1b: .env updated to VPS_TIMEZONE=UTC" '^VPS_TIMEZONE=UTC$' /tmp/tz_test.env
@@ -1938,7 +1981,7 @@ for _i in 1 2 3 4; do
   APT_AUTO_UPGRADES_FILE=/tmp/test_k4_apt/20auto-upgrades \
   VPS_ARCHIVE_DIR=/tmp/test_k4_archives \
   VPS_RECONFIG_KEEP_ARCHIVES=2 \
-    bash -c 'printf "y\n\n" | /work/vps/install.sh --phase 1.5 --only unattended-upgrades --force-interactive' >/dev/null 2>&1
+    bash -c 'printf "y\n\n" | /work/vps/install.sh --phase 1 --only unattended-upgrades --force-interactive' >/dev/null 2>&1
 done
 assert_ok "K4: Archive pruning keeps at most 2 archives in VPS_ARCHIVE_DIR/apt" bash -c 'test "$(ls /tmp/test_k4_archives/apt/*.bak 2>/dev/null | wc -l)" -le 2'
 assert_ok "K4: Zero .bak files left inside apt.conf.d drop-in directory" bash -c 'test "$(ls /tmp/test_k4_apt/*.bak* 2>/dev/null | wc -l)" -eq 0'
@@ -1962,7 +2005,7 @@ OUT_K5="/tmp/out_k5_dry.log"
 HOSTNAME_FILE=/tmp/test_hostname \
 HOSTS_FILE=/tmp/test_hosts \
 ENV_FILE=/tmp/test_host.env \
-  /work/vps/install.sh --phase 1.5 --only hostname --dry-run >"$OUT_K5" 2>&1
+  /work/vps/install.sh --phase 1 --only hostname --dry-run >"$OUT_K5" 2>&1
 assert_ok "K5: Dry-run on configured hostname exits 0" test "$?" -eq 0
 assert_grep "K5: Dry-run logs Would prompt: Reconfigure Host hostname" 'Would prompt: Reconfigure Host hostname' "$OUT_K5"
 assert_grep "K5: Dry-run leaves hostname untouched" '^vps-prod-02$' /tmp/test_hostname

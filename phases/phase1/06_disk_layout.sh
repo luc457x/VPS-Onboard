@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Block 4: Disk Isolation (100 GB) and Modular Directory Layout
+# Phase 1 Block 6: Disk Isolation (100 GB) and Modular Directory Layout
 # - Reserves LINUX_RESERVE_GB (default 45G) on / for Debian 13, Docker, Postgres/pgvector, JEV, and Prometheus
 # - Isolates OpenBot via an ext4 loop image (OPENBOT_DISK_GB=auto -> remainder after 45G Linux + 8G swap, or explicit GB)
 # - Idempotently creates /srv/infra, /srv/data, /srv/windmill, /srv/openbot, /srv/openbot/workspace, and .env (chmod 600)
@@ -239,7 +239,7 @@ ensure_srv_directories() {
 }
 
 run_block_disk_layout() {
-  log_section "Block 4: Disk Isolation & Modular Directory Layout"
+  log_section "Phase 1 Block 6: Disk Isolation & Modular Directory Layout"
 
   # 4A. OpenBot loop image (OPENBOT_DISK_GB=auto remainder after LINUX_RESERVE_GB=45, or explicit GB)
   local disk_size=""
