@@ -34,14 +34,13 @@ Extend `/home/luc45/vps/` modularly without altering or refactoring existing Pha
 │   │   ├── 03_traefik_hardening.sh         # Additive middlewares.yml (tailscale-only@file, sec-headers@file) + ACME TLS sync
 │   │   └── 04_dns_records.sh               # Automatic Tailscale DNS A-record upsert via Hostinger or Cloudflare API
 │   ├── phase3/                             # Core Data, DNS & Observability (Portainer omitted)
-│   │   ├── 01_postgres_pgvector.sh         # /srv/data/postgres + Windmill/App/pg_monitor roles + model-versioned pgvector & hybrid FTS schema
+│   │   ├── 01_postgres_pgvector.sh         # /srv/data/postgres + Windmill/App/pg_monitor roles + pgvector extension
 │   │   ├── 02_redis.sh                     # /srv/data/redis + password auth + maxmemory guardrail
 │   │   ├── 03_pihole.sh                    # /srv/infra/pihole + strict ${TAILSCALE_IP}:53 binding guard
 │   │   └── 04_prometheus_observability.sh  # /srv/infra/prometheus + exporters + Tailscale remote_write (60s scrape, 3d/2GB local)
 │   ├── phase4/                             # Application & AI Stack
 │   │   ├── 01_windmill.sh                  # /srv/windmill (1 worker, dual-route UI vs optional webhook, live DB role reconcile)
-│   │   ├── 02_jev_embeddings.sh            # /srv/data/jev (.env-swappable OpenAI-compatible /v1/embeddings on internal-net)
-│   │   └── 03_openbot.sh                   # /srv/openbot (single container, 4 GB RAM + 2 GB swap, import & optional GDrive bind)
+│   │   └── 02_openbot.sh                   # /srv/openbot (single container, 4 GB RAM + 2 GB swap, import & optional GDrive bind)
 │   ├── phase5/                             # Automated Encrypted Cloudflare R2 Backups
 │   │   ├── 01_restic_setup.sh              # Install restic, interactive R2 auth, init repo, deploy GFS backup/restore scripts
 │   │   └── 02_backup_timer.sh              # systemd GFS daily/weekly/monthly timers + 4 GB->3 GB monthly cap guard
@@ -62,9 +61,8 @@ Extend `/home/luc45/vps/` modularly without altering or refactoring existing Pha
 * `/srv/infra/pihole/`: Contains Pi-hole Compose blueprint, `etc-pihole/`, and `etc-dnsmasq.d/`.
 * `/srv/infra/prometheus/`: Contains Prometheus + exporters Compose blueprint, `prometheus.yml`, service `.env` (`chmod 600`), optional `remote_write_password` (`chmod 600`), and `data/` TSDB blocks (3d / 2 GB local retention, excluded from Phase 5 offsite backups).
 * `/srv/infra/backup/`: Houses `run-backup.sh`, `restore-runbook.sh`, `excludes.txt`, and runtime log `/var/log/vps-backup.log`.
-* `/srv/data/postgres/`: Contains Compose definition, service `.env` (`chmod 600`), `initdb/` (roles, databases, `pgvector` extension, and model-versioned hybrid search schema), `conf/postgresql.conf`, and `pgdata/`.
+* `/srv/data/postgres/`: Contains Compose definition, service `.env` (`chmod 600`), `initdb/` (roles, databases, and `pgvector` extension), `conf/postgresql.conf`, and `pgdata/`.
 * `/srv/data/redis/`: Contains Redis Compose definition, service `.env` (`chmod 600`), and persistent `data/` volume.
-* `/srv/data/jev/`: Contains `.env`-driven embedding engine Compose blueprint (`docker-compose.yml`, included in Phase 5 offsite backups), service `.env` (`chmod 600`), and persistent `models/` cache directory (re-downloadable weights, excluded from offsite backups).
 * `/srv/traefik/`: Houses Compose blueprint, `conf/traefik.yml`, `dynamic/middlewares.yml`, and `acme/acme.json` (`chmod 600`).
 * `/srv/windmill/`: Contains Windmill stack Compose and `worker_logs/`.
 * `/srv/openbot/`: Contains OpenBot Compose blueprint, service `.env` (`chmod 600`), and isolated ext4 loopback mount point `/srv/openbot/workspace` (default `OPENBOT_DISK_GB=auto` = remaining disk after `45 GB` Linux `/` reserve and `8 GB` `/swapfile`, ~`42–47 GB` on a 100 GB VPS; excluded from Phase 5 offsite backups).
@@ -91,14 +89,13 @@ Host Physical RAM: **8,192 MiB (8 GB)** | Host Swap: **8,192 MiB (`SWAP_MODE=ful
 | **Windmill Server** | ~130 MiB | 512 MiB | 512 MiB | 1,024 MiB | Uncapped | `traefik-net` + `internal-net` |
 | **Windmill Worker (`NUM=1`)** | ~160 MiB | 1,024 MiB | 1,024 MiB | 2,048 MiB | Uncapped | `internal-net` only |
 | **Windmill LSP (Optional)** | ~90 MiB | 384 MiB | 256 MiB | 640 MiB | Uncapped | `internal-net` only |
-| **JEV Embedding Engine** | ~380 MiB | 1,024 MiB | 512 MiB | 1,536 MiB | Uncapped | `internal-net` only |
 | **OpenBot** | ~250 MiB | 4,096 MiB | 2,048 MiB | 6,144 MiB | Uncapped | `internal-net` (+ optional edge) |
-| **TOTALS** | **~2,050 MiB** | **9,534 MiB (Overcommit)** | **5,888 MiB** | **15,422 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
+| **TOTALS** | **~1,670 MiB** | **8,510 MiB (Overcommit)** | **5,376 MiB** | **13,886 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
 
 #### Budget Analysis
-* **Steady-State Footprint (~2.0 GB / 8.0 GB):** Leaves ~6.0 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
+* **Steady-State Footprint (~1.67 GB / 8.0 GB):** Leaves ~6.3 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
 * **Split-Retention Observability:** Grafana is **not** deployed on the VPS. Prometheus runs lean with `3d` / `2GB` WAL-compressed local TSDB retention and a `60s` scrape interval, pushing samples via `remote_write` over the private Tailscale mesh (`100.64.0.0/10` / MagicDNS) to a local PC receiver (Prometheus `--web.enable-remote-write-receiver` or VictoriaMetrics) where Grafana provides long-term (`30d–180d+`) retention.
-* **Spike Safety & Zero Virtual-Memory Overcommit:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)** — exceeding the theoretical simultaneous peak of all containers (`15,422 MiB` / `15.06 GiB`) plus Host OS (`~450 MiB` → `~15.50 GiB` total). The single OpenBot container is capped at `4,096 MiB` (4 GB) physical RAM with an explicit `2,048 MiB` (2 GB) swap cushion (`memswap_limit: 6,144 MiB`), isolating transient compute spikes from the kernel Out-Of-Memory (OOM) killer while `vm.swappiness=10` keeps normal steady-state workloads in RAM.
+* **Spike Safety & Zero Virtual-Memory Overcommit:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)** — exceeding the theoretical simultaneous peak of all containers (`13,886 MiB` / `13.56 GiB`) plus Host OS (`~450 MiB` → `~14.00 GiB` total). The single OpenBot container is capped at `4,096 MiB` (4 GB) physical RAM with an explicit `2,048 MiB` (2 GB) swap cushion (`memswap_limit: 6,144 MiB`), isolating transient compute spikes from the kernel Out-Of-Memory (OOM) killer while `vm.swappiness=10` keeps normal steady-state workloads in RAM.
 
 ### 2.2 Complete `.env.example`
 
@@ -127,7 +124,7 @@ VPS_HOSTNAME=                           # Optional RFC 1123 hostname (e.g. vps-d
 SWAP_MODE=ask                           # full | half | quarter | skip | ask (recommended: full=8G on 8G VPS)
 SWAPPINESS=10
 
-LINUX_RESERVE_GB=45                     # Minimum free/usable GB reserved on / for Linux, Docker, Postgres, JEV, Prometheus
+LINUX_RESERVE_GB=45                     # Minimum free/usable GB reserved on / for Linux, Docker, Postgres, Prometheus
 OPENBOT_DISK_GB=auto                    # auto (remainder after 45G Linux + 8G swap, ~42-47G on 100G VPS) or explicit integer GB
 
 SSH_PORT=22
@@ -239,7 +236,7 @@ REDIS_EXPORTER_IMAGE=oliver006/redis_exporter:v1.67.0-alpine
 REDIS_EXPORTER_MEM_LIMIT=64m
 REDIS_EXPORTER_SWAP_ADD=64m
 
-# Phase 4: Windmill, JEV Local Embeddings, OpenBot
+# Phase 4: Windmill, OpenBot
 ENABLE_WINDMILL=ask                     # yes | no | ask
 WINDMILL_IMAGE=ghcr.io/windmill-labs/windmill:main
 WINDMILL_DOMAIN=windmill.example.com
@@ -252,15 +249,6 @@ WINDMILL_ENABLE_LSP=true
 WINDMILL_LSP_MEM_LIMIT=384m
 WINDMILL_LSP_SWAP_ADD=256m
 WINDMILL_PUBLIC_WEBHOOKS=false          # true = expose /api/w/*/jobs/run/* publicly without tailscale-only
-
-ENABLE_JEV=ask                          # yes | no | ask
-JEV_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
-JEV_MODEL_ID=jinaai/jina-embeddings-v2-base-code
-JEV_EMBEDDING_DIM=768                   # Swappable vector dim (e.g. 768 or MRL-sliced 512/256; tagged per row in pgvector)
-JEV_PORT=8080                           # Internal OpenAI-compatible /v1/embeddings HTTP port
-JEV_THREADS=2                           # CPU thread cap (OMP_NUM_THREADS) tuned for shared 8 GB VPS
-JEV_MEM_LIMIT=1024m
-JEV_SWAP_ADD=512m
 
 ENABLE_OPENBOT=ask                      # yes | no | ask
 OPENBOT_IMAGE=ghcr.io/nightly-labs/openbot:latest
@@ -415,7 +403,7 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 
 * **Swap (`05_swap.sh`, `SWAP_MODE`):** Supports `full` (`1× RAM` = `8,192 MiB` / `8 GB` on an 8 GB VPS, **recommended default**), `half` (`4 GB`), `quarter` (`2 GB`), `skip`, or `ask`. Configures `/swapfile` (`chmod 600`, persistent `/etc/fstab`) and `vm.swappiness=10`.
 * **100 GB Disk Budget (`06_disk_layout.sh`, `LINUX_RESERVE_GB` & `OPENBOT_DISK_GB`):**
-  * **Linux `/` Reserve (`LINUX_RESERVE_GB=45`):** Reserves `45 GB` on `/` for Debian 13, Docker images/layers, PostgreSQL + `pgvector`, Redis, JEV model cache, Prometheus TSDB (`2 GB`), and `/tmp` backup staging.
+  * **Linux `/` Reserve (`LINUX_RESERVE_GB=45`):** Reserves `45 GB` on `/` for Debian 13, Docker images/layers, PostgreSQL + `pgvector`, Redis, Prometheus TSDB (`2 GB`), and `/tmp` backup staging.
   * **Host Swap (`/swapfile`):** `8 GB` allocated in `05_swap.sh` prior to disk layout.
   * **OpenBot Isolated Loop Image (`OPENBOT_DISK_GB=auto`):** When set to `auto` (default), dynamically allocates the remaining space on `/` after `LINUX_RESERVE_GB` (and the already-allocated `8 GB` `/swapfile`) — yielding `~47 GB` on a 100 GB volume (`~40–42 GB` on a ~93–95 GiB formatted VPS) — into `/var/lib/openbot-images/openbot.img` (`ext4`, mounted at `/srv/openbot/workspace`). Setting an explicit integer (e.g., `OPENBOT_DISK_GB=40`) overrides auto-calculation. If remaining free space is below `LINUX_RESERVE_GB`, aborts safely rather than starving `/`.
 
@@ -472,7 +460,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **1\. `01_postgres_pgvector.sh` (`/srv/data/postgres`)**
 
-* **100% `.env`-Driven & Network-Isolated:** Image (`POSTGRES_IMAGE`), memory/swap limits (`POSTGRES_MEM_LIMIT`, `POSTGRES_SWAP_ADD` via `calc_memswap_limit`, `cpus` unset), PostgreSQL tuning parameters, and default embedding metadata (`JEV_MODEL_ID`, `JEV_EMBEDDING_DIM`) come exclusively from `/srv/infra/.env` -> `/srv/data/postgres/.env` (`chmod 600`). Bound strictly to `internal-net` with **zero `ports:`** bindings and **zero Traefik labels**.  
+* **100% `.env`-Driven & Network-Isolated:** Image (`POSTGRES_IMAGE`), memory/swap limits (`POSTGRES_MEM_LIMIT`, `POSTGRES_SWAP_ADD` via `calc_memswap_limit`, `cpus` unset), and PostgreSQL tuning parameters come exclusively from `/srv/infra/.env` -> `/srv/data/postgres/.env` (`chmod 600`). Bound strictly to `internal-net` with **zero `ports:`** bindings and **zero Traefik labels**.  
 * **Automated Storage:** Persists `/srv/data/postgres/pgdata`.  
 * **Tuned Configuration (`/srv/data/postgres/conf/postgresql.conf`):** Optimized for 8 GB shared architecture:  
   * `shared_buffers = 192MB` (`${POSTGRES_SHARED_BUFFERS}`)  
@@ -485,44 +473,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
   * Provisions `WINDMILL_DB_NAME` owned by `WINDMILL_DB_USER`, plus Windmill internal roles (`windmill_user`, `windmill_admin WITH BYPASSRLS`) and schema/default privileges required by Windmill SQLx migrations & RLS.  
   * Provisions `APP_DB_NAME` (`openbot_memory`) owned by `APP_DB_USER` (`openbot_app`).  
   * Provisions read-only monitoring role `POSTGRES_EXPORTER_USER` (`GRANT pg_monitor TO ${POSTGRES_EXPORTER_USER};`).  
-  * Uses `CREATE ROLE` / `ALTER ROLE ... LOGIN PASSWORD` (SQL-escaped) and re-applies live against a running `postgres` container (mirrored by consumer reconciliation in `01_windmill.sh`, `03_openbot.sh`, and `04_prometheus_observability.sh`) so credentials stay synchronized.  
-  * Executes `CREATE EXTENSION IF NOT EXISTS vector;` across both application databases (`pgcrypto`, `uuid-ossp`, `pg_trgm` also enabled on `${WINDMILL_DB_NAME}`).  
-* **Model-Versioned `pgvector` & Hybrid Search Schema Readiness (`initdb/02-jev-hybrid-schema.sh` + live idempotent apply):**  
-  * **Zero Silent Vector-Space Mixing:** Creates foundation table `jev_memory_chunks` in `${APP_DB_NAME}` (owned by `${APP_DB_USER}`) using an untyped `embedding vector` column paired with mandatory `model_id TEXT NOT NULL`, `embedding_dim INTEGER NOT NULL`, and `CHECK (embedding IS NULL OR vector_dims(embedding) = embedding_dim)`.  
-  * **Swappable Partial HNSW Index:** Builds a partial functional HNSW cosine index scoped to the active `.env` model and dimension (`USING hnsw ((embedding::vector(${JEV_EMBEDDING_DIM})) vector_cosine_ops) WHERE model_id = '${JEV_MODEL_ID}' AND embedding_dim = ${JEV_EMBEDDING_DIM}`). When `JEV_MODEL_ID` or `JEV_EMBEDDING_DIM` is changed in `/srv/infra/.env` and `--only postgres` is re-run, a new partial HNSW index is created idempotently for the new `(model_id, embedding_dim)` pair while existing rows remain intact for background incremental re-indexing via Windmill (`WHERE model_id <> $active_model OR embedding_dim <> $active_dim`).  
-  * **Hybrid Vector + Lexical (`tsvector`/GIN) + Metadata Filtering Pattern:** Pairs dense cosine similarity with a stored generated `content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED` column (`GIN` indexed) and structured metadata filters (`source`, `project_slug`, `agent_id`, `created_at`, `metadata JSONB` with `jsonb_path_ops` `GIN` index) combined via Reciprocal Rank Fusion (RRF):
-    ```sql
-    -- Reference Hybrid RRF Query (Dense pgvector + Lexical FTS + Metadata Filter)
-    WITH dense AS (
-      SELECT id, row_number() OVER (
-        ORDER BY (embedding::vector(:jev_dim)) <=> (:query_vec)::vector(:jev_dim)
-      ) AS r_dense
-      FROM jev_memory_chunks
-      WHERE model_id = :jev_model_id
-        AND embedding_dim = :jev_dim
-        AND (:project_slug IS NULL OR project_slug = :project_slug)
-      ORDER BY (embedding::vector(:jev_dim)) <=> (:query_vec)::vector(:jev_dim)
-      LIMIT 40
-    ),
-    lexical AS (
-      SELECT id, row_number() OVER (
-        ORDER BY ts_rank_cd(content_tsv, websearch_to_tsquery('simple', :query_text)) DESC
-      ) AS r_lex
-      FROM jev_memory_chunks
-      WHERE content_tsv @@ websearch_to_tsquery('simple', :query_text)
-        AND (:project_slug IS NULL OR project_slug = :project_slug)
-      ORDER BY ts_rank_cd(content_tsv, websearch_to_tsquery('simple', :query_text)) DESC
-      LIMIT 40
-    )
-    SELECT c.*,
-           coalesce(1.0 / (60 + d.r_dense), 0.0) + coalesce(1.0 / (60 + l.r_lex), 0.0) AS rrf_score
-    FROM dense d
-    FULL OUTER JOIN lexical l USING (id)
-    JOIN jev_memory_chunks c USING (id)
-    ORDER BY rrf_score DESC
-    LIMIT 10;
-    ```
-  * **Future Footprint Optimizations (MRL & Quantization):** On the 8 GB RAM / 100 GB disk VPS, index memory and disk footprint can be reduced without schema redesign by: (1) **Matryoshka Representation Learning (MRL)** truncation — setting `JEV_EMBEDDING_DIM` to a smaller prefix slice (e.g., `512` or `256`) supported by MRL-trained models, and/or (2) **`pgvector` Quantization** — indexing with scalar `halfvec` (`float16`, 50% RAM reduction) or `int8`/binary quantization (`bit` + Hamming re-rank) when corpus scale warrants it.
+  * Uses `CREATE ROLE` / `ALTER ROLE ... LOGIN PASSWORD` (SQL-escaped) and re-applies live against a running `postgres` container (mirrored by consumer reconciliation in `01_windmill.sh`, `02_openbot.sh`, and `04_prometheus_observability.sh`) so credentials stay synchronized.  
+  * Executes `CREATE EXTENSION IF NOT EXISTS vector;` across both application databases (`pgcrypto`, `uuid-ossp`, `pg_trgm` also enabled on `${WINDMILL_DB_NAME}`).
 
 ### **2\. `02_redis.sh` (`/srv/data/redis`)**
 
@@ -559,24 +511,14 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 * Internal Database Routing & Live Reconcile: Connects directly via internal Docker network (`postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable`) and reconciles `WINDMILL_DB_USER`, `windmill_user`, `windmill_admin` (`BYPASSRLS`), database ownership, and extensions on the running `postgres` container before `compose up`.  
 * Ingress Control: Traefik routes administrative UI to `${WINDMILL_DOMAIN}` governed by `tailscale-only@file`. If `WINDMILL_PUBLIC_WEBHOOKS=true`, generates isolated route for `/api/w/*/jobs/run/*` bypassing IP restriction for webhook consumers while leaving UI secured.
 
-### **2\. `02_jev_embeddings.sh` (`/srv/data/jev`)**
-
-* **Durable Architectural Pattern, Swappable Runtime/Model:** Treats local CPU embedding inference feeding `PostgreSQL` + `pgvector` over `internal-net` (for Windmill background indexing, semantic deduplication/clustering, and OpenBot long-term memory) as a stable service contract while keeping the container image (default `ghcr.io/huggingface/text-embeddings-inference:cpu-1.9`, with automatic migration from legacy `:cpu-1.5`/`:cpu-1.6`), model ID, vector dimension, port, thread cap, and memory limits **100% `.env`-driven** (zero hardcoded model names, dimensions, or resource limits in Bash scripts or `docker-compose.yml`).  
-* **OpenAI-Compatible Internal Contract & Health:** Binds `HOSTNAME: 0.0.0.0`, exposes `POST http://jev_embeddings:${JEV_PORT}/v1/embeddings` on `internal-net` (default `JEV_PORT=8080`), configures a `/health` container healthcheck, and detects crash-loops in `jev_check()`. Consumers (`openbot` and Windmill jobs) read `JEV_MODEL_ID`, `JEV_EMBEDDING_DIM`, and `JEV_PORT` from `.env` so model upgrades require only `.env` updates and incremental re-indexing.  
-* **Strict Security & 8 GB RAM Discipline:**  
-  * Zero `ports:` bindings and zero Traefik labels (`internal-net` only).  
-  * Explicit `mem_limit` (`JEV_MEM_LIMIT`, default `1024m`) and `memswap_limit` (`calc_memswap_limit "$JEV_MEM_LIMIT" "$JEV_SWAP_ADD"`, default `1536m`), with **`cpus` unset** (no service defines a `cpus` cap unless `OPENBOT_CPUS` is explicitly set).  
-  * CPU thread contention controlled via `OMP_NUM_THREADS=${JEV_THREADS}` (default `2`).  
-  * Persistent weights cache mounted at `/srv/data/jev/models:/data` for clean, idempotent model swaps (excluded from Phase 5 R2 backups while `/srv/data/jev/docker-compose.yml` is included).
-
-### **3\. `03_openbot.sh` (`/srv/openbot`)**
+### **2\. `02_openbot.sh` (`/srv/openbot`)**
 
 * Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`.  
 * Mounts `/srv/openbot/workspace/data:/data` (owned by `UID:GID 1000:1000` for the non-root container) and `/srv/openbot/workspace:/workspace`, so all OpenBot data and workspaces sit inside the dedicated Phase 1 `openbot.img` loop disk under a single hard disk ceiling. When Phase 6 Google Drive mount is active and `GDRIVE_BIND_OPENBOT=true`, also binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave`.  
 * Server Import (`ENABLE_OPENBOT_IMPORT`, `OPENBOT_IMPORT_SOURCE`): Optionally stages and imports an existing OpenBot server archive/folder (local path, HTTP(S) URL, or `curl` command) into the container after startup.  
 * Resource Governance:  
   * **`openbot`:** Single container capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
-* Inter-service Integration & Live DB Reconcile: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`), Redis (`/1`), and the `.env`-configured JEV endpoint (`http://jev_embeddings:${JEV_PORT}/v1/embeddings` with `EMBEDDINGS_MODEL=${JEV_MODEL_ID}` and `EMBEDDINGS_DIM=${JEV_EMBEDDING_DIM}`). Reconciles `APP_DB_USER`, password, `APP_DB_NAME` ownership, and `vector` extension on the running `postgres` container before `compose up`.  
+* Inter-service Integration & Live DB Reconcile: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`) and Redis (`/1`). Reconciles `APP_DB_USER`, password, `APP_DB_NAME` ownership, and `vector` extension on the running `postgres` container before `compose up`.  
 * Post-start Authentication: Offers to run `docker exec -it openbot openbot login` interactively (or prints the command in non-interactive runs).
 
 ## **Phase 6: Optional Interactive Agents CLI & Google Drive Mount (`phases/phase6/`)**
@@ -631,8 +573,6 @@ services:
       APP_DB_PASSWORD: ${APP_DB_PASSWORD}
       POSTGRES_EXPORTER_USER: ${POSTGRES_EXPORTER_USER}
       POSTGRES_EXPORTER_PASSWORD: ${POSTGRES_EXPORTER_PASSWORD}
-      JEV_MODEL_ID: ${JEV_MODEL_ID}
-      JEV_EMBEDDING_DIM: ${JEV_EMBEDDING_DIM}
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     volumes:
       - ./pgdata:/var/lib/postgresql/data
@@ -794,41 +734,7 @@ networks:
     name: ${INTERNAL_NET_NAME}
 ```
 
-## **5.5 JEV Local Embeddings (`/srv/data/jev/docker-compose.yml`)**
-
-```yaml
-services:
-  jev_embeddings:
-    image: ${JEV_IMAGE}
-    container_name: jev_embeddings
-    restart: unless-stopped
-    environment:
-      TZ: ${VPS_TIMEZONE}
-      HOSTNAME: 0.0.0.0
-      MODEL_ID: ${JEV_MODEL_ID}
-      EMBEDDING_DIM: ${JEV_EMBEDDING_DIM}
-      PORT: "${JEV_PORT}"
-      OMP_NUM_THREADS: ${JEV_THREADS}
-    volumes:
-      - ./models:/data
-    networks:
-      - internal-net
-    mem_limit: ${JEV_MEM_LIMIT}
-    memswap_limit: ${JEV_MEMSWAP_LIMIT}
-    healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${JEV_PORT}/health >/dev/null || wget -qO- http://127.0.0.1:${JEV_PORT}/health >/dev/null"]
-      interval: 30s
-      timeout: 5s
-      retries: 5
-      start_period: 60s
-
-networks:
-  internal-net:
-    external: true
-    name: ${INTERNAL_NET_NAME}
-```
-
-## **5.6 OpenBot (`/srv/openbot/docker-compose.yml`)**
+## **5.5 OpenBot (`/srv/openbot/docker-compose.yml`)**
 
 ```yaml
 services:
@@ -845,9 +751,6 @@ services:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${APP_DB_USER}:${APP_DB_PASSWORD}@postgres:5432/${APP_DB_NAME}?sslmode=disable
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
-      EMBEDDINGS_URL: http://jev_embeddings:${JEV_PORT}/v1/embeddings
-      EMBEDDINGS_MODEL: ${JEV_MODEL_ID}
-      EMBEDDINGS_DIM: ${JEV_EMBEDDING_DIM}
       GIT_AUTHOR_NAME: ${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: ${OPENBOT_GIT_EMAIL}
     volumes:
@@ -866,7 +769,7 @@ networks:
     name: ${INTERNAL_NET_NAME}
 ```
 
-## **5.7 Prometheus \+ Exporters (`/srv/infra/prometheus/docker-compose.yml` & `prometheus.yml`)**
+## **5.6 Prometheus \+ Exporters (`/srv/infra/prometheus/docker-compose.yml` & `prometheus.yml`)**
 
 ```yaml
 services:
@@ -991,8 +894,8 @@ docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER}" --clean --if-exists >
 ```
 
 5. Executes encrypted, deduplicated restic backup tagged by GFS tier (`daily`, `weekly`, `monthly`) targeting state files:  
-   * Included: `/tmp/vps-backup-staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/srv/data/jev/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
-   * Explicitly Excluded: `/srv/openbot` (ephemeral workspace code), `/srv/data/jev/models` (re-downloadable weights), `/srv/data/redis` (ephemeral caching), `/srv/infra/prometheus/data` (short-retention TSDB blocks), and `/var/lib/docker`.  
+   * Included: `/tmp/vps-backup-staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
+   * Explicitly Excluded: `/srv/openbot` (ephemeral workspace code), `/srv/data/redis` (ephemeral caching), `/srv/infra/prometheus/data` (short-retention TSDB blocks), and `/var/lib/docker`.  
 6. Enforces GFS tier retention: keeps `BACKUP_KEEP_DAILY=6` daily snapshots and `BACKUP_KEEP_WEEKLY=3` weekly snapshots (promoting to weekly on `Fri 23:00` and monthly on `1st 01:00`).  
 7. Quota Cap Guard (`4 GiB → 3 GiB`): Queries current repository size via `restic stats --mode raw-data --json`. If repository size exceeds `R2_MAX_GB` (`4 GiB`), prunes oldest **monthly** snapshots one-by-one until size drops below `R2_PRUNE_TARGET_GB` (`3 GiB`) while preserving all daily and weekly snapshots, logging warnings/critical alerts to `/var/log/vps-backup.log`.
 
@@ -1026,10 +929,9 @@ install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.js
 cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
 cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
 cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
-mkdir -p /srv/infra/prometheus/data /srv/data/jev/models
+mkdir -p /srv/infra/prometheus/data
 cp -a /tmp/restore/srv/infra/prometheus/prometheus.yml /srv/infra/prometheus/prometheus.yml
 cp -a /tmp/restore/srv/infra/prometheus/docker-compose.yml /srv/infra/prometheus/docker-compose.yml
-cp -a /tmp/restore/srv/data/jev/docker-compose.yml /srv/data/jev/docker-compose.yml
 
 # 4. Bring up core data layer & ingest database dump
 docker compose -f /srv/data/postgres/docker-compose.yml up -d
@@ -1043,7 +945,6 @@ docker compose -f /srv/infra/pihole/docker-compose.yml up -d --force-recreate
 docker compose -f /srv/infra/prometheus/docker-compose.yml up -d
 docker compose -f /srv/data/redis/docker-compose.yml up -d
 docker compose -f /srv/windmill/docker-compose.yml up -d
-docker compose -f /srv/data/jev/docker-compose.yml up -d
 docker compose -f /srv/openbot/docker-compose.yml up -d
 
 # 6. Cleanup
@@ -1077,8 +978,8 @@ The automated containerized verification script executes inside a standard `debi
 
 ## **7.4 Compose Topology & Resource Limit Verification**
 
-* **Test Case 4.1 (Compose Syntax & Schema):** Executes `docker compose config` across all modules (`/srv/data/postgres`, `/srv/data/redis`, `/srv/infra/pihole`, `/srv/windmill`, `/srv/data/jev`, `/srv/openbot`). Asserts zero YAML schema errors.  
-* **Test Case 4.2 (Zero Public DB/JEV Exposure & No CPU Caps):** Parses compiled configuration for `postgres`, `redis`, and `jev_embeddings`. Asserts `ports:` definitions and Traefik labels do not exist, and confirms `cpus:` is unset on `postgres` and `jev_embeddings`.  
+* **Test Case 4.1 (Compose Syntax & Schema):** Executes `docker compose config` across all modules (`/srv/data/postgres`, `/srv/data/redis`, `/srv/infra/pihole`, `/srv/windmill`, `/srv/openbot`). Asserts zero YAML schema errors.  
+* **Test Case 4.2 (Zero Public DB Exposure & No CPU Caps):** Parses compiled configuration for `postgres` and `redis`. Asserts `ports:` definitions and Traefik labels do not exist, and confirms `cpus:` is unset on `postgres`.  
 * **Test Case 4.3 (Strict Pi-hole Binding):** Tests binding resolution with mock `TAILSCALE_IP=100.80.90.100`. Asserts port maps strictly to `100.80.90.100:53:53`. Runs secondary test with unset `TAILSCALE_IP` and verifies deployment aborts rather than binding `0.0.0.0:53`.  
 * **Test Case 4.4 (Memory & Swap Ceiling Math):** Evaluates all compiled containers. Confirms exact formula equivalence: `memswap_limit == mem_limit + SWAP_ADD` across every service definition.  
 * **Test Case 4.5 (OpenBot Resource Caps):** Asserts that `openbot` enforces `mem_limit: 4g` (`4096 MiB`), `memswap_limit: 6g` (`6144 MiB`), and has no CPU limit assigned by default.  
@@ -1086,15 +987,14 @@ The automated containerized verification script executes inside a standard `debi
 * **Test Case 4.7 (Prometheus + Exporters Topology & Constraints):** Verifies `/srv/infra/prometheus/{docker-compose.yml,prometheus.yml,.env}` schema, `60s` scrape interval, `3d`/`2GB`/`--storage.tsdb.wal-compression` retention flags, `--housekeeping_interval=60s` on `cadvisor`, read-only `pg_monitor` role in `postgres/initdb/01-init-databases.sh`, zero `ports:` on exporters, no `cpus:` limits on Prometheus/exporters, and `memswap_limit == mem_limit + SWAP_ADD` across all 5 containers.
 * **Test Case 4.8 (Strict Tailscale 9090 Binding Guard):** With `PROMETHEUS_BIND_TAILSCALE_PORT=true`, verifies deployment aborts non-zero if `TAILSCALE_IP` is unset/invalid and binds strictly to `${TAILSCALE_IP}:9090:9090` when valid.
 * **Test Case 4.9 (`remote_write` Missing `.env` Prompt Fallback):** Validates that `--non-interactive` with `PROMETHEUS_REMOTE_WRITE_ENABLED=yes` and empty `PROMETHEUS_REMOTE_WRITE_URL` safely skips `remote_write`; `--force-interactive` prompts for the local PC URL, persists it to `/srv/infra/.env` (`chmod 600`), and writes `remote_write:` to `prometheus.yml`; pre-configured Basic Auth writes a `chmod 600` `remote_write_password` file.
-* **Test Case 4.10 (JEV `.env` Swappability, Legacy Migration & Model-Versioned `pgvector` Hybrid Schema):** Overrides `JEV_IMAGE`, `JEV_MODEL_ID`, `JEV_EMBEDDING_DIM` (e.g., `512`), `JEV_PORT`, `JEV_THREADS`, `JEV_MEM_LIMIT`, and `JEV_SWAP_ADD` via `.env`; verifies automatic migration from legacy `:cpu-1.5` to `:cpu-1.9`, zero hardcoded model/dimension/port/limit literals in `02_jev_embeddings.sh` or `/srv/data/jev/docker-compose.yml`, OpenBot/Postgres receiving overridden `JEV_*` settings, and `jev_memory_chunks` with `model_id` + `embedding_dim` check constraints, partial HNSW cosine index, and `tsvector` `GIN` hybrid search index.
-* **Test Case 4.11 (DNS Auto-Sync & OpenBot Import):** Verifies Hostinger & Cloudflare Tailscale DNS A-record upsert (`04_dns_records.sh`) with idempotent `.dns-records-synced` skips, and OpenBot server import staging (`03_openbot.sh`, path/URL/curl).
+* **Test Case 4.10 (DNS Auto-Sync & OpenBot Import):** Verifies Hostinger & Cloudflare Tailscale DNS A-record upsert (`04_dns_records.sh`) with idempotent `.dns-records-synced` skips, and OpenBot server import staging (`02_openbot.sh`, path/URL/curl).
 
 ## **7.5 Phase 5 Backup, GFS Timers & Free-Tier Cap Verification**
 
 * **Test Case 5.1 (Mock Snapshot Execution & Interactive R2 Auth):** Mounts mock S3 storage endpoint; validates interactive R2 credential prompting & persistence (`chmod 600`), GFS `vps-backup-{daily,weekly,monthly}.{service,timer}` deployment, and `run-backup.sh` generating and encrypting `pg_dumpall.sql`.  
-* **Test Case 5.2 (Exclusion Policy):** Confirms `/srv/openbot`, `/srv/data/jev/models`, `/srv/data/redis`, and `/srv/infra/prometheus/data` are omitted from the snapshot index.  
+* **Test Case 5.2 (Exclusion Policy):** Confirms `/srv/openbot`, `/srv/data/redis`, and `/srv/infra/prometheus/data` are omitted from the snapshot index.  
 * **Test Case 5.3 (4 GiB → 3 GiB Monthly Cap Guard):** Feeds a mock `restic stats` response exceeding `R2_MAX_GB=4` GiB. Asserts that `run-backup.sh` prunes oldest monthly snapshots down to `R2_PRUNE_TARGET_GB=3` GiB while preserving daily/weekly snapshots and logging alerts.
-* **Test Case 5.4 (Prometheus & JEV Config Backup Inclusion):** Confirms `/srv/infra/.env`, `/srv/data/jev/docker-compose.yml`, `/srv/infra/prometheus/prometheus.yml`, and `/srv/infra/prometheus/docker-compose.yml` are included in the snapshot index while `/srv/data/jev/models` weights and `/srv/infra/prometheus/data` TSDB blocks are excluded.
+* **Test Case 5.4 (Prometheus Config Backup Inclusion):** Confirms `/srv/infra/.env`, `/srv/infra/prometheus/prometheus.yml`, and `/srv/infra/prometheus/docker-compose.yml` are included in the snapshot index while `/srv/infra/prometheus/data` TSDB blocks are excluded.
 
 ## **7.6 Phase 6 Agents CLI, Google Drive Mount & Reconfiguration Verification**
 

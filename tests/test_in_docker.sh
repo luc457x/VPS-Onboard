@@ -1143,7 +1143,6 @@ PROMETHEUS_REMOTE_WRITE_ENABLED=no \
 PROMETHEUS_BIND_TAILSCALE_PORT=false \
 ENABLE_WINDMILL=yes \
 WINDMILL_PUBLIC_WEBHOOKS=true \
-ENABLE_JEV=yes \
 ENABLE_OPENBOT=yes \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 3,4 --non-interactive >/tmp/out_h_p34.log 2>&1
@@ -1160,7 +1159,6 @@ stacks = [
     f"{srv}/infra/pihole",
     f"{srv}/infra/prometheus",
     f"{srv}/windmill",
-    f"{srv}/data/jev",
     f"{srv}/openbot",
 ]
 
@@ -1206,17 +1204,15 @@ for sdir in stacks:
     env = {**master_env, **load_env(efile)}
     compiled[sdir] = subst(raw, env)
 
-# 4.2 Zero public DB/JEV ports, zero Traefik labels, and no CPU caps on postgres & jev_embeddings
+# 4.2 Zero public DB ports, zero Traefik labels, and no CPU caps on postgres
 for sdir, svc in [
     (f"{srv}/data/postgres", "postgres"),
     (f"{srv}/data/redis", "redis"),
-    (f"{srv}/data/jev", "jev_embeddings"),
 ]:
     sdef = compiled[sdir]["services"][svc]
     assert "ports" not in sdef, f"{svc} must not define ports"
     assert "labels" not in sdef, f"{svc} must not define Traefik labels"
 assert "cpus" not in compiled[f"{srv}/data/postgres"]["services"]["postgres"], "postgres must not define cpus cap"
-assert "cpus" not in compiled[f"{srv}/data/jev"]["services"]["jev_embeddings"], "jev_embeddings must not define cpus cap"
 
 # 4.3 Strict Pi-hole binding
 pi_ports = compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["ports"]
@@ -1235,7 +1231,6 @@ expected_swap = {
     "windmill_server": master_env.get("WINDMILL_SERVER_SWAP_ADD", "512m"),
     "windmill_worker": master_env.get("WINDMILL_WORKER_SWAP_ADD", "1024m"),
     "windmill_lsp": master_env.get("WINDMILL_LSP_SWAP_ADD", "256m"),
-    "jev_embeddings": master_env.get("JEV_SWAP_ADD", "512m"),
     "openbot": master_env.get("OPENBOT_SWAP_ADD", "2g"),
 }
 for sdir, doc in compiled.items():
@@ -1245,7 +1240,7 @@ for sdir, doc in compiled.items():
         add = to_mib(expected_swap[sname])
         assert memswap == mem + add, f"{sname}: {memswap} != {mem} + {add}"
 
-# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU), security_opt/seccomp, shm_size, stop_grace_period & JEV env wiring
+# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU), security_opt/seccomp, shm_size, stop_grace_period
 openbot_doc = compiled[f"{srv}/openbot"]
 openbot_svcs = openbot_doc["services"]
 assert set(openbot_svcs.keys()) == {"openbot"}, f"Expected single openbot service, got {set(openbot_svcs.keys())}"
@@ -1269,14 +1264,9 @@ assert os.path.isdir(f"{srv}/openbot/workspace/data"), "Missing /srv/openbot/wor
 st = os.stat(f"{srv}/openbot/workspace/data")
 assert (st.st_uid, st.st_gid) == (1000, 1000), f"Expected 1000:1000 on workspace/data, got {st.st_uid}:{st.st_gid}"
 ob_env = ob_svc["environment"]
-assert ob_env["EMBEDDINGS_URL"] == "http://jev_embeddings:8080/v1/embeddings"
-assert ob_env["EMBEDDINGS_MODEL"] == "jinaai/jina-embeddings-v2-base-code"
-assert str(ob_env["EMBEDDINGS_DIM"]) == "768"
-
-jev_env = compiled[f"{srv}/data/jev"]["services"]["jev_embeddings"]["environment"]
-assert str(jev_env["EMBEDDING_DIM"]) == "768"
-assert str(jev_env["PORT"]) == "8080"
-assert str(jev_env["OMP_NUM_THREADS"]) == "2"
+assert "EMBEDDINGS_URL" not in ob_env
+assert "EMBEDDINGS_MODEL" not in ob_env
+assert "EMBEDDINGS_DIM" not in ob_env
 
 # 4.6 Traefik middleware isolation
 pi_labels = "\n".join(compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["labels"])
@@ -1322,25 +1312,11 @@ wm_svcs = compiled[f"{srv}/windmill"]["services"]
 assert wm_svcs["windmill_server"]["environment"]["BASE_URL"].startswith("https://")
 assert "/api/version" in " ".join(wm_svcs["windmill_server"]["healthcheck"]["test"])
 assert wm_svcs["windmill_worker"]["depends_on"]["windmill_server"]["condition"] == "service_healthy"
-hybrid_path = f"{srv}/data/postgres/initdb/02-jev-hybrid-schema.sh"
-assert os.path.isfile(hybrid_path) and os.access(hybrid_path, os.X_OK), "02-jev-hybrid-schema.sh must exist and be executable"
-with open(hybrid_path, "r", encoding="utf-8") as f:
-    hybrid_sql = f.read()
-for token in [
-    "jev_memory_chunks",
-    "model_id TEXT NOT NULL",
-    "embedding_dim INTEGER NOT NULL",
-    "vector_dims(embedding) = embedding_dim",
-    "USING hnsw",
-    "to_tsvector",
-    "USING gin (content_tsv)",
-    "jsonb_path_ops",
-]:
-    assert token in hybrid_sql, f"Missing hybrid schema token: {token}"
+assert not os.path.exists(f"{srv}/data/postgres/initdb/02-jev-hybrid-schema.sh"), "02-jev-hybrid-schema.sh must not exist"
+assert "JEV_MODEL_ID" not in compiled[f"{srv}/data/postgres"]["services"]["postgres"]["environment"]
 PY
 
 assert_ok "01-init-databases.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/01-init-databases.sh
-assert_ok "02-jev-hybrid-schema.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/02-jev-hybrid-schema.sh
 
 # Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to ghcr.io/nightly-labs/openbot:latest
 rm -rf /tmp/test_openbot_migrate
@@ -1358,103 +1334,6 @@ OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
 assert_ok "Legacy OPENBOT_IMAGE=openbot:latest migration exits 0" test "$?" -eq 0
 assert_grep "Legacy migration updates master .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/infra/.env
 assert_grep "Legacy migration updates service .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/openbot/.env
-
-# Test Case 4.10: JEV .env swappability (zero hardcoded literals + custom overrides propagated)
-rm -rf /tmp/test_jev_swap
-SRV_ROOT=/tmp/test_jev_swap \
-ENV_FILE=/tmp/test_jev_swap/infra/.env \
-ENABLE_POSTGRES=yes \
-ENABLE_JEV=yes \
-ENABLE_OPENBOT=yes \
-OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
-JEV_IMAGE=ghcr.io/example/custom-embeddings:cpu-v2 \
-JEV_MODEL_ID=BAAI/bge-m3 \
-JEV_EMBEDDING_DIM=512 \
-JEV_PORT=9080 \
-JEV_THREADS=4 \
-JEV_MEM_LIMIT=768m \
-JEV_SWAP_ADD=256m \
-  /work/vps/install.sh --phase 3,4 --only postgres,jev,openbot --non-interactive >/tmp/out_h_jev_swap.log 2>&1
-assert_ok "JEV swappable override run exits 0" test "$?" -eq 0
-
-assert_ok "Test Case 4.10: JEV .env swappability & zero hardcoded literals pass" python3 - <<'PY'
-import os, re, yaml
-
-# 1. Verify zero hardcoded model/image/dim/port/limit literals in 02_jev_embeddings.sh and raw docker-compose.yml
-for path in [
-    "/work/vps/phases/phase4/02_jev_embeddings.sh",
-    "/tmp/test_jev_swap/data/jev/docker-compose.yml",
-]:
-    with open(path, "r", encoding="utf-8") as f:
-        src = f.read()
-    for forbidden in ["jina-embeddings", "text-embeddings-inference", "768", "8080", "1024m", "512m"]:
-        assert forbidden not in src, f"Hardcoded literal '{forbidden}' found in {path}"
-
-# 2. Verify custom overrides propagated into JEV, OpenBot, and Postgres compiled compose configs
-srv = "/tmp/test_jev_swap"
-def load_env(path):
-    env = {}
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
-    return env
-
-def subst(obj, env):
-    if isinstance(obj, dict):
-        return {k: subst(v, env) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [subst(v, env) for v in obj]
-    if isinstance(obj, str):
-        return re.sub(r"\$\{([A-Za-z0-9_]+)\}", lambda m: env.get(m.group(1), m.group(0)), obj)
-    return obj
-
-def compile_stack(sdir):
-    with open(f"{sdir}/docker-compose.yml", "r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
-    return subst(raw, load_env(f"{sdir}/.env"))
-
-jev = compile_stack(f"{srv}/data/jev")["services"]["jev_embeddings"]
-assert jev["image"] == "ghcr.io/example/custom-embeddings:cpu-v2"
-assert jev["environment"]["MODEL_ID"] == "BAAI/bge-m3"
-assert str(jev["environment"]["EMBEDDING_DIM"]) == "512"
-assert str(jev["environment"]["PORT"]) == "9080"
-assert str(jev["environment"]["OMP_NUM_THREADS"]) == "4"
-assert jev["environment"]["HOSTNAME"] == "0.0.0.0"
-assert "http://127.0.0.1:9080/health" in " ".join(jev["healthcheck"]["test"])
-assert jev["mem_limit"] == "768m"
-assert jev["memswap_limit"] == "1024m"
-assert "ports" not in jev and "labels" not in jev and "cpus" not in jev
-
-ob = compile_stack(f"{srv}/openbot")["services"]["openbot"]
-assert ob["environment"]["EMBEDDINGS_URL"] == "http://jev_embeddings:9080/v1/embeddings"
-assert ob["environment"]["EMBEDDINGS_MODEL"] == "BAAI/bge-m3"
-assert str(ob["environment"]["EMBEDDINGS_DIM"]) == "512"
-
-pg = compile_stack(f"{srv}/data/postgres")["services"]["postgres"]
-assert pg["environment"]["JEV_MODEL_ID"] == "BAAI/bge-m3"
-assert str(pg["environment"]["JEV_EMBEDDING_DIM"]) == "512"
-assert "ports" not in pg and "labels" not in pg and "cpus" not in pg
-PY
-
-# Test Case 4.10b: Legacy JEV_IMAGE cpu-1.5 migrates cleanly to cpu-1.9
-rm -rf /tmp/test_jev_migrate
-mkdir -p /tmp/test_jev_migrate/infra /tmp/test_jev_migrate/data/jev
-cp /tmp/test_srv/infra/.env /tmp/test_jev_migrate/infra/.env
-sed -i 's|^JEV_IMAGE=.*|JEV_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.5|' /tmp/test_jev_migrate/infra/.env
-chmod 600 /tmp/test_jev_migrate/infra/.env
-printf 'JEV_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.5\n' > /tmp/test_jev_migrate/data/jev/.env
-chmod 600 /tmp/test_jev_migrate/data/jev/.env
-SRV_ROOT=/tmp/test_jev_migrate \
-ENV_FILE=/tmp/test_jev_migrate/infra/.env \
-ENABLE_JEV=yes \
-  /work/vps/install.sh --phase 4 --only jev --non-interactive >/tmp/out_h_jev_migrate.log 2>&1
-assert_ok "Legacy JEV_IMAGE cpu-1.5 migration exits 0" test "$?" -eq 0
-assert_grep "Legacy migration updates master .env JEV_IMAGE to cpu-1.9" '^JEV_IMAGE=ghcr\.io/huggingface/text-embeddings-inference:cpu-1\.9$' /tmp/test_jev_migrate/infra/.env
-assert_grep "Legacy migration updates service .env JEV_IMAGE to cpu-1.9" '^JEV_IMAGE=ghcr\.io/huggingface/text-embeddings-inference:cpu-1\.9$' /tmp/test_jev_migrate/data/jev/.env
 
 # Test Case 4.8: Strict Tailscale 9090 binding guard for Prometheus
 rm -rf /tmp/test_prom_guard
@@ -1521,9 +1400,8 @@ mkdir -p /tmp/test_r2_repo /tmp/test_systemd_units
 printf '[Unit]\nDescription=Legacy\n' > /tmp/test_systemd_units/vps-backup.service
 printf '[Timer]\nOnCalendar=*-*-* 03:30:00\n' > /tmp/test_systemd_units/vps-backup.timer
 # Ensure sample excluded & included files exist under /tmp/test_srv
-mkdir -p /tmp/test_srv/openbot/workspace /tmp/test_srv/data/jev/models /tmp/test_srv/data/redis /tmp/test_srv/infra/prometheus/data
+mkdir -p /tmp/test_srv/openbot/workspace /tmp/test_srv/data/redis /tmp/test_srv/infra/prometheus/data
 echo "ephemeral-openbot" > /tmp/test_srv/openbot/workspace/code.txt
-echo "ephemeral-model" > /tmp/test_srv/data/jev/models/weights.bin
 echo "ephemeral-redis" > /tmp/test_srv/data/redis/dump.rdb
 echo "ephemeral-tsdb" > /tmp/test_srv/infra/prometheus/data/01DUMMYTSDB
 
@@ -1599,10 +1477,7 @@ assert_grep "Snapshot includes pg_dumpall.sql" '/tmp/vps-backup-staging/pg_dumpa
 assert_grep "Snapshot includes traefik middlewares.yml" '/tmp/test_srv/traefik/dynamic/middlewares\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes prometheus.yml" '/tmp/test_srv/infra/prometheus/prometheus\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes prometheus docker-compose.yml" '/tmp/test_srv/infra/prometheus/docker-compose\.yml$' "$RESTIC_LIST"
-assert_grep "Snapshot includes jev docker-compose.yml" '/tmp/test_srv/data/jev/docker-compose\.yml$' "$RESTIC_LIST"
-assert_grep "restore-runbook.sh restores jev docker-compose.yml" '/srv/data/jev/docker-compose\.yml' /tmp/test_srv/infra/backup/restore-runbook.sh
 assert_not_grep "Snapshot excludes /srv/openbot" '/tmp/test_srv/openbot/' "$RESTIC_LIST"
-assert_not_grep "Snapshot excludes /srv/data/jev/models" '/tmp/test_srv/data/jev/models/' "$RESTIC_LIST"
 assert_not_grep "Snapshot excludes /srv/data/redis" '/tmp/test_srv/data/redis/' "$RESTIC_LIST"
 assert_not_grep "Snapshot excludes /srv/infra/prometheus/data" '/tmp/test_srv/infra/prometheus/data/' "$RESTIC_LIST"
 
@@ -2135,14 +2010,14 @@ assert_ok "L5: Staged my-server.zip from pasted curl command" test -f /tmp/test_
 # L6: Security guards — command injection in pasted curl & Zip-Slip rejection
 assert_ok "L6a: Rejects shell injection in pasted curl command" bash -c '
   source /work/vps/lib/common.sh
-  source /work/vps/phases/phase4/03_openbot.sh
+  source /work/vps/phases/phase4/02_openbot.sh
   mkdir -p /tmp/test_ob_l6
   ! _openbot_stage_or_extract_import "curl file:///tmp/test_ob_imports/my-server.zip; touch /tmp/pwned_ob" /tmp/test_ob_l6 >/dev/null 2>&1 &&
   test ! -f /tmp/pwned_ob
 '
 assert_ok "L6b: Rejects Zip-Slip path traversal archive" bash -c '
   source /work/vps/lib/common.sh
-  source /work/vps/phases/phase4/03_openbot.sh
+  source /work/vps/phases/phase4/02_openbot.sh
   mkdir -p /tmp/test_ob_l6
   ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-zipslip.zip" /tmp/test_ob_l6 >/dev/null 2>&1 &&
   test ! -f /tmp/pwned_zipslip.txt

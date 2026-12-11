@@ -286,7 +286,7 @@ docker_single_network_status() {
       log_info "Docker network 'traefik-net' (edge ingress for Traefik) does not exist."
       ;;
     internal-net)
-      log_info "Docker network 'internal-net' (isolated backend services: PostgreSQL/pgvector, Redis, JEV, Windmill, OpenBot) does not exist."
+      log_info "Docker network 'internal-net' (isolated backend services: PostgreSQL/pgvector, Redis, Windmill, OpenBot) does not exist."
       ;;
     *)
       log_info "Docker network '${_CURRENT_DOCKER_NET}' does not exist."

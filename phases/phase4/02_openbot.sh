@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Phase 4 Block 3: OpenBot (/srv/openbot)
+# Phase 4 Block 2: OpenBot (/srv/openbot)
 # - Runs ghcr.io/nightly-labs/openbot:latest with custom seccomp.json + no-new-privileges:true
 # - Configures shm_size (1g), stop_grace_period (60s), and binds both /data
 #   (/srv/openbot/workspace/data) and /workspace (/srv/openbot/workspace) inside
 #   the isolated openbot.img ext4 loop disk (owned by UID:GID 1000:1000)
 # - Single container capped at 4 GB max RAM + 2 GB max swap (memswap_limit: 6144m), uncapped CPU by default
-# - Connects to postgres, redis logical DB /1, and jev_embeddings over internal-net
+# - Connects to postgres and redis logical DB /1 over internal-net
 
 openbot_dir() {
   printf '%s/openbot\n' "${SRV_ROOT:-/srv}"
@@ -739,8 +739,6 @@ openbot_apply() {
   resolve_existing_or_generate_secret "APP_DB_PASSWORD" "${srv_root}/data/postgres/.env" "${dir}/.env"
   resolve_existing_or_generate_secret "REDIS_PASSWORD" "${srv_root}/data/redis/.env" "${dir}/.env"
 
-  require_env_vars JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM || return 1
-
   export OPENBOT_MEM_LIMIT="${OPENBOT_MEM_LIMIT:-4g}"
   export OPENBOT_SWAP_ADD="${OPENBOT_SWAP_ADD:-2g}"
   export OPENBOT_MEMSWAP_LIMIT
@@ -775,7 +773,6 @@ openbot_apply() {
     OPENBOT_IMAGE OPENBOT_SECCOMP_URL OPENBOT_SHM_SIZE OPENBOT_STOP_GRACE_PERIOD \
     OPENBOT_GIT_NAME OPENBOT_GIT_EMAIL \
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD REDIS_PASSWORD \
-    JEV_PORT JEV_MODEL_ID JEV_EMBEDDING_DIM \
     OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS \
     OPENBOT_DOMAIN TRAEFIK_CERT_RESOLVER OPENBOT_TRAEFIK_ENTRYPOINT || return 1
 
@@ -810,9 +807,6 @@ services:
       TZ: \${VPS_TIMEZONE}
       DATABASE_URL: postgres://\${APP_DB_USER}:\${APP_DB_PASSWORD}@postgres:5432/\${APP_DB_NAME}?sslmode=disable
       REDIS_URL: redis://:\${REDIS_PASSWORD}@redis:6379/1
-      EMBEDDINGS_URL: http://jev_embeddings:\${JEV_PORT}/v1/embeddings
-      EMBEDDINGS_MODEL: \${JEV_MODEL_ID}
-      EMBEDDINGS_DIM: \${JEV_EMBEDDING_DIM}
       GIT_AUTHOR_NAME: \${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: \${OPENBOT_GIT_EMAIL}
     volumes:
@@ -899,7 +893,7 @@ EOF
 }
 
 run_block_openbot() {
-  log_section "Phase 4 Block 3: OpenBot"
+  log_section "Phase 4 Block 2: OpenBot"
 
   run_check_or_prompt_env \
     "ENABLE_OPENBOT" \

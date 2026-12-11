@@ -12,7 +12,7 @@
     - OpenBot isolated loop disk (`ENABLE_OPENBOT_DISK`)
     - Docker Engine, `daemon.json` log-driver, daemon start/restart, and `traefik-net`/`internal-net` (`ENABLE_DOCKER`, `ENABLE_DOCKER_LOG_DRIVER`, `ENABLE_DOCKER_NETWORKS`)
     - Traefik scaffold and initial `docker compose up -d` (`ENABLE_TRAEFIK`)
-- [ ] **Polish non-interactive edge cases for human-only / missing-env steps** (`phases/phase1/03_hostname.sh`, `phases/phase4/03_openbot.sh`, `tests/test_in_docker.sh`)
+- [ ] **Polish non-interactive edge cases for human-only / missing-env steps** (`phases/phase1/03_hostname.sh`, `phases/phase4/02_openbot.sh`, `tests/test_in_docker.sh`)
   - Log a clean `[SKIP]` (instead of `[ERR]` + `[WARN]`) when `ENABLE_HOSTNAME=yes` and `VPS_HOSTNAME` is empty in `--non-interactive`.
   - Optionally support `OPENBOT_CLAIM` env var for unattended `openbot login --claim` (continuing to skip cleanly when unset).
   - Add an end-to-end automated `--non-interactive` test case in `tests/test_in_docker.sh` verifying zero hangs across all phases.

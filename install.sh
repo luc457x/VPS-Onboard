@@ -30,7 +30,7 @@ Options:
                           Phase 1:   apt-upgrade, unattended-upgrades, hostname, timezone, 3|swap, 4|disk, 1|ssh, admin-user, 2|network, fail2ban
                           Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening, dns-records
                           Phase 3:   postgres, redis, pihole, prometheus
-                          Phase 4:   windmill, jev, openbot
+                          Phase 4:   windmill, openbot
                           Phase 5:   backup (restic, backup-timer)
                           Phase 6:   agents-cli (cli, agents), gdrive (rclone, drive)
   --dry-run             Inspect current state and show what would be prompted, without modifying anything.
@@ -70,7 +70,6 @@ Available Phases & Modules:
     - prometheus (metrics)    Prometheus + exporters (3d/2GB local + Tailscale remote_write)
   phase4 (4) — Application & AI Stack
     - windmill                Windmill server + 1 worker + LSP (tailscale-only UI)
-    - jev (embeddings)        JEV local embeddings (internal-net only)
     - openbot (bot)           OpenBot container (4 GB max RAM + 2 GB max swap)
   phase5 (5) — Automated Encrypted Cloudflare R2 Backups
     - backup (restic)         Install restic, deploy backup/restore scripts & init R2 repo

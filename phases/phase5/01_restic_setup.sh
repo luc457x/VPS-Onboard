@@ -106,7 +106,6 @@ restic_setup_apply() {
 
   cat > "${BACKUP_DIR}/excludes.txt" <<EOF
 ${srv_root}/openbot
-${srv_root}/data/jev/models
 ${srv_root}/data/redis
 ${srv_root}/infra/prometheus/data
 /var/lib/docker
@@ -344,7 +343,6 @@ run_daily() {
     "${SRV_ROOT}/infra/pihole/etc-dnsmasq.d"
     "${SRV_ROOT}/infra/prometheus/prometheus.yml"
     "${SRV_ROOT}/infra/prometheus/docker-compose.yml"
-    "${SRV_ROOT}/data/jev/docker-compose.yml"
     "/etc/docker/daemon.json"
     "/etc/fstab"
     "/etc/fail2ban/jail.d"
@@ -423,10 +421,9 @@ install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.js
 cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
 cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
 cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
-mkdir -p /srv/infra/prometheus/data /srv/data/jev/models
+mkdir -p /srv/infra/prometheus/data
 cp -a /tmp/restore/srv/infra/prometheus/prometheus.yml /srv/infra/prometheus/prometheus.yml
 cp -a /tmp/restore/srv/infra/prometheus/docker-compose.yml /srv/infra/prometheus/docker-compose.yml
-cp -a /tmp/restore/srv/data/jev/docker-compose.yml /srv/data/jev/docker-compose.yml
 
 # 4. Bring up core data layer & ingest database dump
 docker compose -f /srv/data/postgres/docker-compose.yml up -d
@@ -440,7 +437,6 @@ docker compose -f /srv/infra/pihole/docker-compose.yml up -d --force-recreate
 docker compose -f /srv/infra/prometheus/docker-compose.yml up -d
 docker compose -f /srv/data/redis/docker-compose.yml up -d
 docker compose -f /srv/windmill/docker-compose.yml up -d
-docker compose -f /srv/data/jev/docker-compose.yml up -d
 docker compose -f /srv/openbot/docker-compose.yml up -d
 
 # 6. Cleanup

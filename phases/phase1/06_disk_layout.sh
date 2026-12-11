@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 1 Block 6: Disk Isolation (100 GB) and Modular Directory Layout
-# - Reserves LINUX_RESERVE_GB (default 45G) on / for Debian 13, Docker, Postgres/pgvector, JEV, and Prometheus
+# - Reserves LINUX_RESERVE_GB (default 45G) on / for Debian 13, Docker, Postgres/pgvector, and Prometheus
 # - Isolates OpenBot via an ext4 loop image (OPENBOT_DISK_GB=auto -> remainder after 45G Linux + 8G swap, or explicit GB)
 # - Idempotently creates /srv/infra, /srv/data, /srv/windmill, /srv/openbot, /srv/openbot/workspace, and .env (chmod 600)
 
@@ -206,7 +206,6 @@ ensure_srv_directories() {
     "${SRV_ROOT}/data"
     "${SRV_ROOT}/data/postgres"
     "${SRV_ROOT}/data/redis"
-    "${SRV_ROOT}/data/jev"
     "${SRV_ROOT}/windmill"
     "${SRV_ROOT}/openbot"
     "${SRV_ROOT}/openbot/workspace"
@@ -266,7 +265,7 @@ run_block_disk_layout() {
   # 4B. Root filesystem headroom note
   local root_line=""
   root_line="$(df -h / | awk 'NR==2 {printf "size=%s used=%s avail=%s (%s)", $2, $3, $4, $5}')"
-  log_info "Root (/) headroom: ${root_line} (target reserve: ${LINUX_RESERVE_GB:-45}G for Debian 13, Docker, Windmill, PostgreSQL/pgvector, Redis, Pi-hole, Prometheus/exporters, JEV, and Traefik)."
+  log_info "Root (/) headroom: ${root_line} (target reserve: ${LINUX_RESERVE_GB:-45}G for Debian 13, Docker, Windmill, PostgreSQL/pgvector, Redis, Pi-hole, Prometheus/exporters, and Traefik)."
 
   # 4C. Modular /srv directory structure & .env template
   ensure_srv_directories

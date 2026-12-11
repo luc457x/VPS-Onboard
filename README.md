@@ -76,8 +76,7 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   ├── phase4/                             # Phase 4: Application & AI Stack
 │   │   ├── run.sh
 │   │   ├── 01_windmill.sh                  # Windmill server + 1 worker + LSP (tailscale-only UI)
-│   │   ├── 02_jev_embeddings.sh            # JEV local embeddings engine (internal-net only)
-│   │   └── 03_openbot.sh                   # OpenBot container (4 GB max RAM + 2 GB max swap)
+│   │   └── 02_openbot.sh                   # OpenBot container (4 GB max RAM + 2 GB max swap)
 │   ├── phase5/                             # Phase 5: Automated Encrypted Cloudflare R2 Backups
 │   │   ├── run.sh
 │   │   ├── 01_restic_setup.sh              # Restic install, R2 repo init, backup & restore scripts
@@ -116,7 +115,7 @@ sudo ./install.sh --phase 6
 sudo ./install.sh --only ssh,swap
 sudo ./install.sh --only docker,traefik,traefik-hardening
 sudo ./install.sh --only postgres,redis,pihole,prometheus
-sudo ./install.sh --only windmill,jev,openbot
+sudo ./install.sh --only windmill,openbot
 sudo ./install.sh --only backup,backup-timer
 sudo ./install.sh --only agents-cli,gdrive
 
@@ -135,7 +134,7 @@ sudo ./install.sh --non-interactive --skip-agents-cli
 
 No secrets are embedded in any script:
 - On first run, `install.sh` copies `.env.example` to `/srv/infra/.env` (`chmod 600`) and replaces every `CHANGE_ME_*` placeholder with a cryptographic random hex secret (`openssl rand -hex 24`). Subsequent runs append newly added keys from `.env.example` without overwriting existing values.
-- Service modules generate scoped `.env` files (`chmod 600`) under `/srv/traefik/.env`, `/srv/data/postgres/.env`, `/srv/data/redis/.env`, `/srv/infra/pihole/.env`, `/srv/infra/prometheus/.env`, `/srv/windmill/.env`, `/srv/data/jev/.env`, and `/srv/openbot/.env`.
+- Service modules generate scoped `.env` files (`chmod 600`) under `/srv/traefik/.env`, `/srv/data/postgres/.env`, `/srv/data/redis/.env`, `/srv/infra/pihole/.env`, `/srv/infra/prometheus/.env`, `/srv/windmill/.env`, and `/srv/openbot/.env`.
 - Observability uses split retention: lean Prometheus (`3d` / `2GB` local TSDB, `60s` scrape, no Grafana on VPS) pushes via `remote_write` over Tailscale to a local PC receiver (see `examples/local-observability-receiver/`).
 
 ## 5. Post-Run Verification Checklist
