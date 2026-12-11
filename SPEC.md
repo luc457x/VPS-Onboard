@@ -236,7 +236,7 @@ CADVISOR_SWAP_ADD=64m
 POSTGRES_EXPORTER_IMAGE=prometheuscommunity/postgres-exporter:v0.16.0
 POSTGRES_EXPORTER_MEM_LIMIT=64m
 POSTGRES_EXPORTER_SWAP_ADD=64m
-POSTGRES_EXPORTER_USER=pg_exporter
+POSTGRES_EXPORTER_USER=postgres_exporter
 POSTGRES_EXPORTER_PASSWORD=CHANGE_ME_STRONG_PG_EXPORTER_PASS
 
 REDIS_EXPORTER_IMAGE=oliver006/redis_exporter:v1.67.0-alpine
@@ -650,9 +650,9 @@ services:
       - "${TAILSCALE_IP}:53:53/udp"
     environment:
       TZ: ${VPS_TIMEZONE}
-      WEBPASSWORD: ${PIHOLE_WEBPASSWORD}
-      PIHOLE_DNS_: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
-      DNSMASQ_LISTENING: all
+      FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
+      FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
+      FTLCONF_dns_listeningMode: ALL
     volumes:
       - ./etc-pihole:/etc/pihole
       - ./etc-dnsmasq.d:/etc/dnsmasq.d

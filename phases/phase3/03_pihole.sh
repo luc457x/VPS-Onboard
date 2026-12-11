@@ -31,6 +31,7 @@ pihole_check() {
   local dir
   dir="$(pihole_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
+  grep -Fq 'FTLCONF_dns_listeningMode' "${dir}/docker-compose.yml" || return 1
   [[ -f "${dir}/.env" ]] || return 1
 
   local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
@@ -140,9 +141,9 @@ services:
       - "${TAILSCALE_IP}:53:53/udp"
     environment:
       TZ: ${VPS_TIMEZONE}
-      WEBPASSWORD: ${PIHOLE_WEBPASSWORD}
-      PIHOLE_DNS_: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
-      DNSMASQ_LISTENING: all
+      FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
+      FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
+      FTLCONF_dns_listeningMode: ALL
     volumes:
       - ./etc-pihole:/etc/pihole
       - ./etc-dnsmasq.d:/etc/dnsmasq.d

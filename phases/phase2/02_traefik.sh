@@ -636,6 +636,12 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - socket-proxy-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2375/_ping >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     mem_limit: ${socket_proxy_mem}
     memswap_limit: ${socket_proxy_memswap}
 
@@ -644,7 +650,8 @@ services:
     container_name: traefik
     restart: unless-stopped
     depends_on:
-      - traefik-socket-proxy
+      traefik-socket-proxy:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     env_file:

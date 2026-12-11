@@ -93,7 +93,7 @@ _agents_cli_exec_cmd() {
   fi
 
   local use_tty=0
-  if [[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]; then
+  if is_interactive && [[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]; then
     use_tty=1
   fi
 

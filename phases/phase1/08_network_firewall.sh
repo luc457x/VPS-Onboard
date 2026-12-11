@@ -123,6 +123,9 @@ tailscale_connected_apply() {
   if [[ -n "$authkey" ]]; then
     log_info "Using TAILSCALE_AUTHKEY..."
     tailscale up --authkey="$authkey"
+  elif ! is_interactive; then
+    log_warn "TAILSCALE_AUTHKEY is empty in non-interactive mode — skipping 'tailscale up' to avoid blocking on browser authentication."
+    return 1
   else
     tailscale up
   fi

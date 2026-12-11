@@ -2,10 +2,10 @@
 
 ## Automated / Non-Interactive Execution (`--non-interactive`)
 
-- [ ] **Prevent `/dev/tty` hangs in Phase 6 CLI installers under `--non-interactive`** (`phases/phase6/01_agents_cli.sh`)
-  - `_agents_cli_exec_cmd` currently checks `[[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]` without checking `is_interactive` / `NON_INTERACTIVE != 1`, so running `--non-interactive` from a TTY with `ENABLE_AGENTS_CLI=yes` can still attach `</dev/tty` and block waiting for human input.
-- [ ] **Guard `tailscale up` when `TAILSCALE_AUTHKEY` is empty in `--non-interactive` mode** (`phases/phase1/08_network_firewall.sh`)
-  - Bare `tailscale up` blocks indefinitely waiting for browser authentication; skip cleanly with a warning when `! is_interactive` and `TAILSCALE_AUTHKEY` is unset.
+- [x] **Prevent `/dev/tty` hangs in Phase 6 CLI installers under `--non-interactive`** (`phases/phase6/01_agents_cli.sh`)
+  - `_agents_cli_exec_cmd` now guards `</dev/tty` attachment with `is_interactive`.
+- [x] **Guard `tailscale up` when `TAILSCALE_AUTHKEY` is empty in `--non-interactive` mode** (`phases/phase1/08_network_firewall.sh`)
+  - `tailscale_connected_apply` now skips cleanly with a warning instead of blocking indefinitely when `! is_interactive` and `TAILSCALE_AUTHKEY` is unset.
 - [ ] **Add missing `.env` toggles so core Phase 1 & Phase 2 steps can run unattended in `--non-interactive`** (`phases/phase1/08_network_firewall.sh`, `phases/phase1/06_disk_layout.sh`, `phases/phase2/01_docker.sh`, `phases/phase2/02_traefik.sh`, `.env.example`)
   - Convert raw `run_check_or_prompt` / `prompt_yes_no` gates to `run_check_or_prompt_env` / `prompt_yn_or_env` for:
     - Tailscale install & connect (`ENABLE_TAILSCALE`)

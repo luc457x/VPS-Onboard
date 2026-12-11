@@ -320,6 +320,15 @@ assert_ok "Legacy tailscale.list cleaned up after DEB822 migration" test ! -f /t
 assert_grep "Tailscale install runs apt-get update" '^update ' /tmp/mock_ts_apt.log
 assert_grep "Tailscale install runs apt-get install tailscale" 'install -y -qq tailscale' /tmp/mock_ts_apt.log
 
+# Non-interactive guard: bare 'tailscale up' must NOT hang when TAILSCALE_AUTHKEY is empty
+assert_ok "tailscale_connected_apply skips without hanging when non-interactive and TAILSCALE_AUTHKEY empty" bash -c '
+  export NON_INTERACTIVE=1 FORCE_INTERACTIVE=0 TAILSCALE_AUTHKEY=""
+  export PATH="/tmp/mock_ts_apt:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase1/08_network_firewall.sh
+  ! tailscale_connected_apply >/dev/null 2>&1
+'
+
 # ---------------------------------------------------------------------------
 # Suite C3: Phase 1 Block 5 (Swap) RAM detection, 1/4, 1/2, and [OK] skip
 # ---------------------------------------------------------------------------
@@ -624,7 +633,8 @@ assert "/var/run/docker.sock:/var/run/docker.sock:ro" in sp.get("volumes", [])
 assert not any("docker.sock" in v for v in tr.get("volumes", [])), f"traefik must NOT mount docker.sock: {tr.get('volumes')}"
 assert sp["networks"] == ["socket-proxy-net"], f"socket-proxy must only join socket-proxy-net: {sp['networks']}"
 assert "socket-proxy-net" in tr["networks"]
-assert "traefik-socket-proxy" in tr.get("depends_on", [])
+assert sp.get("healthcheck", {}).get("test"), "socket-proxy must define a healthcheck"
+assert tr.get("depends_on", {}).get("traefik-socket-proxy", {}).get("condition") == "service_healthy", f"traefik must wait for healthy socket-proxy: {tr.get('depends_on')}"
 env = sp["environment"]
 for k in ("CONTAINERS", "NETWORKS", "EVENTS", "INFO", "PING", "VERSION"):
     assert env[k] == 1, f"Expected {k}=1, got {env.get(k)}"
@@ -1322,9 +1332,16 @@ for sdir, svc in [
     assert "labels" not in sdef, f"{svc} must not define Traefik labels"
 assert "cpus" not in compiled[f"{srv}/data/postgres"]["services"]["postgres"], "postgres must not define cpus cap"
 
-# 4.3 Strict Pi-hole binding
-pi_ports = compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["ports"]
+# 4.3 Strict Pi-hole binding & Pi-hole v6 FTLCONF_* environment variables
+pi_svc = compiled[f"{srv}/infra/pihole"]["services"]["pihole"]
+pi_ports = pi_svc["ports"]
 assert "100.80.90.100:53:53/tcp" in pi_ports and "100.80.90.100:53:53/udp" in pi_ports, f"Bad pihole ports: {pi_ports}"
+pi_env = pi_svc["environment"]
+assert pi_env.get("FTLCONF_dns_listeningMode") == "ALL", f"Expected Pi-hole v6 FTLCONF_dns_listeningMode=ALL, got {pi_env}"
+assert "FTLCONF_webserver_api_password" in pi_env and pi_env["FTLCONF_webserver_api_password"], "Missing Pi-hole v6 FTLCONF_webserver_api_password"
+assert pi_env.get("FTLCONF_dns_upstreams") == "1.1.1.1;9.9.9.9", f"Unexpected FTLCONF_dns_upstreams: {pi_env.get('FTLCONF_dns_upstreams')}"
+for legacy_k in ("WEBPASSWORD", "PIHOLE_DNS_", "DNSMASQ_LISTENING"):
+    assert legacy_k not in pi_env, f"Legacy Pi-hole v5 env var {legacy_k} must not be used with v6"
 
 # 4.4 Memory + swap ceiling math (mem_limit + SWAP_ADD == memswap_limit)
 expected_swap = {
@@ -1421,6 +1438,9 @@ for wm_tok in [
     "CREATE EXTENSION IF NOT EXISTS pg_trgm;",
 ]:
     assert wm_tok in init_sql, f"Missing Windmill init SQL token: {wm_tok}"
+pg_exp_user = compiled[f"{srv}/data/postgres"]["services"]["postgres"]["environment"]["POSTGRES_EXPORTER_USER"]
+assert pg_exp_user == "postgres_exporter" and not pg_exp_user.startswith("pg_"), f"Reserved pg_ role prefix used: {pg_exp_user}"
+assert compiled[f"{srv}/infra/prometheus"]["services"]["postgres_exporter"]["environment"]["DATA_SOURCE_USER"] == pg_exp_user
 
 wm_svcs = compiled[f"{srv}/windmill"]["services"]
 assert wm_svcs["windmill_server"]["environment"]["BASE_URL"].startswith("https://")
@@ -1589,6 +1609,7 @@ RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
   restic ls latest >"$RESTIC_LIST"
 assert_grep "Snapshot includes pg_dumpall.sql" '/tmp/vps-backup-staging/pg_dumpall\.sql$' "$RESTIC_LIST"
 assert_grep "Snapshot includes traefik middlewares.yml" '/tmp/test_srv/traefik/dynamic/middlewares\.yml$' "$RESTIC_LIST"
+assert_grep "Snapshot includes traefik docker-compose.yml" '/tmp/test_srv/traefik/docker-compose\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes prometheus.yml" '/tmp/test_srv/infra/prometheus/prometheus\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes prometheus docker-compose.yml" '/tmp/test_srv/infra/prometheus/docker-compose\.yml$' "$RESTIC_LIST"
 assert_not_grep "Snapshot excludes /srv/openbot" '/tmp/test_srv/openbot/' "$RESTIC_LIST"

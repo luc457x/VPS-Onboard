@@ -48,6 +48,17 @@ postgres_apply() {
     WINDMILL_DB_NAME WINDMILL_DB_USER APP_DB_NAME APP_DB_USER \
     POSTGRES_EXPORTER_USER || return 1
 
+  if [[ "$POSTGRES_EXPORTER_USER" == "pg_exporter" ]]; then
+    log_warn "POSTGRES_EXPORTER_USER='pg_exporter' uses PostgreSQL's reserved 'pg_' role prefix; migrating to 'postgres_exporter'."
+    export POSTGRES_EXPORTER_USER="postgres_exporter"
+    if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" ]]; then
+      set_env_var "POSTGRES_EXPORTER_USER" "$POSTGRES_EXPORTER_USER" "$ENV_FILE" || true
+    fi
+  elif [[ "$POSTGRES_EXPORTER_USER" == pg_* ]]; then
+    log_err "Invalid POSTGRES_EXPORTER_USER='${POSTGRES_EXPORTER_USER}': PostgreSQL forbids role names starting with 'pg_'."
+    return 1
+  fi
+
   export POSTGRES_MEMSWAP_LIMIT
   POSTGRES_MEMSWAP_LIMIT="$(calc_memswap_limit "$POSTGRES_MEM_LIMIT" "$POSTGRES_SWAP_ADD")" || return 1
 

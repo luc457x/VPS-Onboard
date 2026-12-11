@@ -336,6 +336,7 @@ run_daily() {
     "${ENV_FILE}"
     "${SRV_ROOT}/infra/.env"
     "${SRV_ROOT}/traefik/.env"
+    "${SRV_ROOT}/traefik/docker-compose.yml"
     "${SRV_ROOT}/traefik/acme/acme.json"
     "${SRV_ROOT}/traefik/conf"
     "${SRV_ROOT}/traefik/dynamic"
@@ -418,6 +419,7 @@ restic restore latest --target /tmp/restore
 # 3. Restore secrets, configuration files, and certificates with strict permissions
 install -m 600 /tmp/restore/srv/infra/.env /srv/infra/.env
 install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.json
+cp -a /tmp/restore/srv/traefik/docker-compose.yml /srv/traefik/docker-compose.yml
 cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
 cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
 cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
