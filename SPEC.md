@@ -77,7 +77,8 @@ Host Physical RAM: **8,192 MiB (8 GB)** | Host Swap: **8,192 MiB (`SWAP_MODE=ful
 | Service / Component | Idle RAM | Hard Limit (`mem_limit`) | Swap Cushion (`SWAP_ADD`) | Total Ceiling (`memswap_limit`) | CPU Cap | Network Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Host OS + Tailscale + Dockerd** | ~450 MiB | Uncapped | N/A | Host Managed | Uncapped | Host / `tailscale0` |
-| **Traefik v3 Edge Proxy** | ~65 MiB | 256 MiB | 256 MiB | 512 MiB | Uncapped | `traefik-net` (`:80`, `:443`) |
+| **Traefik v3 Edge Proxy** | ~65 MiB | 256 MiB | 256 MiB | 512 MiB | Uncapped | `traefik-net` (`:80`, `:443`) + `socket-proxy-net` |
+| **Traefik Docker Socket Proxy (RO)** | ~10 MiB | 64 MiB | 64 MiB | 128 MiB | Uncapped | `socket-proxy-net` (`internal: true`, no ports) |
 | **PostgreSQL 16 + pgvector** | ~220 MiB | 768 MiB | 512 MiB | 1,280 MiB | Uncapped | `internal-net` (No public ports) |
 | **Redis 7 (`maxmemory 256mb`)** | ~25 MiB | 382 MiB | 128 MiB | 510 MiB | Uncapped | `internal-net` (No public ports) |
 | **Pi-hole DNS Server** | ~95 MiB | 384 MiB | 128 MiB | 512 MiB | Uncapped | `traefik-net` + `${TAILSCALE_IP}:53` |
@@ -90,12 +91,12 @@ Host Physical RAM: **8,192 MiB (8 GB)** | Host Swap: **8,192 MiB (`SWAP_MODE=ful
 | **Windmill Worker (`NUM=1`)** | ~160 MiB | 1,024 MiB | 1,024 MiB | 2,048 MiB | Uncapped | `internal-net` only |
 | **Windmill LSP (Optional)** | ~90 MiB | 384 MiB | 256 MiB | 640 MiB | Uncapped | `internal-net` only |
 | **OpenBot** | ~250 MiB | 4,096 MiB | 2,048 MiB | 6,144 MiB | Uncapped | `internal-net` (+ optional edge) |
-| **TOTALS** | **~1,670 MiB** | **8,510 MiB (Overcommit)** | **5,376 MiB** | **13,886 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
+| **TOTALS** | **~1,680 MiB** | **8,574 MiB (Overcommit)** | **5,440 MiB** | **14,014 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
 
 #### Budget Analysis
-* **Steady-State Footprint (~1.67 GB / 8.0 GB):** Leaves ~6.3 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
+* **Steady-State Footprint (~1.68 GB / 8.0 GB):** Leaves ~6.3 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
 * **Split-Retention Observability:** Grafana is **not** deployed on the VPS. Prometheus runs lean with `3d` / `2GB` WAL-compressed local TSDB retention and a `60s` scrape interval, pushing samples via `remote_write` over the private Tailscale mesh (`100.64.0.0/10` / MagicDNS) to a local PC receiver (Prometheus `--web.enable-remote-write-receiver` or VictoriaMetrics) where Grafana provides long-term (`30d–180d+`) retention.
-* **Spike Safety & Zero Virtual-Memory Overcommit:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)** — exceeding the theoretical simultaneous peak of all containers (`13,886 MiB` / `13.56 GiB`) plus Host OS (`~450 MiB` → `~14.00 GiB` total). The single OpenBot container is capped at `4,096 MiB` (4 GB) physical RAM with an explicit `2,048 MiB` (2 GB) swap cushion (`memswap_limit: 6,144 MiB`), isolating transient compute spikes from the kernel Out-Of-Memory (OOM) killer while `vm.swappiness=10` keeps normal steady-state workloads in RAM.
+* **Spike Safety & Zero Virtual-Memory Overcommit:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)** — exceeding the theoretical simultaneous peak of all containers (`14,014 MiB` / `13.69 GiB`) plus Host OS (`~450 MiB` → `~14.13 GiB` total). The single OpenBot container is capped at `4,096 MiB` (4 GB) physical RAM with an explicit `2,048 MiB` (2 GB) swap cushion (`memswap_limit: 6,144 MiB`), isolating transient compute spikes from the kernel Out-Of-Memory (OOM) killer while `vm.swappiness=10` keeps normal steady-state workloads in RAM.
 
 ### 2.2 Complete `.env.example`
 
@@ -130,9 +131,12 @@ OPENBOT_DISK_GB=auto                    # auto (remainder after 45G Linux + 8G s
 SSH_PORT=22
 GITHUB_USER=                            # GitHub username for SSH authorized_keys import
 ENABLE_ADMIN_USER=ask                   # yes | no | ask (create non-root login user BEFORE importing SSH keys)
-ADMIN_USER=deploy                       # Non-root sudo/docker login user that receives the SSH keys
+ADMIN_USER=deploy                       # Non-root sudo login user that receives the SSH keys
+ADMIN_SUDO_NOPASSWD=false               # false (default, require sudo password) | true (opt-in NOPASSWD:ALL)
+ADMIN_DOCKER_GROUP=false                # false (default, use `sudo docker`) | true (opt-in; NOTE: docker group is root-equivalent)
+ADMIN_PASSWORD_HASH=                    # Optional crypt hash (e.g. `openssl passwd -6`) for unattended sudo password setup
 ENABLE_SSH_HARDENING=ask                # yes | no | ask (PasswordAuthentication no, PubkeyAuthentication yes)
-LOCK_ROOT_SSH=ask                       # yes | no | ask (PermitRootLogin no; only allowed if ADMIN_USER key verified)
+LOCK_ROOT_SSH=ask                       # yes | no | ask (PermitRootLogin no; requires verified ADMIN_USER key + sudo access)
 
 TAILSCALE_AUTHKEY=                      # Optional tskey-auth-... for unattended tailscale up
 TAILSCALE_ACCEPT_DNS=ask                # yes | no | ask
@@ -150,9 +154,12 @@ INTERNAL_NET_NAME=internal-net
 
 ENABLE_TRAEFIK_HARDENING=ask            # yes | no | ask
 TRAEFIK_DIR=/srv/traefik
-TRAEFIK_IMAGE=traefik:v3.6
+TRAEFIK_IMAGE=traefik:v3.6.25
 TRAEFIK_MEM_LIMIT=256m
 TRAEFIK_SWAP_ADD=256m
+TRAEFIK_SOCKET_PROXY_IMAGE=tecnativa/docker-socket-proxy:v0.5.0
+TRAEFIK_SOCKET_PROXY_MEM_LIMIT=64m
+TRAEFIK_SOCKET_PROXY_SWAP_ADD=64m
 TRAEFIK_DOMAIN_MODE=ask                 # tailscale (default/recommended, zero API tokens) | custom | ask
 TRAEFIK_DASHBOARD_DOMAIN=traefik.example.com
 
@@ -166,7 +173,7 @@ ENABLE_DNS_AUTO_RECORDS=ask             # yes | no | ask (auto-upsert Tailscale 
 
 # Phase 3: PostgreSQL (pgvector), Redis, Pi-hole
 ENABLE_POSTGRES=ask                     # yes | no | ask
-POSTGRES_IMAGE=pgvector/pgvector:pg16
+POSTGRES_IMAGE=pgvector/pgvector:1.0.0-pg16
 POSTGRES_MEM_LIMIT=768m
 POSTGRES_SWAP_ADD=512m
 POSTGRES_SUPERUSER=postgres
@@ -186,7 +193,7 @@ APP_DB_USER=openbot_app
 APP_DB_PASSWORD=CHANGE_ME_STRONG_APP_DBPASS
 
 ENABLE_REDIS=ask                        # yes | no | ask
-REDIS_IMAGE=redis:7-alpine
+REDIS_IMAGE=redis:7.4.12-alpine
 REDIS_MEM_LIMIT=382m
 REDIS_SWAP_ADD=128m
 REDIS_MAXMEMORY=256mb
@@ -194,7 +201,7 @@ REDIS_MAXMEMORY_POLICY=allkeys-lru
 REDIS_PASSWORD=CHANGE_ME_STRONG_REDIS_PASS
 
 ENABLE_PIHOLE=ask                       # yes | no | ask
-PIHOLE_IMAGE=pihole/pihole:latest
+PIHOLE_IMAGE=pihole/pihole:2026.11.0
 PIHOLE_MEM_LIMIT=384m
 PIHOLE_SWAP_ADD=128m
 PIHOLE_DOMAIN=pihole.example.com
@@ -238,7 +245,8 @@ REDIS_EXPORTER_SWAP_ADD=64m
 
 # Phase 4: Windmill, OpenBot
 ENABLE_WINDMILL=ask                     # yes | no | ask
-WINDMILL_IMAGE=ghcr.io/windmill-labs/windmill:main
+WINDMILL_IMAGE=ghcr.io/windmill-labs/windmill:1.907.0
+WINDMILL_LSP_IMAGE=ghcr.io/windmill-labs/windmill-lsp@sha256:4e76621383915a938b8d45a9fab4bf4b8769068a73c079fccbbbc23be8da092e
 WINDMILL_DOMAIN=windmill.example.com
 WINDMILL_WORKERS=1
 WINDMILL_SERVER_MEM_LIMIT=512m
@@ -251,8 +259,8 @@ WINDMILL_LSP_SWAP_ADD=256m
 WINDMILL_PUBLIC_WEBHOOKS=false          # true = expose /api/w/*/jobs/run/* publicly without tailscale-only
 
 ENABLE_OPENBOT=ask                      # yes | no | ask
-OPENBOT_IMAGE=ghcr.io/nightly-labs/openbot:latest
-OPENBOT_SECCOMP_URL=https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json
+OPENBOT_IMAGE=ghcr.io/nightly-labs/openbot:0.88.0
+OPENBOT_SECCOMP_URL=https://raw.githubusercontent.com/nightly-labs/openbot/v0.88.0/docker/seccomp.json
 OPENBOT_SHM_SIZE=1g
 OPENBOT_STOP_GRACE_PERIOD=60s
 OPENBOT_GIT_NAME=openbot
@@ -411,15 +419,15 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 
 The SSH block runs in the secure order **create login user \-\> add keys to that user \-\> disable passwords \-\> lock root**, so keys never need to land in `/root/.ssh/authorized_keys`:
 
-* **7A. Admin user (`ENABLE_ADMIN_USER`, `ADMIN_USER`, default `deploy`):** Creates the non-root user in the `sudo` and `docker` groups, writes `/etc/sudoers.d/90-vps-onboard-${ADMIN_USER}` (`0440`, `visudo -cf` validated), and sets up `/home/${ADMIN_USER}/.ssh` (`0700`) with `authorized_keys` (`0600`, `chown -R`). Keys already present in `/root/.ssh/authorized_keys` (e.g., cloud-init) are carried over. In interactive mode the username is prompted (default `deploy`). Declining falls back to `${SUDO_USER:-root}` as the key target.  
+* **7A. Admin user (`ENABLE_ADMIN_USER`, `ADMIN_USER`, default `deploy`):** Creates the non-root user in the `sudo` group, writes `/etc/sudoers.d/90-vps-onboard-${ADMIN_USER}` (`0440`, `visudo -cf` validated), and sets up `/home/${ADMIN_USER}/.ssh` (`0700`) with `authorized_keys` (`0600`, `chown -R`). By default, sudo requires a password (`ADMIN_SUDO_NOPASSWD=false`; prompted interactively or applied via `ADMIN_PASSWORD_HASH`) and the user is **not** added to the `docker` group (`ADMIN_DOCKER_GROUP=false`; use `sudo docker`, since `docker` group membership is root-equivalent on the host). Keys already present in `/root/.ssh/authorized_keys` (e.g., cloud-init) are carried over. In interactive mode the username is prompted (default `deploy`). Declining falls back to `${SUDO_USER:-root}` as the key target.  
 * **7B. SSH key import:** Imports GitHub public keys (`GITHUB_USER`, or interactive prompt) **directly into the selected target user's `authorized_keys`** (no second "which local user" question once the admin user is selected). Existing keys can optionally be overwritten (with timestamped backup).  
 * **7C. Key-only hardening (`ENABLE_SSH_HARDENING`):** Writes `00-bootstrap-hardening.conf` (`PasswordAuthentication no`, `PubkeyAuthentication yes`), only if at least one valid key exists (anti-lockout guard), validated with `sshd -t` before reload.  
-* **7D. Guarded root lock (`LOCK_ROOT_SSH`):** Only if a non-root user has at least one valid key (`ssh-rsa`, `ssh-ed25519`, `ecdsa-`...). Writes `/etc/ssh/sshd_config.d/99-vps-onboard-root.conf` (`PermitRootLogin no`), runs `sshd -t`, and only on exit code `0` reloads sshd (reverting immediately on failure). Without a verified non-root key it refuses (`LOCK_ROOT_SSH=yes`) or skips.  
+* **7D. Guarded root lock (`LOCK_ROOT_SSH`):** Only if a non-root user has at least one valid key (`ssh-rsa`, `ssh-ed25519`, `ecdsa-`...) **and** usable sudo access (a password set when `ADMIN_SUDO_NOPASSWD=false`, or opt-in `NOPASSWD:ALL`). Writes `/etc/ssh/sshd_config.d/99-vps-onboard-root.conf` (`PermitRootLogin no`), runs `sshd -t`, and only on exit code `0` reloads sshd (reverting immediately on failure). Without a verified non-root key or usable sudo access it refuses (`LOCK_ROOT_SSH=yes`) or skips/warns.  
 * Standalone: `--only admin-user` runs 7A \+ 7D only.
 
 ### **8\. `08_network_firewall.sh`**
 
-* Installs/connects Tailscale (using the hostname already configured in `03_hostname.sh`), optionally enables Tailscale DNS, and configures UFW allow-list rules (using `SSH_PORT` finalized in `07_ssh.sh`).
+* Installs Tailscale from its official signed Debian APT repository (`/usr/share/keyrings/tailscale-archive-keyring.gpg` + DEB822 `/etc/apt/sources.list.d/tailscale.sources` with `Signed-By`, no `curl | sh`), connects Tailscale (using the hostname already configured in `03_hostname.sh`), optionally enables Tailscale DNS, and configures UFW allow-list rules (using `SSH_PORT` finalized in `07_ssh.sh`).
 
 ### **9\. `09_fail2ban.sh`**
 
@@ -451,6 +459,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
   * `dns01`: Supports **Hostinger** (`HOSTINGER_API_TOKEN`) and **Cloudflare** (`CF_DNS_API_TOKEN`) DNS-01 providers, enabling Let's Encrypt wildcards and valid certificates on VPN-only endpoints without public port 80 exposure.  
   * `http01`: Standard automated Let's Encrypt challenge on ports 80/443.  
 * Automatic Tailscale DNS A Records (`04_dns_records.sh`, `--only dns-records` / `ENABLE_DNS_AUTO_RECORDS`): Idempotently upserts Tailscale CGNAT `A` records (`traefik`, `pihole`, `windmill`) via the Hostinger or Cloudflare API and tracks state via `.dns-records-synced`.  
+* Read-Only Docker Socket Proxy (`traefik-socket-proxy`): Managed `/srv/traefik/docker-compose.yml` isolates `/var/run/docker.sock:ro` behind `tecnativa/docker-socket-proxy:v0.5.0` (`read_only: true`, `no-new-privileges:true`, `POST=0`, `EXEC=0`, `SECRETS=0`, allowing only read-only `CONTAINERS`, `NETWORKS`, `EVENTS`, `INFO`, `PING`, `VERSION`) on a dedicated `internal: true` network (`socket-proxy-net`). Traefik never mounts `docker.sock` and connects via `providers.docker.endpoint: "tcp://traefik-socket-proxy:2375"`. Running `--only traefik-hardening` automatically migrates existing VPS-Onboard-managed Traefik stacks to the socket proxy.
 * Internal Metrics Entrypoint: New Traefik scaffolds expose `metrics.prometheus` on internal entrypoint `:8082` and attach to `internal-net` (zero public port `8082` exposure) for scraping by Prometheus.
 * Tailscale-Gated Dashboard Routing: When `TRAEFIK_DASHBOARD_DOMAIN` is non-empty, newly scaffolded `/srv/traefik/docker-compose.yml` registers `traefik-dashboard` (`Host(\`${TRAEFIK_DASHBOARD_DOMAIN}\`)` -> `api@internal` on `websecure`) protected by `tailscale-only@file,sec-headers@file`.
 
@@ -715,7 +724,7 @@ services:
     memswap_limit: ${WINDMILL_WORKER_MEMSWAP_LIMIT}
 
   windmill_lsp:
-    image: ghcr.io/windmill-labs/windmill-lsp:latest
+    image: ${WINDMILL_LSP_IMAGE}
     container_name: windmill_lsp
     restart: unless-stopped
     environment:

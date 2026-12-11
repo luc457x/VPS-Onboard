@@ -130,12 +130,15 @@ assert_ok "Anti-lockout guard did not create ssh hardening conf" test ! -f /etc/
 assert_ok "Root lock skipped without non-root user (no 99 conf)" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 assert_ok "Admin user not created when declined" bash -c '! id -u deploy >/dev/null 2>&1'
 
-# 2) Create admin user (default name) + invalid GitHub username
+# 2) Create admin user (default name, password-required sudo, no docker group) + invalid GitHub username
 OUT_C1_BAD="/tmp/out_c1_bad.log"
-printf 'y\n\ny\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_BAD" 2>&1
+printf 'y\n\nStrongSudoPass123!\nStrongSudoPass123!\ny\nbad/user\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_BAD" 2>&1
 assert_ok "Admin user deploy created before keys" id -u deploy >/dev/null 2>&1
-assert_ok "Admin user deploy in sudo and docker groups" bash -c 'id -nG deploy | grep -qw sudo && id -nG deploy | grep -qw docker'
+assert_ok "Admin user deploy in sudo group and NOT in root-equivalent docker group by default" bash -c 'id -nG deploy | grep -qw sudo && ! id -nG deploy | grep -qw docker'
 assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
+assert_grep "Sudoers drop-in requires password (ALL=(ALL:ALL) ALL)" '^deploy ALL=\(ALL:ALL\) ALL$' /etc/sudoers.d/90-vps-onboard-deploy
+assert_not_grep "Sudoers drop-in does NOT grant NOPASSWD by default" 'NOPASSWD' /etc/sudoers.d/90-vps-onboard-deploy
+assert_ok "Admin user deploy has usable sudo password set" bash -c 'test "$(passwd -S deploy | awk "{print \$2}")" = "P"'
 assert_grep "Invalid GitHub username rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_BAD"
 assert_grep "Anti-lockout guard still blocks hardening after failed import" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_BAD"
 assert_ok "Root lock skipped while admin user has no keys" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
@@ -279,6 +282,43 @@ PATH="${MOCK_NET}:${PATH}" /work/vps/install.sh --only network --non-interactive
 assert_grep "Network re-run logs [OK] Tailscale connection" '\[OK\] Tailscale connection' "$OUT_C2_RE"
 assert_grep "Network re-run logs [OK] Tailscale DNS" '\[OK\] Tailscale DNS' "$OUT_C2_RE"
 assert_grep "Network re-run logs [OK] UFW" '\[OK\] Firewall \(UFW allow-list\)' "$OUT_C2_RE"
+
+# Tailscale signed APT repository installation (no curl | sh)
+assert_not_grep "08_network_firewall.sh does NOT pipe curl into sh" 'tailscale\.com/install\.sh|curl.*\|[[:space:]]*sh' /work/vps/phases/phase1/08_network_firewall.sh
+rm -rf /tmp/mock_ts_apt /tmp/mock_ts_repo /tmp/ts_keyring.gpg /tmp/ts.sources /tmp/ts.list /tmp/mock_ts_apt.log
+mkdir -p /tmp/mock_ts_apt /tmp/mock_ts_repo
+printf 'MOCK-TAILSCALE-GPG-KEYRING-BYTES\n' > /tmp/mock_ts_repo/trixie.noarmor.gpg
+printf 'deb https://pkgs.tailscale.com/stable/debian trixie main\n' > /tmp/ts.list
+cat > /tmp/mock_ts_apt/apt-get <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> /tmp/mock_ts_apt.log
+if [[ "$*" == *"install"* && "$*" == *"tailscale"* ]]; then
+  printf '#!/bin/sh\nexit 0\n' > /tmp/mock_ts_apt/tailscale
+  chmod +x /tmp/mock_ts_apt/tailscale
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_ts_apt/apt-get
+assert_ok "tailscale_install_apply installs via signed APT keyring + DEB822 .sources" bash -c '
+  export PATH="/tmp/mock_ts_apt:${PATH}"
+  export TAILSCALE_APT_BASE_URL="file:///tmp/mock_ts_repo"
+  export TAILSCALE_KEYRING_FILE="/tmp/ts_keyring.gpg"
+  export TAILSCALE_SOURCES_FILE="/tmp/ts.sources"
+  export TAILSCALE_LEGACY_LIST_FILE="/tmp/ts.list"
+  export TAILSCALE_DEBIAN_CODENAME="trixie"
+  export TAILSCALE_DEBIAN_ARCH="amd64"
+  export VPS_ARCHIVE_DIR="/tmp/mock_ts_apt/archives"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase1/08_network_firewall.sh
+  tailscale_install_apply >/dev/null 2>&1
+'
+assert_ok "Tailscale keyring downloaded with chmod 644" test "$(stat -c '%a' /tmp/ts_keyring.gpg)" = "644"
+assert_grep "Tailscale .sources enforces Signed-By keyring" '^Signed-By: /tmp/ts_keyring\.gpg$' /tmp/ts.sources
+assert_grep "Tailscale .sources targets trixie suite" '^Suites: trixie$' /tmp/ts.sources
+assert_ok "Legacy tailscale.list cleaned up after DEB822 migration" test ! -f /tmp/ts.list
+assert_grep "Tailscale install runs apt-get update" '^update ' /tmp/mock_ts_apt.log
+assert_grep "Tailscale install runs apt-get install tailscale" 'install -y -qq tailscale' /tmp/mock_ts_apt.log
 
 # ---------------------------------------------------------------------------
 # Suite C3: Phase 1 Block 5 (Swap) RAM detection, 1/4, 1/2, and [OK] skip
@@ -565,6 +605,33 @@ assert_grep "traefik .env defines TRAEFIK_DASHBOARD_DOMAIN" '^TRAEFIK_DASHBOARD_
 assert_grep "traefik docker-compose defines tailscale-only dashboard router" 'traefik-dashboard\.middlewares=tailscale-only@file,sec-headers@file' /tmp/srv/traefik/docker-compose.yml
 assert_grep "traefik docker-compose routes dashboard to api@internal" 'traefik-dashboard\.service=api@internal' /tmp/srv/traefik/docker-compose.yml
 assert_not_grep "traefik docker-compose omits conflicting CLI acme.email command" '--certificatesresolvers\.letsencrypt\.acme\.email' /tmp/srv/traefik/docker-compose.yml
+assert_grep "traefik.yml uses read-only docker-socket-proxy endpoint" 'endpoint: "tcp://traefik-socket-proxy:2375"' /tmp/srv/traefik/conf/traefik.yml
+assert_ok "traefik compose isolates docker.sock behind read-only socket-proxy on internal network" python3 - <<'PY'
+import yaml
+with open("/tmp/srv/traefik/docker-compose.yml", "r", encoding="utf-8") as f:
+    doc = yaml.safe_load(f)
+svcs = doc["services"]
+assert set(svcs.keys()) == {"traefik-socket-proxy", "traefik"}, f"Unexpected services: {set(svcs.keys())}"
+sp = svcs["traefik-socket-proxy"]
+tr = svcs["traefik"]
+assert sp["image"] == "tecnativa/docker-socket-proxy:v0.5.0", f"Unexpected socket-proxy image: {sp['image']}"
+assert tr["image"] == "traefik:v3.6.25", f"Unexpected traefik image: {tr['image']}"
+assert sp.get("read_only") is True
+assert "no-new-privileges:true" in sp.get("security_opt", [])
+assert "no-new-privileges:true" in tr.get("security_opt", [])
+assert "ports" not in sp, "socket-proxy must never publish host ports"
+assert "/var/run/docker.sock:/var/run/docker.sock:ro" in sp.get("volumes", [])
+assert not any("docker.sock" in v for v in tr.get("volumes", [])), f"traefik must NOT mount docker.sock: {tr.get('volumes')}"
+assert sp["networks"] == ["socket-proxy-net"], f"socket-proxy must only join socket-proxy-net: {sp['networks']}"
+assert "socket-proxy-net" in tr["networks"]
+assert "traefik-socket-proxy" in tr.get("depends_on", [])
+env = sp["environment"]
+for k in ("CONTAINERS", "NETWORKS", "EVENTS", "INFO", "PING", "VERSION"):
+    assert env[k] == 1, f"Expected {k}=1, got {env.get(k)}"
+for k in ("POST", "EXEC", "SECRETS", "IMAGES", "VOLUMES", "BUILD", "SYSTEM"):
+    assert env[k] == 0, f"Expected {k}=0, got {env.get(k)}"
+assert doc["networks"]["socket-proxy-net"].get("internal") is True
+PY
 
 # Test Case C6b: Interactive Custom Domain + Cloudflare DNS-01 valid HTTPS certs
 rm -rf /tmp/srv/traefik_custom /tmp/test_custom_master.env
@@ -954,7 +1021,7 @@ assert_ok "resolve_vps_timezone reads /etc/timezone then falls back to UTC" bash
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== Suite G: Section 7.3 (Phase 1 Host Hardening) ==="
-# Test Case 3.2 (Guard): refuse PermitRootLogin no when admin user has no authorized_keys
+# Test Case 3.2 (Guard A): refuse PermitRootLogin no when admin user has no authorized_keys
 userdel -r deploy >/dev/null 2>&1 || true
 rm -f /etc/sudoers.d/90-vps-onboard-deploy /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 rm -f /root/.ssh/authorized_keys
@@ -962,13 +1029,31 @@ OUT_G_GUARD="/tmp/out_g_guard.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes GITHUB_USER="" \
   /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_GUARD" 2>&1
 assert_ok "Admin user deploy created" id -u deploy >/dev/null 2>&1
-assert_ok "Admin user deploy in sudo and docker groups" bash -c 'id -nG deploy | grep -qw sudo && id -nG deploy | grep -qw docker'
+assert_ok "Admin user deploy in sudo group and NOT in docker group by default" bash -c 'id -nG deploy | grep -qw sudo && ! id -nG deploy | grep -qw docker'
 assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
+assert_not_grep "Sudoers drop-in has no NOPASSWD by default" 'NOPASSWD' /etc/sudoers.d/90-vps-onboard-deploy
 assert_grep "Root SSH lock refused without valid admin key" 'Refusing to lock root SSH' "$OUT_G_GUARD"
 assert_ok "99-vps-onboard-root.conf was NOT created when keys empty" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 
-# Test Case 3.2 (Success): with valid key, root SSH lock succeeds and sshd -t passes
+# Test Case 3.2 (Guard B): with valid key but NO sudo password (and ADMIN_SUDO_NOPASSWD=false), refuse root lock
 mkdir -p /home/deploy/.ssh && chmod 700 /home/deploy/.ssh
+cat /tmp/test_id_ed25519_3.pub > /home/deploy/.ssh/authorized_keys
+chmod 600 /home/deploy/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+OUT_G_NOPW="/tmp/out_g_nopw.log"
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_NOPW" 2>&1
+assert_grep "Root SSH lock refused when admin user has no sudo password" 'requires a sudo password .* has no password set yet' "$OUT_G_NOPW"
+assert_ok "99-vps-onboard-root.conf NOT created without usable sudo password" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+
+# Test Case 3.2 (Success): with valid key AND sudo password (via ADMIN_PASSWORD_HASH), root SSH lock succeeds
+DEPLOY_PW_HASH="$(openssl passwd -6 'StrongSudoPass123!')"
+userdel -r deploy >/dev/null 2>&1 || true
+rm -f /etc/sudoers.d/90-vps-onboard-deploy
+OUT_G_PW_SETUP="/tmp/out_g_pw_setup.log"
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy ADMIN_PASSWORD_HASH="$DEPLOY_PW_HASH" LOCK_ROOT_SSH=no GITHUB_USER="" \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_PW_SETUP" 2>&1
+assert_ok "ADMIN_PASSWORD_HASH sets usable sudo password" bash -c 'test "$(passwd -S deploy | awk "{print \$2}")" = "P"'
 cat /tmp/test_id_ed25519_3.pub > /home/deploy/.ssh/authorized_keys
 chmod 600 /home/deploy/.ssh/authorized_keys
 chown -R deploy:deploy /home/deploy/.ssh
@@ -978,6 +1063,16 @@ ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
 assert_ok "99-vps-onboard-root.conf created" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 assert_ok "sshd -t passes after root lock" sshd -t
 assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
+
+# Test Case 3.2 (Opt-in & downgrade): ADMIN_SUDO_NOPASSWD=true + ADMIN_DOCKER_GROUP=true works when opted in, and resets cleanly
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy ADMIN_SUDO_NOPASSWD=true ADMIN_DOCKER_GROUP=true LOCK_ROOT_SSH=no \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >/tmp/out_g_optin.log 2>&1
+assert_ok "Opt-in ADMIN_DOCKER_GROUP=true adds deploy to docker group" bash -c 'id -nG deploy | grep -qw docker'
+assert_grep "Opt-in ADMIN_SUDO_NOPASSWD=true writes NOPASSWD:ALL" 'NOPASSWD:ALL' /etc/sudoers.d/90-vps-onboard-deploy
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy ADMIN_SUDO_NOPASSWD=false ADMIN_DOCKER_GROUP=false LOCK_ROOT_SSH=no \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >/tmp/out_g_optout.log 2>&1
+assert_ok "Resetting ADMIN_DOCKER_GROUP=false removes deploy from docker group" bash -c '! id -nG deploy | grep -qw docker'
+assert_not_grep "Resetting ADMIN_SUDO_NOPASSWD=false removes NOPASSWD" 'NOPASSWD' /etc/sudoers.d/90-vps-onboard-deploy
 
 # Test Case 3.2b: System APT update & upgrade (mocked apt-get + stamp idempotency)
 MOCK_APT="/tmp/mock_apt_bin"
@@ -1063,6 +1158,16 @@ certificatesResolvers:
       httpChallenge:
         entryPoint: web
 EOF
+cat > /tmp/test_srv/traefik/docker-compose.yml <<'EOF'
+# Managed by VPS-Onboard — legacy Traefik Compose without socket-proxy
+services:
+  traefik:
+    image: traefik:v3.6
+    container_name: traefik
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./conf/traefik.yml:/etc/traefik/traefik.yml:ro
+EOF
 : > /tmp/test_srv/traefik/.env
 chmod 600 /tmp/test_srv/traefik/.env
 
@@ -1075,7 +1180,10 @@ CF_DNS_API_TOKEN=test_cf_token \
 assert_grep "middlewares.yml defines tailscale-only" 'tailscale-only:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_grep "middlewares.yml defines sec-headers" 'sec-headers:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_ok "dns01 creates traefik.yml.bak backup" test -f /tmp/test_srv/traefik/conf/traefik.yml.bak
+assert_ok "hardening migration creates docker-compose.yml.bak backup" test -f /tmp/test_srv/traefik/docker-compose.yml.bak
 assert_grep "dns01 injects cloudflare provider" 'provider: cloudflare' /tmp/test_srv/traefik/conf/traefik.yml
+assert_grep "hardening migration injects docker-socket-proxy endpoint" 'endpoint: "tcp://traefik-socket-proxy:2375"' /tmp/test_srv/traefik/conf/traefik.yml
+assert_grep "hardening migration upgrades compose to traefik-socket-proxy" 'container_name: traefik-socket-proxy' /tmp/test_srv/traefik/docker-compose.yml
 
 # Test Case H2: Traefik hardening upgrade from example.com placeholder + Pi-hole drift sync
 rm -rf /tmp/test_upgrade_srv
@@ -1245,7 +1353,13 @@ openbot_doc = compiled[f"{srv}/openbot"]
 openbot_svcs = openbot_doc["services"]
 assert set(openbot_svcs.keys()) == {"openbot"}, f"Expected single openbot service, got {set(openbot_svcs.keys())}"
 ob_svc = openbot_svcs["openbot"]
-assert ob_svc["image"] == "ghcr.io/nightly-labs/openbot:latest", f"Unexpected openbot image: {ob_svc['image']}"
+assert ob_svc["image"] == "ghcr.io/nightly-labs/openbot:0.88.0", f"Unexpected openbot image: {ob_svc['image']}"
+
+# 4.5a All generated service images across Phases 3 & 4 must be explicitly pinned (no :latest or :main)
+for sdir, doc in compiled.items():
+    for sname, sdef in doc["services"].items():
+        img = sdef["image"]
+        assert not img.endswith(":latest") and not img.endswith(":main"), f"Unpinned moving image tag on {sname}: {img}"
 seccomp_path = f"{srv}/openbot/seccomp.json"
 assert os.path.isfile(seccomp_path), f"Missing {seccomp_path}"
 with open(seccomp_path, "r", encoding="utf-8") as f:
@@ -1318,7 +1432,7 @@ PY
 
 assert_ok "01-init-databases.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/01-init-databases.sh
 
-# Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to ghcr.io/nightly-labs/openbot:latest
+# Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to pinned ghcr.io/nightly-labs/openbot:0.88.0
 rm -rf /tmp/test_openbot_migrate
 mkdir -p /tmp/test_openbot_migrate/infra /tmp/test_openbot_migrate/openbot
 cp /tmp/test_srv/infra/.env /tmp/test_openbot_migrate/infra/.env
@@ -1332,8 +1446,8 @@ ENABLE_OPENBOT=yes \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 4 --only openbot --non-interactive >/tmp/out_h_ob_migrate.log 2>&1
 assert_ok "Legacy OPENBOT_IMAGE=openbot:latest migration exits 0" test "$?" -eq 0
-assert_grep "Legacy migration updates master .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/infra/.env
-assert_grep "Legacy migration updates service .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:latest$' /tmp/test_openbot_migrate/openbot/.env
+assert_grep "Legacy migration updates master .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:0\.88\.0$' /tmp/test_openbot_migrate/infra/.env
+assert_grep "Legacy migration updates service .env OPENBOT_IMAGE" '^OPENBOT_IMAGE=ghcr\.io/nightly-labs/openbot:0\.88\.0$' /tmp/test_openbot_migrate/openbot/.env
 
 # Test Case 4.8: Strict Tailscale 9090 binding guard for Prometheus
 rm -rf /tmp/test_prom_guard

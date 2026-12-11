@@ -59,13 +59,13 @@ If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host
 │   │   ├── 04_timezone_ntp.sh              # VPS_TIMEZONE resolution + systemd-timesyncd
 │   │   ├── 05_swap.sh                      # Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM) & swappiness
 │   │   ├── 06_disk_layout.sh               # OpenBot loop image (45G Linux reserve + auto remainder), /srv layout & .env
-│   │   ├── 07_ssh.sh                       # Admin user (sudo/docker) -> SSH keys -> hardening -> root lock
-│   │   ├── 08_network_firewall.sh          # Tailscale, Tailscale DNS & UFW allow-list
+│   │   ├── 07_ssh.sh                       # Admin user (sudo, password required by default) -> SSH keys -> hardening -> root lock
+│   │   ├── 08_network_firewall.sh          # Tailscale (signed APT repo), Tailscale DNS & UFW allow-list
 │   │   └── 09_fail2ban.sh                  # systemd-backend sshd jail ignoring 100.64.0.0/10
 │   ├── phase2/                             # Phase 2: Docker & Traefik
 │   │   ├── run.sh
 │   │   ├── 01_docker.sh                    # Docker CE + Compose, daemon.json local log driver, networks
-│   │   ├── 02_traefik.sh                   # Traefik v3 multi-signal detection & /srv/traefik scaffold
+│   │   ├── 02_traefik.sh                   # Traefik v3 detection ("Do Not Touch") & /srv/traefik scaffold (+ read-only docker-socket-proxy)
 │   │   └── 03_traefik_hardening.sh         # Dynamic middlewares (tailscale-only@file, sec-headers@file) & DNS-01
 │   ├── phase3/                             # Phase 3: Core Data, DNS & Observability
 │   │   ├── run.sh
@@ -134,6 +134,7 @@ sudo ./install.sh --non-interactive --skip-agents-cli
 
 No secrets are embedded in any script:
 - On first run, `install.sh` copies `.env.example` to `/srv/infra/.env` (`chmod 600`) and replaces every `CHANGE_ME_*` placeholder with a cryptographic random hex secret (`openssl rand -hex 24`). Subsequent runs append newly added keys from `.env.example` without overwriting existing values.
+- The non-root admin user (`ADMIN_USER`, default `deploy`) requires a sudo password by default (`ADMIN_SUDO_NOPASSWD=false`) and is **not** added to the `docker` group by default (`ADMIN_DOCKER_GROUP=false`; use `sudo docker`). Adding a user to the `docker` group is equivalent to passwordless root on the host and is strictly opt-in.
 - Service modules generate scoped `.env` files (`chmod 600`) under `/srv/traefik/.env`, `/srv/data/postgres/.env`, `/srv/data/redis/.env`, `/srv/infra/pihole/.env`, `/srv/infra/prometheus/.env`, `/srv/windmill/.env`, and `/srv/openbot/.env`.
 - Observability uses split retention: lean Prometheus (`3d` / `2GB` local TSDB, `60s` scrape, no Grafana on VPS) pushes via `remote_write` over Tailscale to a local PC receiver (see `examples/local-observability-receiver/`).
 

@@ -83,7 +83,7 @@ pihole_apply() {
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export TRAEFIK_NET_NAME="${TRAEFIK_NET_NAME:-traefik-net}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
-  export PIHOLE_IMAGE="${PIHOLE_IMAGE:-pihole/pihole:latest}"
+  export PIHOLE_IMAGE="${PIHOLE_IMAGE:-pihole/pihole:2026.11.0}"
   export PIHOLE_MEM_LIMIT="${PIHOLE_MEM_LIMIT:-384m}"
   export PIHOLE_SWAP_ADD="${PIHOLE_SWAP_ADD:-128m}"
   export PIHOLE_MEMSWAP_LIMIT

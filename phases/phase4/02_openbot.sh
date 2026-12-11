@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 4 Block 2: OpenBot (/srv/openbot)
-# - Runs ghcr.io/nightly-labs/openbot:latest with custom seccomp.json + no-new-privileges:true
+# - Runs ghcr.io/nightly-labs/openbot (pinned release tag) with custom seccomp.json + no-new-privileges:true
 # - Configures shm_size (1g), stop_grace_period (60s), and binds both /data
 #   (/srv/openbot/workspace/data) and /workspace (/srv/openbot/workspace) inside
 #   the isolated openbot.img ext4 loop disk (owned by UID:GID 1000:1000)
@@ -702,7 +702,7 @@ openbot_apply() {
   local dir srv_root default_image
   dir="$(openbot_dir)"
   srv_root="${SRV_ROOT:-/srv}"
-  default_image="ghcr.io/nightly-labs/openbot:latest"
+  default_image="ghcr.io/nightly-labs/openbot:0.88.0"
   export OPENBOT_UID="${OPENBOT_UID:-1000}"
   export OPENBOT_GID="${OPENBOT_GID:-1000}"
   mkdir -p "${dir}/workspace" "${dir}/workspace/data" || return 1
@@ -728,7 +728,7 @@ openbot_apply() {
     fi
   fi
 
-  export OPENBOT_SECCOMP_URL="${OPENBOT_SECCOMP_URL:-https://raw.githubusercontent.com/nightly-labs/openbot/main/docker/seccomp.json}"
+  export OPENBOT_SECCOMP_URL="${OPENBOT_SECCOMP_URL:-https://raw.githubusercontent.com/nightly-labs/openbot/v0.88.0/docker/seccomp.json}"
   export OPENBOT_SHM_SIZE="${OPENBOT_SHM_SIZE:-1g}"
   export OPENBOT_STOP_GRACE_PERIOD="${OPENBOT_STOP_GRACE_PERIOD:-60s}"
   export OPENBOT_GIT_NAME="${OPENBOT_GIT_NAME:-openbot}"

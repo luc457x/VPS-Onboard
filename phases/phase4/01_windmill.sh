@@ -164,7 +164,8 @@ windmill_apply() {
   export TRAEFIK_NET_NAME="${TRAEFIK_NET_NAME:-traefik-net}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
 
-  export WINDMILL_IMAGE="${WINDMILL_IMAGE:-ghcr.io/windmill-labs/windmill:main}"
+  export WINDMILL_IMAGE="${WINDMILL_IMAGE:-ghcr.io/windmill-labs/windmill:1.907.0}"
+  export WINDMILL_LSP_IMAGE="${WINDMILL_LSP_IMAGE:-ghcr.io/windmill-labs/windmill-lsp@sha256:4e76621383915a938b8d45a9fab4bf4b8769068a73c079fccbbbc23be8da092e}"
   export WINDMILL_DOMAIN
   WINDMILL_DOMAIN="$(_windmill_expected_domain)"
   export TRAEFIK_CERT_RESOLVER
@@ -220,7 +221,7 @@ windmill_apply() {
 
   render_env_file "${dir}/.env" \
     VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
-    WINDMILL_IMAGE WINDMILL_DOMAIN TRAEFIK_CERT_RESOLVER WINDMILL_WORKERS \
+    WINDMILL_IMAGE WINDMILL_LSP_IMAGE WINDMILL_DOMAIN TRAEFIK_CERT_RESOLVER WINDMILL_WORKERS \
     WINDMILL_DB_NAME WINDMILL_DB_USER WINDMILL_DB_PASSWORD \
     WINDMILL_SERVER_MEM_LIMIT WINDMILL_SERVER_MEMSWAP_LIMIT \
     WINDMILL_WORKER_MEM_LIMIT WINDMILL_WORKER_MEMSWAP_LIMIT \
@@ -304,7 +305,7 @@ EOF
     cat >> "$compose_file" <<'EOF'
 
   windmill_lsp:
-    image: ghcr.io/windmill-labs/windmill-lsp:latest
+    image: ${WINDMILL_LSP_IMAGE}
     container_name: windmill_lsp
     restart: unless-stopped
     environment:

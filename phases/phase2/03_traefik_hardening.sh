@@ -33,6 +33,10 @@ traefik_hardening_check() {
   local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
   local compose_file="${TRAEFIK_DIR}/docker-compose.yml"
   if _traefik_is_managed_static "$static_cfg"; then
+    grep -Fq 'tcp://traefik-socket-proxy:2375' "$static_cfg" || return 1
+    if _traefik_is_managed_compose "$compose_file"; then
+      grep -Fq 'container_name: traefik-socket-proxy' "$compose_file" || return 1
+    fi
     local acme_mode=""
     acme_mode="$(traefik_effective_acme_mode)"
     if [[ "$acme_mode" == "dns01" ]]; then
@@ -135,7 +139,9 @@ EOF
     [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
     local needs_static_rewrite=0
 
-    if [[ "$acme_mode" == "dns01" ]] && (! grep -Fq 'dnsChallenge:' "$static_cfg" || ! grep -Fq "provider: ${dns_prov}" "$static_cfg"); then
+    if ! grep -Fq 'tcp://traefik-socket-proxy:2375' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif [[ "$acme_mode" == "dns01" ]] && (! grep -Fq 'dnsChallenge:' "$static_cfg" || ! grep -Fq "provider: ${dns_prov}" "$static_cfg"); then
       needs_static_rewrite=1
     elif [[ "$acme_mode" == "tailscale" ]] && ! grep -Fq 'tailscale: {}' "$static_cfg"; then
       needs_static_rewrite=1
@@ -167,6 +173,8 @@ EOF
     if _traefik_is_managed_compose "$compose_file"; then
       local needs_compose_rewrite=0
       if grep -Fq -- '--certificatesresolvers.letsencrypt.acme.email=' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif ! grep -Fq 'container_name: traefik-socket-proxy' "$compose_file"; then
         needs_compose_rewrite=1
       elif traefik_is_tailscale_mode && ! grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
         needs_compose_rewrite=1

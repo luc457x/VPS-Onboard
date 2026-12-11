@@ -32,7 +32,7 @@ redis_apply() {
 
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
-  export REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
+  export REDIS_IMAGE="${REDIS_IMAGE:-redis:7.4.12-alpine}"
   export REDIS_MEM_LIMIT="${REDIS_MEM_LIMIT:-382m}"
   export REDIS_SWAP_ADD="${REDIS_SWAP_ADD:-128m}"
   export REDIS_MEMSWAP_LIMIT

@@ -53,7 +53,7 @@ Available Phases & Modules:
     - timezone (ntp, tz)      VPS_TIMEZONE resolution + systemd-timesyncd
     - swap (3)                Dynamic RAM-based swap (1x, 1/2, or 1/4 RAM), fstab & vm.swappiness
     - disk (4)                OpenBot loop-image isolation (auto remainder after 45G Linux reserve), /srv layout & .env
-    - ssh (1)                 Admin user (sudo/docker) → SSH key import → key-only hardening → guarded root lock
+    - ssh (1)                 Admin user (sudo) → SSH key import → key-only hardening → guarded root lock
     - admin-user (admin)      Standalone: admin user provisioning + guarded root SSH lockdown
     - network (2)             Tailscale install/up, Tailscale DNS & UFW allow-list
     - fail2ban (f2b)          systemd-backend sshd jail ignoring Tailscale CGNAT

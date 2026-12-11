@@ -394,7 +394,7 @@ EOF
 
 # ---------------------------------------------------------------------------
 # Unified Phase 1 SSH flow (admin user first):
-#   1A. Create non-root admin user (sudo + docker)
+#   1A. Create non-root admin user (sudo with password by default; NOPASSWD & docker group opt-in)
 #   1B. Import SSH public keys directly into that user's authorized_keys
 #   1C. Key-only SSH hardening (PasswordAuthentication no)
 #   1D. Guarded root SSH lockdown (PermitRootLogin no)
@@ -406,15 +406,98 @@ _SSH_TARGET_USER="${SUDO_USER:-root}"
 _SSH_ADMIN_SELECTED=0
 _NONROOT_LOCK_USER=""
 
+_admin_is_true() {
+  case "${1,,}" in
+    yes|y|true|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_admin_nopasswd_enabled() {
+  _admin_is_true "${ADMIN_SUDO_NOPASSWD:-false}"
+}
+
+_admin_docker_group_enabled() {
+  _admin_is_true "${ADMIN_DOCKER_GROUP:-false}"
+}
+
+_admin_user_has_password() {
+  local user="$1"
+  local status=""
+  status="$(passwd -S "$user" 2>/dev/null | awk '{print $2}' || true)"
+  [[ "$status" == "P" ]]
+}
+
+_admin_sudoers_matches_policy() {
+  local sudoers_file="$1"
+  local user="$2"
+  [[ -f "$sudoers_file" ]] || return 1
+  if _admin_nopasswd_enabled; then
+    grep -Eq "^${user}[[:space:]]+ALL=\(ALL(:ALL)?\)[[:space:]]+NOPASSWD:ALL$" "$sudoers_file"
+  else
+    grep -Eq "^${user}[[:space:]]+ALL=\(ALL(:ALL)?\)[[:space:]]+ALL$" "$sudoers_file" \
+      && ! grep -Fq "NOPASSWD" "$sudoers_file"
+  fi
+}
+
+_admin_user_can_sudo() {
+  local user="$1"
+  local sudoers_file="${SUDOERS_DIR}/90-vps-onboard-${user}"
+  if [[ -f "$sudoers_file" ]] && grep -Eq "^${user}[[:space:]]+ALL=\(ALL(:ALL)?\)[[:space:]]+NOPASSWD:ALL$" "$sudoers_file"; then
+    return 0
+  fi
+  _admin_user_has_password "$user"
+}
+
+_ssh_prompt_admin_password() {
+  local user="$1"
+  local pw1="" pw2=""
+  log_info "Set a sudo password for '${user}' (required because ADMIN_SUDO_NOPASSWD=false; SSH stays key-only)."
+  printf 'Sudo password for %s (min 8 chars; Enter to skip and set later with passwd %s): ' "$user" "$user" >&2
+  if [[ -t 0 ]]; then
+    IFS= read -rs pw1 || true
+    printf '\n' >&2
+  else
+    IFS= read -r pw1 || true
+  fi
+  if [[ -z "$pw1" ]]; then
+    log_warn "No sudo password set for '${user}' yet. Run 'passwd ${user}' before locking root SSH."
+    return 0
+  fi
+  if [[ "${#pw1}" -lt 8 ]]; then
+    log_err "Sudo password must be at least 8 characters."
+    return 1
+  fi
+  printf 'Confirm sudo password for %s: ' "$user" >&2
+  if [[ -t 0 ]]; then
+    IFS= read -rs pw2 || true
+    printf '\n' >&2
+  else
+    IFS= read -r pw2 || true
+  fi
+  if [[ "$pw1" != "$pw2" ]]; then
+    log_err "Passwords did not match."
+    return 1
+  fi
+  printf '%s:%s\n' "$user" "$pw1" | chpasswd || return 1
+  log_ok "Sudo password set for '${user}'."
+  return 0
+}
+
 admin_user_check() {
   local user="${ADMIN_USER:-deploy}"
   id -u "$user" >/dev/null 2>&1 || return 1
 
   local groups=""
   groups=" $(id -nG "$user" 2>/dev/null || true) "
-  [[ "$groups" == *" sudo "* && "$groups" == *" docker "* ]] || return 1
+  [[ "$groups" == *" sudo "* ]] || return 1
+  if _admin_docker_group_enabled; then
+    [[ "$groups" == *" docker "* ]] || return 1
+  else
+    [[ "$groups" != *" docker "* ]] || return 1
+  fi
 
-  [[ -f "${SUDOERS_DIR}/90-vps-onboard-${user}" ]] || return 1
+  _admin_sudoers_matches_policy "${SUDOERS_DIR}/90-vps-onboard-${user}" "$user" || return 1
 
   local home_dir=""
   home_dir="$(getent passwd "$user" | cut -d: -f6)"
@@ -424,10 +507,17 @@ admin_user_check() {
 
 admin_user_status() {
   local user="${ADMIN_USER:-deploy}"
+  local sudo_policy="password required"
+  _admin_nopasswd_enabled && sudo_policy="NOPASSWD:ALL (opt-in)"
+  local docker_policy="no (use 'sudo docker'; docker group is root-equivalent)"
+  _admin_docker_group_enabled && docker_policy="yes (opt-in; root-equivalent)"
+
   if ! id -u "$user" >/dev/null 2>&1; then
-    log_info "Admin user '${user}' does not exist."
+    log_info "Admin user '${user}' does not exist (target policy: sudo=${sudo_policy}, docker group=${docker_policy})."
   else
-    log_info "Admin user '${user}' exists; groups: $(id -nG "$user" 2>/dev/null || true)"
+    local pw_state="not set"
+    _admin_user_has_password "$user" && pw_state="set"
+    log_info "Admin user '${user}' exists; groups: $(id -nG "$user" 2>/dev/null || true); sudo password: ${pw_state} (target policy: sudo=${sudo_policy}, docker group=${docker_policy})."
   fi
 }
 
@@ -439,25 +529,57 @@ admin_user_apply() {
   fi
 
   getent group sudo >/dev/null 2>&1 || groupadd sudo || return 1
-  getent group docker >/dev/null 2>&1 || groupadd docker || return 1
+  local target_groups="sudo"
+  if _admin_docker_group_enabled; then
+    getent group docker >/dev/null 2>&1 || groupadd docker || return 1
+    target_groups="sudo,docker"
+    log_warn "Adding '${user}' to the 'docker' group (ADMIN_DOCKER_GROUP=true). Note: docker group membership is root-equivalent on the host."
+  fi
 
   if ! id -u "$user" >/dev/null 2>&1; then
-    useradd -m -s /bin/bash -G sudo,docker "$user" || return 1
-    log_info "Created user '${user}' with groups sudo, docker."
+    useradd -m -s /bin/bash -G "$target_groups" "$user" || return 1
+    log_info "Created user '${user}' with group(s): ${target_groups}."
   else
-    usermod -aG sudo,docker "$user" || return 1
-    log_info "Added '${user}' to groups sudo, docker."
+    usermod -aG "$target_groups" "$user" || return 1
+    if ! _admin_docker_group_enabled && id -nG "$user" 2>/dev/null | grep -qw docker; then
+      gpasswd -d "$user" docker >/dev/null 2>&1 || true
+      log_info "Removed '${user}' from root-equivalent 'docker' group (ADMIN_DOCKER_GROUP=false; use 'sudo docker')."
+    fi
+    log_info "Ensured '${user}' is in group(s): ${target_groups}."
   fi
 
   mkdir -p "$SUDOERS_DIR" || return 1
   local sudoers_file="${SUDOERS_DIR}/90-vps-onboard-${user}"
-  printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > "$sudoers_file" || return 1
+  if [[ -f "$sudoers_file" ]]; then
+    archive_config_file "$sudoers_file" "ssh" || true
+  fi
+  if _admin_nopasswd_enabled; then
+    log_warn "Granting passwordless sudo (NOPASSWD:ALL) to '${user}' (ADMIN_SUDO_NOPASSWD=true)."
+    printf '%s ALL=(ALL:ALL) NOPASSWD:ALL\n' "$user" > "$sudoers_file" || return 1
+  else
+    printf '%s ALL=(ALL:ALL) ALL\n' "$user" > "$sudoers_file" || return 1
+  fi
   chmod 0440 "$sudoers_file" || return 1
   if cmd_exists visudo; then
     if ! visudo -cf "$sudoers_file" >/dev/null 2>&1; then
       log_err "visudo validation failed for ${sudoers_file}; removing."
       rm -f "$sudoers_file"
       return 1
+    fi
+  fi
+
+  if ! _admin_nopasswd_enabled && ! _admin_user_has_password "$user"; then
+    if [[ -n "${ADMIN_PASSWORD_HASH:-}" ]]; then
+      if [[ "${ADMIN_PASSWORD_HASH}" != \$* ]]; then
+        log_err "ADMIN_PASSWORD_HASH must be a crypt hash (e.g. generated with 'openssl passwd -6')."
+        return 1
+      fi
+      printf '%s:%s\n' "$user" "$ADMIN_PASSWORD_HASH" | chpasswd -e || return 1
+      log_ok "Applied ADMIN_PASSWORD_HASH for '${user}'."
+    elif is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      run_with_retry "Set sudo password for '${user}'" _ssh_prompt_admin_password "$user" || true
+    else
+      log_warn "Admin user '${user}' requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet. Run 'passwd ${user}' (or provide ADMIN_PASSWORD_HASH / opt-in ADMIN_SUDO_NOPASSWD=true) before locking root SSH."
     fi
   fi
 
@@ -545,6 +667,11 @@ root_ssh_lock_apply() {
   key_count="${key_count:-0}"
   if [[ "$key_count" -lt 1 ]]; then
     log_err "Refusing to lock root SSH: ${auth_file} has no valid SSH public keys (anti-lockout guard)."
+    return 1
+  fi
+
+  if ! _admin_user_can_sudo "$user"; then
+    log_err "Refusing to lock root SSH: admin user '${user}' requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet (anti-lockout guard). Run 'passwd ${user}' first or set ADMIN_SUDO_NOPASSWD=true."
     return 1
   fi
 
@@ -654,13 +781,17 @@ _ssh_step_admin_user() {
   local user="${ADMIN_USER:-deploy}"
 
   if admin_user_check; then
-    log_ok "Admin user '${user}' (sudo, docker) — already configured."
+    local grp_desc="sudo"
+    _admin_docker_group_enabled && grp_desc="sudo, docker"
+    local sudo_desc="password required"
+    _admin_nopasswd_enabled && sudo_desc="NOPASSWD:ALL"
+    log_ok "Admin user '${user}' (${grp_desc}; ${sudo_desc}) — already configured."
     COUNT_OK=$((COUNT_OK + 1))
     _SSH_TARGET_USER="$user"
     _SSH_ADMIN_SELECTED=1
     if prompt_reconfigure \
       "Admin user '${user}'" \
-      "Reconfigure admin user '${user}' (refresh groups/sudoers or switch admin user)?" \
+      "Reconfigure admin user '${user}' (refresh groups/sudoers/password or switch admin user)?" \
       "Skip (default) to keep '${user}' untouched."; then
       local old_user="$user"
       if is_interactive; then
@@ -700,8 +831,8 @@ _ssh_step_admin_user() {
   admin_user_status
   if prompt_yn_or_env \
     "ENABLE_ADMIN_USER" \
-    "Create a non-root login user (sudo + docker) BEFORE adding SSH keys?" \
-    "Skip to keep using '${SUDO_USER:-root}' or if you manage users externally."; then
+    "Create a non-root login user (sudo; password required by default) BEFORE adding SSH keys?" \
+    "Skip to keep using '${SUDO_USER:-root}' or if you manage users externally. Note: 'docker' group is root-equivalent and opt-in (ADMIN_DOCKER_GROUP=true)."; then
     local ev="${ENABLE_ADMIN_USER:-ask}"
     if is_interactive && { [[ -z "$ev" ]] || [[ "${ev,,}" == "ask" ]]; }; then
       if ! run_with_retry "Admin username" _ssh_prompt_admin_username; then
@@ -891,6 +1022,21 @@ _ssh_step_root_lock() {
       *)
         log_skip "Root SSH login lockdown — skipped (no non-root user with verified SSH keys)."
         COUNT_SKIP=$((COUNT_SKIP + 1))
+        ;;
+    esac
+    return 0
+  fi
+
+  if ! _admin_user_can_sudo "$_NONROOT_LOCK_USER"; then
+    local lv="${LOCK_ROOT_SSH:-ask}"
+    case "${lv,,}" in
+      yes|y|true|1)
+        log_err "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet (anti-lockout guard). Run 'passwd ${_NONROOT_LOCK_USER}' first or set ADMIN_SUDO_NOPASSWD=true."
+        COUNT_WARN=$((COUNT_WARN + 1))
+        ;;
+      *)
+        log_warn "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' has no sudo password set yet (anti-lockout guard). Run 'passwd ${_NONROOT_LOCK_USER}' first or set ADMIN_SUDO_NOPASSWD=true."
+        COUNT_WARN=$((COUNT_WARN + 1))
         ;;
     esac
     return 0

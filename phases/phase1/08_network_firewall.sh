@@ -6,6 +6,10 @@
 #   while keeping port 53 (Pi-hole DNS) closed on public interfaces.
 
 RESOLV_CONF_FILE="${RESOLV_CONF_FILE:-/etc/resolv.conf}"
+TAILSCALE_KEYRING_FILE="${TAILSCALE_KEYRING_FILE:-/usr/share/keyrings/tailscale-archive-keyring.gpg}"
+TAILSCALE_SOURCES_FILE="${TAILSCALE_SOURCES_FILE:-/etc/apt/sources.list.d/tailscale.sources}"
+TAILSCALE_LEGACY_LIST_FILE="${TAILSCALE_LEGACY_LIST_FILE:-/etc/apt/sources.list.d/tailscale.list}"
+TAILSCALE_APT_BASE_URL="${TAILSCALE_APT_BASE_URL:-https://pkgs.tailscale.com/stable/debian}"
 
 # ---------------------------------------------------------------------------
 # 2A. Tailscale Install & Connection
@@ -19,11 +23,68 @@ tailscale_install_status() {
 }
 
 tailscale_install_apply() {
-  if ! cmd_exists curl; then
+  if ! cmd_exists curl || [[ ! -f /etc/ssl/certs/ca-certificates.crt ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl || return 1
   fi
-  curl -fsSL https://tailscale.com/install.sh | sh
+
+  local codename="${TAILSCALE_DEBIAN_CODENAME:-}"
+  if [[ -z "$codename" ]]; then
+    codename="trixie"
+    if [[ -f /etc/os-release ]]; then
+      codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-trixie}")"
+    fi
+  fi
+  local arch="${TAILSCALE_DEBIAN_ARCH:-}"
+  if [[ -z "$arch" ]]; then
+    arch="$(dpkg --print-architecture)"
+  fi
+
+  local keyring_dir sources_dir tmp_key=""
+  keyring_dir="$(dirname "$TAILSCALE_KEYRING_FILE")"
+  sources_dir="$(dirname "$TAILSCALE_SOURCES_FILE")"
+  install -m 0755 -d "$keyring_dir" "$sources_dir" || return 1
+
+  tmp_key="$(mktemp "${keyring_dir}/.tailscale-keyring.tmp.XXXXXX")" || return 1
+  if ! curl -fsSL --max-time 30 "${TAILSCALE_APT_BASE_URL}/${codename}.noarmor.gpg" -o "$tmp_key"; then
+    rm -f "$tmp_key"
+    log_err "Failed to download Tailscale APT signing key from ${TAILSCALE_APT_BASE_URL}/${codename}.noarmor.gpg."
+    return 1
+  fi
+  if [[ ! -s "$tmp_key" ]]; then
+    rm -f "$tmp_key"
+    log_err "Downloaded Tailscale APT signing key is empty."
+    return 1
+  fi
+  chmod 0644 "$tmp_key" || { rm -f "$tmp_key"; return 1; }
+  mv "$tmp_key" "$TAILSCALE_KEYRING_FILE" || { rm -f "$tmp_key"; return 1; }
+
+  if [[ -f "$TAILSCALE_SOURCES_FILE" ]]; then
+    archive_config_file "$TAILSCALE_SOURCES_FILE" "tailscale" || true
+  fi
+  cat > "$TAILSCALE_SOURCES_FILE" <<EOF
+Types: deb
+URIs: ${TAILSCALE_APT_BASE_URL}
+Suites: ${codename}
+Components: main
+Architectures: ${arch}
+Signed-By: ${TAILSCALE_KEYRING_FILE}
+EOF
+  chmod 0644 "$TAILSCALE_SOURCES_FILE" || return 1
+
+  if [[ -f "$TAILSCALE_LEGACY_LIST_FILE" ]]; then
+    archive_config_file "$TAILSCALE_LEGACY_LIST_FILE" "tailscale" || true
+    safe_remove_file "$TAILSCALE_LEGACY_LIST_FILE" "replaced by tailscale.sources" || true
+    prune_old_archives "tailscale" "$(basename "$TAILSCALE_LEGACY_LIST_FILE")" || true
+  fi
+
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tailscale || return 1
+
+  if has_systemd; then
+    systemctl enable --now tailscaled || log_warn "Tailscale installed, but tailscaled could not be started automatically."
+  fi
+  cmd_exists tailscale
 }
 
 tailscale_connected_check() {

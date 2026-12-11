@@ -509,6 +509,7 @@ metrics:
 
 providers:
   docker:
+    endpoint: "tcp://traefik-socket-proxy:2375"
     exposedByDefault: false
     network: ${traefik_net}
   file:
@@ -566,13 +567,18 @@ EOF
 
 traefik_write_compose_file() {
   local compose_file="$1"
-  local traefik_image="${TRAEFIK_IMAGE:-traefik:v3.6}"
+  local traefik_image="${TRAEFIK_IMAGE:-traefik:v3.6.25}"
+  local socket_proxy_image="${TRAEFIK_SOCKET_PROXY_IMAGE:-tecnativa/docker-socket-proxy:v0.5.0}"
   local traefik_net="${TRAEFIK_NET_NAME:-traefik-net}"
   local internal_net="${INTERNAL_NET_NAME:-internal-net}"
   local traefik_mem="${TRAEFIK_MEM_LIMIT:-256m}"
   local traefik_swap="${TRAEFIK_SWAP_ADD:-256m}"
   local traefik_memswap=""
   traefik_memswap="$(calc_memswap_limit "$traefik_mem" "$traefik_swap" 2>/dev/null || printf '512m')"
+  local socket_proxy_mem="${TRAEFIK_SOCKET_PROXY_MEM_LIMIT:-64m}"
+  local socket_proxy_swap="${TRAEFIK_SOCKET_PROXY_SWAP_ADD:-64m}"
+  local socket_proxy_memswap=""
+  socket_proxy_memswap="$(calc_memswap_limit "$socket_proxy_mem" "$socket_proxy_swap" 2>/dev/null || printf '128m')"
   local traefik_tz="${VPS_TIMEZONE:-UTC}"
 
   local ts_mode=0
@@ -588,12 +594,59 @@ traefik_write_compose_file() {
   fi
 
   cat > "$compose_file" <<EOF
-# Managed by VPS-Onboard — Traefik v3 Compose
+# Managed by VPS-Onboard — Traefik v3 Compose (with read-only docker-socket-proxy)
 services:
+  traefik-socket-proxy:
+    image: ${socket_proxy_image}
+    container_name: traefik-socket-proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
+      - /var/lib/haproxy
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LOG_LEVEL: warning
+      CONTAINERS: 1
+      NETWORKS: 1
+      EVENTS: 1
+      INFO: 1
+      PING: 1
+      VERSION: 1
+      POST: 0
+      AUTH: 0
+      BUILD: 0
+      COMMIT: 0
+      CONFIGS: 0
+      DISTRIBUTION: 0
+      EXEC: 0
+      IMAGES: 0
+      NODES: 0
+      PLUGINS: 0
+      SECRETS: 0
+      SERVICES: 0
+      SESSION: 0
+      SWARM: 0
+      SYSTEM: 0
+      TASKS: 0
+      VOLUMES: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - socket-proxy-net
+    mem_limit: ${socket_proxy_mem}
+    memswap_limit: ${socket_proxy_memswap}
+
   traefik:
     image: ${traefik_image}
     container_name: traefik
     restart: unless-stopped
+    depends_on:
+      - traefik-socket-proxy
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - .env
     environment:
@@ -613,7 +666,6 @@ EOF
 
   cat >> "$compose_file" <<'EOF'
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./conf/traefik.yml:/etc/traefik/traefik.yml:ro
       - ./dynamic:/etc/traefik/dynamic:ro
       - ./acme/acme.json:/acme/acme.json
@@ -629,6 +681,7 @@ EOF
     networks:
       - traefik-net
       - internal-net
+      - socket-proxy-net
     mem_limit: ${traefik_mem}
     memswap_limit: ${traefik_memswap}
 EOF
@@ -659,6 +712,8 @@ networks:
   internal-net:
     external: true
     name: ${internal_net}
+  socket-proxy-net:
+    internal: true
 EOF
   chmod 644 "$compose_file" || return 1
 }
