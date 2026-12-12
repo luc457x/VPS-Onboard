@@ -55,12 +55,12 @@ git clone https://github.com/luc457x/VPS-Onboard.git /tmp/vps-onboard && sudo /t
 │   │   ├── run.sh
 │   │   ├── 01_postgres_pgvector.sh         # PostgreSQL 16 + pgvector + pg_monitor role (internal-net)
 │   │   ├── 02_redis.sh                     # Redis 7 with password auth & maxmemory guard (internal-net)
-│   │   ├── 03_pihole.sh                    # Pi-hole DNS bound strictly to ${TAILSCALE_IP}:53
-│   │   └── 04_prometheus_observability.sh  # Lean Prometheus (3d/2GB, 60s) + exporters + Tailscale remote_write
+│   │   ├── 03_pihole.sh                    # Pi-hole DNS bound strictly to ${TAILSCALE_IP}:53 + Traefik / -> /admin/ redirect
+│   │   └── 04_prometheus_observability.sh  # Lean Prometheus (3d/2GB, 60s, Traefik :8445 UI) + exporters + Tailscale remote_write
 │   ├── phase4/                             # Phase 4: Application & AI Stack
 │   │   ├── run.sh
 │   │   ├── 01_windmill.sh                  # Windmill server + 2 workers, optional LSP (tailscale-only UI)
-│   │   └── 02_openbot.sh                   # OpenBot container (4 GB max RAM + 2 GB max swap)
+│   │   └── 02_openbot.sh                   # OpenBot container (4 GB RAM + 2 GB swap) + isolated DinD sidecar (2 GB RAM)
 │   ├── phase5/                             # Phase 5: Automated Encrypted Cloudflare R2 Backups
 │   │   ├── run.sh
 │   │   ├── 01_restic_setup.sh              # Restic install, R2 repo init, backup & restore scripts

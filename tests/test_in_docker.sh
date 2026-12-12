@@ -724,6 +724,8 @@ elif [[ "$url" == *"cloudflare"* ]]; then
     printf '{"success":true,"result":{"id":"rec_pi"}}' > "$out_file"
   elif [[ "$method" == "POST" ]]; then
     cp "$data_file" /tmp/mock_dns_api/cf_post.json
+    cat "$data_file" >> /tmp/mock_dns_api/cf_posts.jsonl
+    printf '\n' >> /tmp/mock_dns_api/cf_posts.jsonl
     printf '{"success":true,"result":{"id":"rec_wm"}}' > "$out_file"
   fi
   printf '200'
@@ -753,7 +755,7 @@ with open("/tmp/mock_dns_api/hst_put.json") as f:
     d = json.load(f)
 assert d["overwrite"] is True
 names = [item["name"] for item in d["zone"]]
-assert names == ["pihole", "windmill"], f"Unexpected Hostinger zone names: {names}"
+assert names == ["pihole", "windmill", "prometheus", "postgres"], f"Unexpected Hostinger zone names: {names}"
 for item in d["zone"]:
     assert item["type"] == "A"
     assert item["records"] == [{"content": "100.80.90.100"}]
@@ -771,6 +773,7 @@ assert_grep "dns-records re-run logs [OK] and skips API" '\[OK\] Tailscale DNS A
 assert_ok "dns-records idempotent re-run made zero HTTP requests" test ! -s /tmp/mock_dns_api/requests.log
 
 # Test Case C6b3: Standalone Cloudflare --only dns-records (skips matching traefik, PUTs stale/proxied pihole, POSTs missing windmill)
+: > /tmp/mock_dns_api/cf_posts.jsonl
 PATH="/tmp/mock_dns_api:${PATH}" \
 TAILSCALE_IP=100.80.90.100 \
 ENABLE_DNS_AUTO_RECORDS=yes \
@@ -783,10 +786,13 @@ assert_ok "Cloudflare PUT & POST enforce proxied:false and Tailscale IP" python3
 import json
 with open("/tmp/mock_dns_api/cf_put.json") as f:
     put_d = json.load(f)
-with open("/tmp/mock_dns_api/cf_post.json") as f:
-    post_d = json.load(f)
+with open("/tmp/mock_dns_api/cf_posts.jsonl") as f:
+    posts = [json.loads(line) for line in f if line.strip()]
 assert put_d["name"] == "pihole.myvps.dev" and put_d["content"] == "100.80.90.100" and put_d["proxied"] is False
-assert post_d["name"] == "windmill.myvps.dev" and post_d["content"] == "100.80.90.100" and post_d["proxied"] is False
+post_names = {p["name"] for p in posts}
+assert post_names == {"windmill.myvps.dev", "prometheus.myvps.dev", "postgres.myvps.dev"}, f"Unexpected Cloudflare POSTs: {post_names}"
+for post_d in posts:
+    assert post_d["content"] == "100.80.90.100" and post_d["proxied"] is False
 PY
 
 # Test Case C6c: Interactive Tailscale MagicDNS + Native Tailscale TLS + downstream Pi-hole/Windmill
@@ -818,19 +824,27 @@ assert_grep "Tailscale mode sets TRAEFIK_CERT_RESOLVER=tailscale" '^TRAEFIK_CERT
 assert_grep "Tailscale traefik.yml defines tailscale certResolver" 'tailscale: \{\}' /tmp/srv/traefik_ts/conf/traefik.yml
 assert_grep "Tailscale traefik.yml defines pihole :8443 entrypoint" 'address: ":8443"' /tmp/srv/traefik_ts/conf/traefik.yml
 assert_grep "Tailscale traefik.yml defines traefik-ui :8444 entrypoint" 'address: ":8444"' /tmp/srv/traefik_ts/conf/traefik.yml
+assert_grep "Tailscale traefik.yml defines prometheus :8445 entrypoint" 'address: ":8445"' /tmp/srv/traefik_ts/conf/traefik.yml
+assert_not_grep "Tailscale traefik.yml removes unused openbot entrypoint" '^[[:space:]]*openbot:' /tmp/srv/traefik_ts/conf/traefik.yml
 assert_grep "Tailscale traefik compose mounts /var/run/tailscale:ro" '/var/run/tailscale:/var/run/tailscale:ro' /tmp/srv/traefik_ts/docker-compose.yml
 assert_grep "Tailscale traefik compose binds \${TAILSCALE_IP}:8443:8443" '\$\{TAILSCALE_IP\}:8443:8443' /tmp/srv/traefik_ts/docker-compose.yml
+assert_grep "Tailscale traefik compose binds \${TAILSCALE_IP}:8445:8445" '\$\{TAILSCALE_IP\}:8445:8445' /tmp/srv/traefik_ts/docker-compose.yml
 
 PATH="/tmp/mock_ts_dns_bin:${PATH}" \
 SRV_ROOT=/tmp/test_ts_srv \
 ENV_FILE=/tmp/test_ts_srv/infra/.env \
 ENABLE_PIHOLE=yes \
+ENABLE_PROMETHEUS=yes \
+PROMETHEUS_REMOTE_WRITE_ENABLED=no \
 ENABLE_WINDMILL=yes \
-  /work/vps/install.sh --phase 3,4 --only pihole,windmill --non-interactive >/tmp/out_c6c_p34.log 2>&1
-assert_ok "Downstream Pi-hole & Windmill under Tailscale MagicDNS exit 0" test "$?" -eq 0
+  /work/vps/install.sh --phase 3,4 --only pihole,prometheus,windmill --non-interactive >/tmp/out_c6c_p34.log 2>&1
+assert_ok "Downstream Pi-hole, Prometheus & Windmill under Tailscale MagicDNS exit 0" test "$?" -eq 0
 assert_grep "Pi-hole .env uses Tailscale MagicDNS domain" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/pihole/.env
 assert_grep "Pi-hole .env uses tailscale certResolver" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/infra/pihole/.env
 assert_grep "Pi-hole .env uses pihole entrypoint" '^PIHOLE_TRAEFIK_ENTRYPOINT=pihole$' /tmp/test_ts_srv/infra/pihole/.env
+assert_grep "Prometheus .env uses Tailscale MagicDNS domain" '^PROMETHEUS_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/prometheus/.env
+assert_grep "Prometheus .env uses tailscale certResolver" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/infra/prometheus/.env
+assert_grep "Prometheus .env uses prometheus entrypoint" '^PROMETHEUS_TRAEFIK_ENTRYPOINT=prometheus$' /tmp/test_ts_srv/infra/prometheus/.env
 assert_grep "Windmill .env uses Tailscale MagicDNS domain" '^WINDMILL_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/windmill/.env
 assert_grep "Windmill .env uses tailscale certResolver" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_ts_srv/windmill/.env
 
@@ -1188,12 +1202,73 @@ TRAEFIK_ACME_MODE=dns01 \
 CF_DNS_API_TOKEN=test_cf_token \
   /work/vps/install.sh --phase 2 --only traefik-hardening --non-interactive >/tmp/out_h_th.log 2>&1
 assert_grep "middlewares.yml defines tailscale-only" 'tailscale-only:' /tmp/test_srv/traefik/dynamic/middlewares.yml
+assert_grep "middlewares.yml defines tailscale-only-tcp" 'tailscale-only-tcp:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_grep "middlewares.yml defines sec-headers" 'sec-headers:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_ok "dns01 creates traefik.yml.bak backup" test -f /tmp/test_srv/traefik/conf/traefik.yml.bak
 assert_ok "hardening migration creates docker-compose.yml.bak backup" test -f /tmp/test_srv/traefik/docker-compose.yml.bak
 assert_grep "dns01 injects cloudflare provider" 'provider: cloudflare' /tmp/test_srv/traefik/conf/traefik.yml
+assert_grep "traefik.yml enables addRoutersLabels metrics" 'addRoutersLabels: true' /tmp/test_srv/traefik/conf/traefik.yml
+assert_grep "traefik.yml defines postgres TCP entrypoint" '^[[:space:]]*postgres:' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "hardening migration injects docker-socket-proxy endpoint" 'endpoint: "tcp://traefik-socket-proxy:2375"' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "hardening migration upgrades compose to traefik-socket-proxy" 'container_name: traefik-socket-proxy' /tmp/test_srv/traefik/docker-compose.yml
+assert_ok "dynamic/postgres-tcp.yml exists and routes postgres:5432 behind tailscale-only-tcp@file" python3 - <<'PY'
+import yaml
+with open("/tmp/test_srv/traefik/dynamic/postgres-tcp.yml") as f:
+    pg = yaml.safe_load(f)
+r = pg["tcp"]["routers"]["postgres"]
+assert r["entryPoints"] == ["postgres"]
+assert r["middlewares"] == ["tailscale-only-tcp@file"]
+assert pg["tcp"]["services"]["postgres"]["loadBalancer"]["servers"][0]["address"] == "postgres:5432"
+PY
+
+# Test Case H1b: Split-horizon apex redirect (lucas7x.cloud -> lucas7x.win outside VPN, Traefik services inside VPN) + Pi-hole split DNS
+rm -rf /tmp/test_apex_srv
+mkdir -p /tmp/test_apex_srv/traefik/conf /tmp/test_apex_srv/traefik/dynamic /tmp/test_apex_srv/infra
+cat > /tmp/test_apex_srv/traefik/conf/traefik.yml <<'EOF'
+# Managed by VPS-Onboard
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      httpChallenge:
+        entryPoint: web
+EOF
+printf 'ACME_EMAIL=admin@lucas7x.cloud\n' > /tmp/test_apex_srv/traefik/.env && chmod 600 /tmp/test_apex_srv/traefik/.env
+PATH="/tmp/mock_ts_dns_bin:${PATH}" \
+SRV_ROOT=/tmp/test_apex_srv \
+ENV_FILE=/tmp/test_apex_srv/infra/.env \
+TRAEFIK_DIR=/tmp/test_apex_srv/traefik \
+TRAEFIK_ENV_FILE=/tmp/test_apex_srv/traefik/.env \
+TRAEFIK_DOMAIN_MODE=custom \
+BASE_DOMAIN=lucas7x.cloud \
+TRAEFIK_DASHBOARD_DOMAIN=traefik.lucas7x.cloud \
+TRAEFIK_ACME_MODE=dns01 \
+TRAEFIK_DNS_PROVIDER=hostinger \
+HOSTINGER_API_TOKEN=test_hst_tok \
+TRAEFIK_APEX_EXTERNAL_REDIRECT_URL=https://lucas7x.win \
+ENABLE_TRAEFIK_HARDENING=yes \
+ENABLE_PIHOLE=yes \
+TAILSCALE_IP=100.80.90.100 \
+  /work/vps/install.sh --phase 2,3 --only traefik-hardening,pihole --non-interactive >/tmp/out_h1b_apex.log 2>&1
+assert_ok "Split-horizon apex redirect + Pi-hole split DNS exits 0" test "$?" -eq 0
+assert_ok "dynamic/apex-redirect.yml defines apex-vpn and apex-public routers cleanly" python3 - <<'PY'
+import yaml
+with open("/tmp/test_apex_srv/traefik/dynamic/apex-redirect.yml") as f:
+    doc = yaml.safe_load(f)
+routers = doc["http"]["routers"]
+mws = doc["http"]["middlewares"]
+assert routers["apex-vpn"]["priority"] == 200
+assert "ClientIP(`100.64.0.0/10`" in routers["apex-vpn"]["rule"]
+assert routers["apex-vpn"]["service"] == "noop@internal"
+assert routers["apex-public"]["priority"] == 100
+assert routers["apex-public"]["rule"] == "Host(`lucas7x.cloud`)"
+assert routers["apex-public"]["service"] == "noop@internal"
+assert mws["apex-to-traefik-services"]["redirectRegex"]["replacement"] == "https://traefik.lucas7x.cloud/dashboard/#/http/services"
+assert mws["apex-to-traefik-services"]["redirectRegex"]["permanent"] is False
+assert mws["apex-to-external"]["redirectRegex"]["replacement"] == "https://lucas7x.win${1}"
+assert mws["apex-to-external"]["redirectRegex"]["permanent"] is False
+PY
+assert_grep "Pi-hole defines FTLCONF_dns_hosts for apex split-horizon DNS" 'FTLCONF_dns_hosts: "\$\{TAILSCALE_IP\} \$\{PIHOLE_APEX_SPLIT_HOST\}"' /tmp/test_apex_srv/infra/pihole/docker-compose.yml
+assert_grep "Pi-hole .env sets PIHOLE_APEX_SPLIT_HOST=lucas7x.cloud" '^PIHOLE_APEX_SPLIT_HOST=lucas7x\.cloud$' /tmp/test_apex_srv/infra/pihole/.env
 
 # Test Case H2: Traefik hardening upgrade from example.com placeholder + Pi-hole drift sync
 rm -rf /tmp/test_upgrade_srv
@@ -1357,6 +1432,7 @@ expected_swap = {
     "windmill_worker": master_env.get("WINDMILL_WORKER_SWAP_ADD", "1024m"),
     "windmill_lsp": master_env.get("WINDMILL_LSP_SWAP_ADD", "256m"),
     "openbot": master_env.get("OPENBOT_SWAP_ADD", "2g"),
+    "openbot_dind": master_env.get("OPENBOT_DIND_SWAP_ADD", "1g"),
 }
 for sdir, doc in compiled.items():
     for sname, sdef in doc["services"].items():
@@ -1365,18 +1441,20 @@ for sdir, doc in compiled.items():
         add = to_mib(expected_swap[sname])
         assert memswap == mem + add, f"{sname}: {memswap} != {mem} + {add}"
 
-# 4.5 OpenBot resource caps (single container: 4 GB max RAM + 2 GB max swap, uncapped CPU), security_opt/seccomp, shm_size, stop_grace_period
+# 4.5 OpenBot resource caps (4 GB RAM + 2 GB swap, uncapped CPU) + isolated openbot_dind sidecar (2 GB RAM + 1 GB swap)
 openbot_doc = compiled[f"{srv}/openbot"]
 openbot_svcs = openbot_doc["services"]
-assert set(openbot_svcs.keys()) == {"openbot"}, f"Expected single openbot service, got {set(openbot_svcs.keys())}"
+assert set(openbot_svcs.keys()) == {"openbot", "openbot_dind"}, f"Expected openbot + openbot_dind, got {set(openbot_svcs.keys())}"
 ob_svc = openbot_svcs["openbot"]
+dind_svc = openbot_svcs["openbot_dind"]
 assert ob_svc["image"] == "ghcr.io/nightly-labs/openbot:0.88.0", f"Unexpected openbot image: {ob_svc['image']}"
+assert dind_svc["image"] == "docker:29.10.2-dind", f"Unexpected openbot_dind image: {dind_svc['image']}"
 
-# 4.5a All generated service images across Phases 3 & 4 must be explicitly pinned (no :latest or :main)
+# 4.5a All generated service images across Phases 3 & 4 must be explicitly pinned (no :latest, :main, or :dind)
 for sdir, doc in compiled.items():
     for sname, sdef in doc["services"].items():
         img = sdef["image"]
-        assert not img.endswith(":latest") and not img.endswith(":main"), f"Unpinned moving image tag on {sname}: {img}"
+        assert not img.endswith(":latest") and not img.endswith(":main") and not img.endswith(":dind"), f"Unpinned moving image tag on {sname}: {img}"
 seccomp_path = f"{srv}/openbot/seccomp.json"
 assert os.path.isfile(seccomp_path), f"Missing {seccomp_path}"
 with open(seccomp_path, "r", encoding="utf-8") as f:
@@ -1398,21 +1476,51 @@ ob_env = ob_svc["environment"]
 assert "EMBEDDINGS_URL" not in ob_env
 assert "EMBEDDINGS_MODEL" not in ob_env
 assert "EMBEDDINGS_DIM" not in ob_env
+assert ob_env.get("DOCKER_HOST") == "tcp://openbot-dind:2376", f"Bad DOCKER_HOST: {ob_env.get('DOCKER_HOST')}"
+assert str(ob_env.get("DOCKER_TLS_VERIFY")) == "1", f"Bad DOCKER_TLS_VERIFY: {ob_env.get('DOCKER_TLS_VERIFY')}"
+assert ob_env.get("DOCKER_CERT_PATH") == "/certs/client", f"Bad DOCKER_CERT_PATH: {ob_env.get('DOCKER_CERT_PATH')}"
+assert ob_svc.get("depends_on", {}).get("openbot_dind", {}).get("condition") == "service_healthy"
+assert "host.docker.internal:host-gateway" in ob_svc.get("extra_hosts", [])
+assert os.path.islink(f"{srv}/openbot/workspace/data/.local/bin/docker")
+assert os.readlink(f"{srv}/openbot/workspace/data/.local/bin/docker") == "/opt/docker-cli/docker"
+assert (os.stat(f"{srv}/openbot/workspace/.dind/docker").st_mode & 0o777) == 0o700
+assert dind_svc.get("hostname") == "openbot-dind"
+assert dind_svc.get("privileged") is True
+assert "ports" not in dind_svc
+assert dind_svc.get("networks") == ["openbot-dind-net"], f"openbot_dind must stay only on openbot-dind-net, got {dind_svc.get('networks')}"
+assert to_mib(dind_svc["mem_limit"]) == 2048
+assert to_mib(dind_svc["memswap_limit"]) == 3072
+assert dind_svc["environment"].get("DOCKER_TLS_CERTDIR") == "/certs"
+assert "openbot-dind" in dind_svc["environment"].get("DOCKER_TLS_SAN", "")
+assert "host.docker.internal:host-gateway" in dind_svc.get("extra_hosts", [])
+assert f"{srv}/openbot/workspace/.dind/docker:/var/lib/docker" in dind_svc["volumes"]
+assert "/var/run/docker.sock" not in yaml.safe_dump(openbot_doc), "Host docker.sock must NEVER appear in openbot compose"
 
-# 4.6 Traefik middleware isolation
+# 4.6 Traefik middleware isolation & Pi-hole root -> /admin/ redirect
 pi_labels = "\n".join(compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["labels"])
 assert "tailscale-only@file" in pi_labels
+assert "traefik.http.middlewares.pihole-root-redirect.redirectregex.regex=^(https?://[^/]+)/?$" in pi_labels
+assert "traefik.http.middlewares.pihole-root-redirect.redirectregex.replacement=$${1}/admin/" in pi_labels
+assert "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file,pihole-root-redirect@docker" in pi_labels
 wm_labels = "\n".join(compiled[f"{srv}/windmill"]["services"]["windmill_server"]["labels"])
 assert "windmill-admin.middlewares=tailscale-only@file,sec-headers@file" in wm_labels
 assert "windmill-webhooks.rule=" in wm_labels
 
-# 4.7 Prometheus + exporters topology, 60s scrape, 3d/2GB retention, zero public ports, no CPU caps, pg_monitor
+# 4.7 Prometheus + exporters topology, Traefik UI routing (prometheus only), 60s scrape, 3d/2GB retention, zero public ports, no CPU caps, pg_monitor
 prom_svcs = compiled[f"{srv}/infra/prometheus"]["services"]
 assert set(prom_svcs.keys()) == {"prometheus", "node_exporter", "cadvisor", "postgres_exporter", "redis_exporter"}
 for sname, sdef in prom_svcs.items():
     assert "ports" not in sdef, f"{sname} must not define ports when PROMETHEUS_BIND_TAILSCALE_PORT=false"
     assert "cpus" not in sdef, f"{sname} must not define cpus limit"
     assert "TZ" in sdef.get("environment", {}), f"{sname} must set TZ"
+    if sname != "prometheus":
+        assert "labels" not in sdef, f"{sname} must not have Traefik labels"
+        assert sdef.get("networks") == ["internal-net"], f"{sname} must stay on internal-net only, got {sdef.get('networks')}"
+prom_labels = "\n".join(prom_svcs["prometheus"].get("labels", []))
+assert "traefik.enable=true" in prom_labels
+assert "tailscale-only@file,sec-headers@file" in prom_labels
+assert "traefik.http.services.prometheus.loadbalancer.server.port=9090" in prom_labels
+assert set(prom_svcs["prometheus"].get("networks", [])) == {"internal-net", "traefik-net"}
 prom_cmd = " ".join(prom_svcs["prometheus"]["command"])
 assert "--storage.tsdb.retention.time=3d" in prom_cmd
 assert "--storage.tsdb.retention.size=2GB" in prom_cmd
@@ -1455,6 +1563,24 @@ assert "JEV_MODEL_ID" not in compiled[f"{srv}/data/postgres"]["services"]["postg
 PY
 
 assert_ok "01-init-databases.sh passes bash -n" bash -n /tmp/test_srv/data/postgres/initdb/01-init-databases.sh
+
+# 4.8 Opt-out toggles: OPENBOT_ENABLE_DIND=false and PROMETHEUS_EXPOSE_TRAEFIK=false
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+OPENBOT_ENABLE_DIND=false \
+PROMETHEUS_EXPOSE_TRAEFIK=false \
+ENABLE_OPENBOT=yes \
+ENABLE_PROMETHEUS=yes \
+PROMETHEUS_REMOTE_WRITE_ENABLED=no \
+PROMETHEUS_BIND_TAILSCALE_PORT=false \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 3,4 --only prometheus,openbot --non-interactive >/tmp/out_h_optout.log 2>&1
+assert_ok "Opt-out OPENBOT_ENABLE_DIND=false & PROMETHEUS_EXPOSE_TRAEFIK=false exit 0" test "$?" -eq 0
+assert_not_grep "OPENBOT_ENABLE_DIND=false omits openbot_dind service" '^[[:space:]]*openbot_dind:' /tmp/test_srv/openbot/docker-compose.yml
+assert_not_grep "OPENBOT_ENABLE_DIND=false omits DOCKER_HOST" 'DOCKER_HOST:' /tmp/test_srv/openbot/docker-compose.yml
+assert_ok "OPENBOT_ENABLE_DIND=false removes /opt/docker-cli/docker symlink" test ! -L /tmp/test_srv/openbot/workspace/data/.local/bin/docker
+assert_not_grep "PROMETHEUS_EXPOSE_TRAEFIK=false omits traefik.enable=true" 'traefik\.enable=true' /tmp/test_srv/infra/prometheus/docker-compose.yml
+assert_not_grep "PROMETHEUS_EXPOSE_TRAEFIK=false omits traefik-net" 'traefik-net' /tmp/test_srv/infra/prometheus/docker-compose.yml
 
 # Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to pinned ghcr.io/nightly-labs/openbot:0.88.0
 rm -rf /tmp/test_openbot_migrate
@@ -1898,6 +2024,23 @@ assert_grep "Re-run logs [OK] for already-installed Claude Code" '\[OK\] Claude 
 assert_grep "Re-run logs [OK] for already-installed tokless" '\[OK\] tokless \(tokless\) — already installed\.' "$OUT_J_RE"
 assert_ok "Re-run did not re-invoke already-installed installers" test "$(wc -l < "$CLI_CALLS_LOG")" -eq 3
 
+# Test Case 6.3: Tokless post-install recovery & su -P PTY support
+assert_grep "01_agents_cli.sh implements su -P PTY helper" '_agents_cli_su_supports_pty' /work/vps/phases/phase6/01_agents_cli.sh
+assert_grep "01_agents_cli.sh invokes su -P when PTY supported" 'su -P -' /work/vps/phases/phase6/01_agents_cli.sh
+rm -f /home/deploy/.local/bin/tokless
+OUT_J_TOKLESS="/tmp/out_j_tokless.log"
+ENABLE_AGENTS_CLI=yes \
+INSTALL_CLI_AGY=no \
+INSTALL_CLI_CODEX=no \
+INSTALL_CLI_CLAUDE=no \
+INSTALL_CLI_HERDR=no \
+INSTALL_CLI_TOKLESS=yes \
+CLI_TOKLESS_INSTALL_CMD="mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho tokless-configured\n' > \$HOME/.local/bin/tokless && chmod +x \$HOME/.local/bin/tokless && exit 1" \
+  bash -c 'printf "y\n" | /work/vps/install.sh --phase 6 --only agents-cli --force-interactive' >"$OUT_J_TOKLESS" 2>&1
+assert_ok "Tokless post-install recovery exits 0" test "$?" -eq 0
+assert_grep "Tokless post-install recovery detects installed binary" 'binary was installed, but its post-install interactive setup did not finish cleanly' "$OUT_J_TOKLESS"
+assert_grep "Tokless post-install recovery runs tokless directly and succeeds" '\[OK\] tokless \(tokless\) configured\.' "$OUT_J_TOKLESS"
+
 # ---------------------------------------------------------------------------
 # Suite K: Reconfiguration Prompts & Safe Cleanup of Older Files/Archives
 # ---------------------------------------------------------------------------
@@ -1981,7 +2124,7 @@ OUT_K3="/tmp/out_k3_prom.log"
 SRV_ROOT=/tmp/test_prom_rw \
 ENV_FILE=/tmp/test_prom_rw/infra/.env \
 VPS_ARCHIVE_DIR=/tmp/test_k_archives \
-  bash -c 'printf "y\nn\nn\n" | /work/vps/install.sh --phase 3 --only prometheus --force-interactive' >"$OUT_K3" 2>&1
+  bash -c 'printf "y\nn\nn\nn\n" | /work/vps/install.sh --phase 3 --only prometheus --force-interactive' >"$OUT_K3" 2>&1
 assert_ok "K3: Prometheus interactive reconfiguration exits 0" test "$?" -eq 0
 assert_ok "K3: Obsolete remote_write_password file removed" test ! -f /tmp/test_prom_rw/infra/prometheus/remote_write_password
 assert_not_grep "K3: remote_write section removed from prometheus.yml" '^remote_write:' /tmp/test_prom_rw/infra/prometheus/prometheus.yml
@@ -2243,12 +2386,21 @@ assert_grep "M1: user_allow_other enabled in fuse.conf" '^user_allow_other$' /tm
 assert_grep "M1: Created .agents folder in Google Drive" 'rclone .* mkdir gdrive:\.agents' /tmp/test_gdrive_m1/rclone.log
 assert_ok "M1: rclone-gdrive.service created" test -f /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
 assert_grep "M1: systemd service mounts gdrive:.agents with --allow-other" 'mount gdrive:\.agents /tmp/test_gdrive_m1/gdrive' /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
+assert_grep "M1: systemd service tightens FUSE umask to 007" '--umask 007' /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
 assert_grep "M1: systemd service enables --vfs-cache-mode full" 'vfs-cache-mode full' /tmp/test_gdrive_m1/systemd/rclone-gdrive.service
 assert_grep "M1: OpenBot compose binds gdrive to /workspace/gdrive:rslave" '/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave' /tmp/test_gdrive_m1/openbot/docker-compose.yml
+assert_ok "M1: gdrive bind is strictly on openbot service and NOT openbot_dind" python3 - <<'PY'
+import yaml
+with open("/tmp/test_gdrive_m1/openbot/docker-compose.yml") as f:
+    doc = yaml.safe_load(f)
+assert "/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave" in doc["services"]["openbot"]["volumes"]
+assert "/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave" not in doc["services"]["openbot_dind"]["volumes"]
+PY
 assert_ok "M1: OpenBot compose remains valid YAML" python3 -c 'import yaml; yaml.safe_load(open("/tmp/test_gdrive_m1/openbot/docker-compose.yml"))'
 assert_grep "M1: OpenBot restarted with --force-recreate" 'docker compose .* up -d --force-recreate' /tmp/test_gdrive_m1/docker.log
+assert_not_grep "M1: client_secret is NEVER leaked to logs" 'my-client-secret' "$OUT_M1"
 
-# M2: Default shared rclone key + .agents already exists (skips mkdir)
+# M2: Default shared rclone key + explicit option 1 + wrapped rclone authorize output + .agents already exists (skips mkdir)
 : > /tmp/test_gdrive_m2/rclone.log
 OUT_M2="/tmp/out_m2.log"
 PATH="/tmp/mock_gdrive_bin:${PATH}" \
@@ -2262,15 +2414,35 @@ SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m2/systemd \
 GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m2/gdrive \
 GDRIVE_CACHE_DIR=/tmp/test_gdrive_m2/cache \
 ENABLE_GDRIVE_MOUNT=ask \
-  bash -c 'printf "y\nn\n{\"access_token\":\"tok2\"}\n" | /work/vps/install.sh --phase 6 --only gdrive --force-interactive' >"$OUT_M2" 2>&1
-assert_ok "M2: Shared-key gdrive mount exits 0" test "$?" -eq 0
+  bash -c 'printf "y\nn\n1\nPaste the following into your remote machine --->\n{\"access_token\":\"tok2\",\"refresh_token\":\"ref2\"}\n<---End paste\n" | /work/vps/install.sh --phase 6 --only gdrive --force-interactive' >"$OUT_M2" 2>&1
+assert_ok "M2: Shared-key gdrive mount with wrapped token exits 0" test "$?" -eq 0
 assert_grep "M2: rclone.conf defines [gdrive] remote" '^\[gdrive\]$' /tmp/test_gdrive_m2/rclone.conf
 assert_not_grep "M2: Shared-key mode omits client_id" '^client_id' /tmp/test_gdrive_m2/rclone.conf
 assert_not_grep "M2: Shared-key mode omits client_secret" '^client_secret' /tmp/test_gdrive_m2/rclone.conf
+assert_grep "M2: rclone.conf stripped wrapper and normalized JSON token" '^token = \{"access_token":"tok2","refresh_token":"ref2"\}$' /tmp/test_gdrive_m2/rclone.conf
 assert_not_grep "M2: Skips mkdir when .agents already exists" 'mkdir gdrive:\.agents' /tmp/test_gdrive_m2/rclone.log
 assert_grep "M2: Logs .agents already exists" "Google Drive folder 'gdrive:\.agents' already exists" "$OUT_M2"
 
-# M3: Re-running OpenBot preserves /workspace/gdrive:rslave bind mount
+# M2b: Base64-encoded JSON token normalization
+rm -rf /tmp/test_gdrive_m2b && mkdir -p /tmp/test_gdrive_m2b/infra /tmp/test_gdrive_m2b/systemd
+B64_TOK="$(python3 -c 'import base64; print(base64.b64encode(b"{\"access_token\":\"b64tok\",\"refresh_token\":\"b64ref\"}").decode())')"
+OUT_M2B="/tmp/out_m2b.log"
+PATH="/tmp/mock_gdrive_bin:${PATH}" \
+MOCK_RCLONE_LOG=/tmp/test_gdrive_m2b/rclone.log \
+MOCK_GDRIVE_HAS_AGENTS=1 \
+SRV_ROOT=/tmp/test_gdrive_m2b \
+ENV_FILE=/tmp/test_gdrive_m2b/infra/.env \
+RCLONE_CONFIG_FILE=/tmp/test_gdrive_m2b/rclone.conf \
+FUSE_CONF_FILE=/tmp/test_gdrive_m2b/fuse.conf \
+SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m2b/systemd \
+GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m2b/gdrive \
+GDRIVE_CACHE_DIR=/tmp/test_gdrive_m2b/cache \
+ENABLE_GDRIVE_MOUNT=ask \
+  bash -c "printf 'y\nn\n1\n%s\n' '$B64_TOK' | /work/vps/install.sh --phase 6 --only gdrive --force-interactive" >"$OUT_M2B" 2>&1
+assert_ok "M2b: Base64-encoded OAuth token exits 0" test "$?" -eq 0
+assert_grep "M2b: rclone.conf decoded base64 token to JSON" '^token = \{"access_token":"b64tok","refresh_token":"b64ref"\}$' /tmp/test_gdrive_m2b/rclone.conf
+
+# M3: Re-running OpenBot preserves /workspace/gdrive:rslave bind mount on openbot only
 rm -f /tmp/test_gdrive_m1/openbot/docker-compose.yml
 SRV_ROOT=/tmp/test_gdrive_m1 \
 ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
@@ -2280,6 +2452,13 @@ ENABLE_OPENBOT=yes \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 4 --only openbot --non-interactive >/dev/null 2>&1
 assert_grep "M3: OpenBot re-run preserves /workspace/gdrive:rslave bind" '/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave' /tmp/test_gdrive_m1/openbot/docker-compose.yml
+assert_ok "M3: OpenBot re-run binds gdrive strictly on openbot service and NOT openbot_dind" python3 - <<'PY'
+import yaml
+with open("/tmp/test_gdrive_m1/openbot/docker-compose.yml") as f:
+    doc = yaml.safe_load(f)
+assert "/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave" in doc["services"]["openbot"]["volumes"]
+assert "/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave" not in doc["services"]["openbot_dind"]["volumes"]
+PY
 
 # M4: safe_remove_file protects Google Drive mount path
 assert_ok "M4: safe_remove_file refuses deleting files inside gdrive mount" bash -c '
@@ -2291,6 +2470,49 @@ assert_ok "M4: safe_remove_file refuses deleting files inside gdrive mount" bash
   ! safe_remove_file /tmp/test_gdrive_m1/gdrive/doc.txt "test" 2>/dev/null &&
   test -f /tmp/test_gdrive_m1/gdrive/doc.txt
 '
+
+# M5: Option 2 (SSH tunnel + rclone config reconnect) pre-writes client_id/client_secret BEFORE reconnect & never leaks secret
+rm -rf /tmp/test_gdrive_m5 /tmp/mock_gdrive_m5_bin
+mkdir -p /tmp/test_gdrive_m5/infra /tmp/test_gdrive_m5/systemd /tmp/mock_gdrive_m5_bin
+cat > /tmp/mock_gdrive_m5_bin/rclone <<'EOF'
+#!/usr/bin/env bash
+echo "rclone $*" >> "${MOCK_RCLONE_LOG}"
+args=("$@")
+cfg=""
+for ((i=0; i<${#args[@]}; i++)); do
+  if [[ "${args[$i]}" == "--config" ]]; then
+    cfg="${args[$((i+1))]}"
+  fi
+done
+if [[ "$*" == *"config reconnect gdrive:"* ]]; then
+  cp "$cfg" /tmp/test_gdrive_m5/rclone.conf.before_reconnect
+  printf 'token = {"access_token":"reconnected_tok","refresh_token":"reconnected_ref"}\n' >> "$cfg"
+  exit 0
+fi
+if [[ "$*" == *" lsf "* ]]; then
+  exit 0
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_gdrive_m5_bin/rclone
+OUT_M5="/tmp/out_m5.log"
+PATH="/tmp/mock_gdrive_m5_bin:/tmp/mock_gdrive_bin:${PATH}" \
+MOCK_RCLONE_LOG=/tmp/test_gdrive_m5/rclone.log \
+SRV_ROOT=/tmp/test_gdrive_m5 \
+ENV_FILE=/tmp/test_gdrive_m5/infra/.env \
+RCLONE_CONFIG_FILE=/tmp/test_gdrive_m5/rclone.conf \
+FUSE_CONF_FILE=/tmp/test_gdrive_m5/fuse.conf \
+SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m5/systemd \
+GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m5/gdrive \
+GDRIVE_CACHE_DIR=/tmp/test_gdrive_m5/cache \
+ENABLE_GDRIVE_MOUNT=ask \
+  bash -c 'printf "y\ny\nm5-client-id.apps.googleusercontent.com\nm5-super-secret-xyz\n2\n\n" | /work/vps/install.sh --phase 6 --only gdrive --force-interactive' >"$OUT_M5" 2>&1
+assert_ok "M5: Option 2 (SSH tunnel reconnect) exits 0" test "$?" -eq 0
+assert_grep "M5: client_id was pre-saved BEFORE rclone config reconnect" '^client_id = m5-client-id\.apps\.googleusercontent\.com$' /tmp/test_gdrive_m5/rclone.conf.before_reconnect
+assert_grep "M5: client_secret was pre-saved BEFORE rclone config reconnect" '^client_secret = m5-super-secret-xyz$' /tmp/test_gdrive_m5/rclone.conf.before_reconnect
+assert_grep "M5: Invoked rclone config reconnect gdrive:" 'config reconnect gdrive:' /tmp/test_gdrive_m5/rclone.log
+assert_not_grep "M5: Did NOT invoke raw rclone config menu" 'config$' /tmp/test_gdrive_m5/rclone.log
+assert_not_grep "M5: client_secret is NEVER leaked to stdout/stderr" 'm5-super-secret-xyz' "$OUT_M5"
 
 # ---------------------------------------------------------------------------
 # Final Summary

@@ -23,19 +23,49 @@ _traefik_is_managed_compose() {
     && grep -Fq './conf/traefik.yml:/etc/traefik/traefik.yml:ro' "$compose_file"
 }
 
+_traefik_apex_redirect_enabled() {
+  [[ -n "${TRAEFIK_APEX_EXTERNAL_REDIRECT_URL:-}" ]] || return 1
+  ! is_placeholder_domain "${BASE_DOMAIN:-}" || return 1
+  ! is_tailscale_dns_domain "${BASE_DOMAIN:-}" || return 1
+  return 0
+}
+
 traefik_hardening_check() {
   local mw_file="${TRAEFIK_DIR}/dynamic/middlewares.yml"
   [[ -f "$mw_file" ]] || return 1
   grep -Fq 'tailscale-only:' "$mw_file" || return 1
   grep -Fq '100.64.0.0/10' "$mw_file" || return 1
   grep -Fq 'sec-headers:' "$mw_file" || return 1
+  grep -Fq 'tailscale-only-tcp:' "$mw_file" || return 1
+
+  if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled; then
+    [[ -f "${TRAEFIK_DIR}/dynamic/postgres-tcp.yml" ]] || return 1
+  fi
+  if _traefik_apex_redirect_enabled; then
+    [[ -f "${TRAEFIK_DIR}/dynamic/apex-redirect.yml" ]] || return 1
+  fi
 
   local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
   local compose_file="${TRAEFIK_DIR}/docker-compose.yml"
   if _traefik_is_managed_static "$static_cfg"; then
     grep -Fq 'tcp://traefik-socket-proxy:2375' "$static_cfg" || return 1
+    grep -Fq 'addRoutersLabels: true' "$static_cfg" || return 1
+    if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1; then
+      if traefik_postgres_tcp_enabled; then
+        grep -Eq '^[[:space:]]*postgres:' "$static_cfg" || return 1
+      else
+        ! grep -Eq '^[[:space:]]*postgres:' "$static_cfg" || return 1
+      fi
+    fi
     if _traefik_is_managed_compose "$compose_file"; then
       grep -Fq 'container_name: traefik-socket-proxy' "$compose_file" || return 1
+      if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1; then
+        if traefik_postgres_tcp_enabled; then
+          grep -Fq ':5432:5432' "$compose_file" || return 1
+        else
+          ! grep -Fq ':5432:5432' "$compose_file" || return 1
+        fi
+      fi
     fi
     local acme_mode=""
     acme_mode="$(traefik_effective_acme_mode)"
@@ -57,6 +87,8 @@ traefik_hardening_check() {
       fi
     elif [[ "$acme_mode" == "tailscale" ]]; then
       grep -Fq 'tailscale: {}' "$static_cfg" || return 1
+      grep -Eq '^[[:space:]]*prometheus:' "$static_cfg" || return 1
+      ! grep -Eq '^[[:space:]]*openbot:' "$static_cfg" || return 1
       if _traefik_is_managed_compose "$compose_file"; then
         grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file" || return 1
       fi
@@ -120,8 +152,106 @@ http:
         frameDeny: true
         contentTypeNosniff: true
         referrerPolicy: "strict-origin-when-cross-origin"
+
+tcp:
+  middlewares:
+    tailscale-only-tcp:
+      ipAllowList:
+        sourceRange:
+          - "100.64.0.0/10"
+          - "127.0.0.1/32"
 EOF
   chmod 644 "$mw_file"
+
+  local pg_dyn_file="${TRAEFIK_DIR}/dynamic/postgres-tcp.yml"
+  if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled; then
+    archive_config_file "$pg_dyn_file" "traefik" || true
+    prune_inline_backups "$pg_dyn_file" 0 || true
+    cat > "$pg_dyn_file" <<'EOF'
+# Managed by VPS-Onboard — Tailscale-only PostgreSQL TCP routing
+tcp:
+  routers:
+    postgres:
+      entryPoints:
+        - postgres
+      rule: "HostSNI(`*`)"
+      middlewares:
+        - tailscale-only-tcp@file
+      service: postgres
+
+  services:
+    postgres:
+      loadBalancer:
+        servers:
+          - address: "postgres:5432"
+EOF
+    chmod 644 "$pg_dyn_file"
+  elif [[ -f "$pg_dyn_file" ]]; then
+    archive_config_file "$pg_dyn_file" "traefik" || true
+    safe_remove_file "$pg_dyn_file" "TRAEFIK_EXPOSE_POSTGRES_TCP disabled" || true
+  fi
+
+  local apex_dyn_file="${TRAEFIK_DIR}/dynamic/apex-redirect.yml"
+  if _traefik_apex_redirect_enabled; then
+    local ext_url="${TRAEFIK_APEX_EXTERNAL_REDIRECT_URL}"
+    ext_url="${ext_url%/}"
+    if [[ ! "$ext_url" =~ ^https?://[^[:space:]]+$ ]]; then
+      log_err "Invalid TRAEFIK_APEX_EXTERNAL_REDIRECT_URL='${TRAEFIK_APEX_EXTERNAL_REDIRECT_URL}' (expected http:// or https:// URL)."
+      return 1
+    fi
+    local apex_domain="${BASE_DOMAIN%.}"
+    local dash_dom="" cert_res=""
+    dash_dom="$(resolve_service_domain "${TRAEFIK_DASHBOARD_DOMAIN:-}" "traefik")"
+    cert_res="$(resolve_traefik_cert_resolver "$apex_domain")"
+
+    archive_config_file "$apex_dyn_file" "traefik" || true
+    prune_inline_backups "$apex_dyn_file" 0 || true
+    cat > "$apex_dyn_file" <<EOF
+# Managed by VPS-Onboard — Split-horizon apex redirect (${apex_domain})
+http:
+  middlewares:
+    apex-to-traefik-services:
+      redirectRegex:
+        regex: "^https?://[^/]+.*$"
+        replacement: "https://${dash_dom}/dashboard/#/http/services"
+        permanent: false
+
+    apex-to-external:
+      redirectRegex:
+        regex: "^https?://[^/]+(.*)$"
+        replacement: "${ext_url}\${1}"
+        permanent: false
+
+  routers:
+    apex-vpn:
+      rule: "Host(\`${apex_domain}\`) && ClientIP(\`100.64.0.0/10\`, \`127.0.0.1/32\`)"
+      entryPoints:
+        - websecure
+      priority: 200
+      tls:
+        certResolver: ${cert_res}
+      middlewares:
+        - sec-headers@file
+        - apex-to-traefik-services@file
+      service: noop@internal
+
+    apex-public:
+      rule: "Host(\`${apex_domain}\`)"
+      entryPoints:
+        - websecure
+      priority: 100
+      tls:
+        certResolver: ${cert_res}
+      middlewares:
+        - sec-headers@file
+        - apex-to-external@file
+      service: noop@internal
+EOF
+    chmod 644 "$apex_dyn_file"
+  elif [[ -f "$apex_dyn_file" ]]; then
+    archive_config_file "$apex_dyn_file" "traefik" || true
+    safe_remove_file "$apex_dyn_file" "apex redirect disabled" || true
+  fi
 
   local static_cfg="${TRAEFIK_DIR}/conf/traefik.yml"
   local compose_file="${TRAEFIK_DIR}/docker-compose.yml"
@@ -141,9 +271,15 @@ EOF
 
     if ! grep -Fq 'tcp://traefik-socket-proxy:2375' "$static_cfg"; then
       needs_static_rewrite=1
+    elif ! grep -Fq 'addRoutersLabels: true' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled && ! grep -Eq '^[[:space:]]*postgres:' "$static_cfg"; then
+      needs_static_rewrite=1
+    elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && ! traefik_postgres_tcp_enabled && grep -Eq '^[[:space:]]*postgres:' "$static_cfg"; then
+      needs_static_rewrite=1
     elif [[ "$acme_mode" == "dns01" ]] && (! grep -Fq 'dnsChallenge:' "$static_cfg" || ! grep -Fq "provider: ${dns_prov}" "$static_cfg"); then
       needs_static_rewrite=1
-    elif [[ "$acme_mode" == "tailscale" ]] && ! grep -Fq 'tailscale: {}' "$static_cfg"; then
+    elif [[ "$acme_mode" == "tailscale" ]] && (! grep -Fq 'tailscale: {}' "$static_cfg" || ! grep -Eq '^[[:space:]]*prometheus:' "$static_cfg" || grep -Eq '^[[:space:]]*openbot:' "$static_cfg"); then
       needs_static_rewrite=1
     elif [[ "$acme_mode" == "http01" ]] && ! grep -Fq 'httpChallenge:' "$static_cfg"; then
       needs_static_rewrite=1
@@ -179,6 +315,10 @@ EOF
       elif traefik_is_tailscale_mode && ! grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
         needs_compose_rewrite=1
       elif ! traefik_is_tailscale_mode && grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled && ! grep -Fq ':5432:5432' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && ! traefik_postgres_tcp_enabled && grep -Fq ':5432:5432' "$compose_file"; then
         needs_compose_rewrite=1
       elif [[ "$updated_traefik" -eq 1 ]]; then
         needs_compose_rewrite=1

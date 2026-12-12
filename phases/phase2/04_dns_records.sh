@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Phase 2 Block 4: Automatic Tailscale DNS A Record Provisioning (Hostinger & Cloudflare)
 # - Upserts Tailscale-only A records (traefik.<domain>, pihole.<domain>, windmill.<domain>,
+#   prometheus.<domain> when PROMETHEUS_EXPOSE_TRAEFIK=true, postgres.<domain> when TRAEFIK_EXPOSE_POSTGRES_TCP=true,
 #   plus openbot.<domain> when OPENBOT_EXPOSE_TRAEFIK=true) -> ${TAILSCALE_IP} (100.64.0.0/10).
 # - Supports Hostinger DNS API v1 (developers.hostinger.com) and Cloudflare DNS API v4.
 # - Never modifies apex '@' or unrelated DNS records; passes API tokens via chmod 600 curl config.
@@ -44,6 +45,12 @@ dns_collect_target_subdomains() {
   candidates+=("$(resolve_service_domain "${TRAEFIK_DASHBOARD_DOMAIN:-}" "traefik")")
   candidates+=("$(resolve_service_domain "${PIHOLE_DOMAIN:-}" "pihole")")
   candidates+=("$(resolve_service_domain "${WINDMILL_DOMAIN:-}" "windmill")")
+  if [[ "${PROMETHEUS_EXPOSE_TRAEFIK:-true}" == "true" ]]; then
+    candidates+=("$(resolve_service_domain "${PROMETHEUS_DOMAIN:-}" "prometheus")")
+  fi
+  if [[ "${TRAEFIK_EXPOSE_POSTGRES_TCP:-true}" == "true" ]]; then
+    candidates+=("$(resolve_service_domain "${POSTGRES_DOMAIN:-}" "postgres")")
+  fi
   if [[ "${OPENBOT_EXPOSE_TRAEFIK:-false}" == "true" ]]; then
     candidates+=("$(resolve_service_domain "${OPENBOT_DOMAIN:-}" "openbot")")
   fi

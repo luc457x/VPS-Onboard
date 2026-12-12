@@ -30,6 +30,131 @@ _gdrive_rclone_has_remote() {
   [[ -f "$RCLONE_CONFIG_FILE" ]] && grep -Fxq "[${remote}]" "$RCLONE_CONFIG_FILE"
 }
 
+_gdrive_remote_has_token() {
+  local remote="$1"
+  [[ -f "$RCLONE_CONFIG_FILE" ]] || return 1
+
+  if cmd_exists python3; then
+    python3 - "$RCLONE_CONFIG_FILE" "$remote" <<'PY' >/dev/null 2>&1
+import configparser, sys
+cp = configparser.RawConfigParser()
+cp.optionxform = str
+cp.read(sys.argv[1], encoding="utf-8")
+remote = sys.argv[2]
+val = cp.get(remote, "token", fallback="").strip() if cp.has_section(remote) else ""
+sys.exit(0 if val else 1)
+PY
+    return $?
+  fi
+
+  awk -v sec="[$remote]" '
+    $0 == sec { in_sec=1; next }
+    /^\[/ { in_sec=0 }
+    in_sec && /^[[:space:]]*token[[:space:]]*=[[:space:]]*[^[:space:]]+/ { found=1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$RCLONE_CONFIG_FILE"
+}
+
+_gdrive_normalize_token_input() {
+  local raw="$1"
+  if cmd_exists python3; then
+    python3 - "$raw" <<'PY'
+import base64
+import json
+import re
+import sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    print("OAuth token input is empty.", file=sys.stderr)
+    sys.exit(1)
+
+lines = []
+for line in raw.splitlines():
+    s = line.strip()
+    if not s:
+        continue
+    if s.startswith("Paste the following") or s.startswith("--->") or s.startswith("<---"):
+        continue
+    lines.append(s)
+
+cleaned = " ".join(lines).strip()
+if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+    cleaned = cleaned[1:-1].strip()
+
+obj = None
+candidates = [cleaned]
+m = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+if m:
+    candidates.append(m.group(0))
+
+for cand in candidates:
+    try:
+        parsed = json.loads(cand)
+        if isinstance(parsed, dict):
+            obj = parsed
+            break
+    except Exception:
+        pass
+
+if obj is None:
+    b64 = re.sub(r"\s+", "", cleaned)
+    if b64:
+        padded = b64 + ("=" * ((4 - len(b64) % 4) % 4))
+        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+            try:
+                decoded = decoder(padded.encode("ascii")).decode("utf-8")
+                parsed = json.loads(decoded)
+                if isinstance(parsed, dict):
+                    obj = parsed
+                    break
+            except Exception:
+                pass
+
+if obj is None or not (obj.get("access_token") or obj.get("refresh_token")):
+    print("Invalid rclone OAuth token: expected a JSON token object (or base64-encoded rclone token) containing access_token or refresh_token.", file=sys.stderr)
+    sys.exit(1)
+
+print(json.dumps(obj, separators=(",", ":")))
+PY
+    return $?
+  fi
+
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ "$raw" == \{*\} ]]; then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  log_err "Invalid rclone OAuth token format (expected JSON object)."
+  return 1
+}
+
+_gdrive_read_token_paste() {
+  local first_line=""
+  printf 'Paste rclone OAuth token (JSON or base64): ' >&2
+  if ! IFS= read -r first_line; then
+    printf '\n' >&2
+    return 1
+  fi
+
+  local collected="$first_line"
+  if [[ "$first_line" == *"Paste the following"* || ( "$first_line" == *"--->"* && "$first_line" != *"{"* ) ]]; then
+    local extra="" i=0
+    while (( i < 6 )); do
+      if ! IFS= read -r extra; then
+        break
+      fi
+      collected+=$'\n'"$extra"
+      i=$((i + 1))
+      if [[ "$extra" == *"<---"* || "$extra" == *"{"*"}"* ]]; then
+        break
+      fi
+    done
+  fi
+  printf '%s\n' "$collected"
+}
+
 gdrive_mount_check() {
   local remote=""
   remote="$(_gdrive_remote_name)"
@@ -202,6 +327,7 @@ _gdrive_prompt_oauth_and_configure() {
 
   if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     if [[ -z "$client_id" && -z "$client_secret" ]] || [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+      log_info "Step 1/2: Google Cloud OAuth credentials for remote '[${remote}]'"
       if prompt_yes_no \
         "Use your own Google Cloud OAuth Client ID & Secret? (No = use rclone's default shared key)" \
         "Using your own Google Cloud OAuth app (set to 'In Production') avoids rclone's shared key rate limits and revocation risk."; then
@@ -231,10 +357,18 @@ _gdrive_prompt_oauth_and_configure() {
     archive_config_file "$RCLONE_CONFIG_FILE" "gdrive" || true
   fi
 
+  # Pre-write [remote] with client_id/client_secret BEFORE OAuth so interactive flows never ask for them again.
+  if [[ -n "$token_json" ]]; then
+    local norm_env_token=""
+    norm_env_token="$(_gdrive_normalize_token_input "$token_json")" || return 1
+    token_json="$norm_env_token"
+  fi
+  _gdrive_write_rclone_section "$RCLONE_CONFIG_FILE" "$remote" "$client_id" "$client_secret" "$token_json" || return 1
+
   local need_auth=0
   if [[ -n "$token_json" ]]; then
     need_auth=0
-  elif _gdrive_rclone_has_remote "$remote" && grep -Eq '^[[:space:]]*token[[:space:]]*=' "$RCLONE_CONFIG_FILE"; then
+  elif _gdrive_remote_has_token "$remote"; then
     if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
       if prompt_yes_no "Re-authenticate Google Drive OAuth token for '[${remote}]'?" "Skip (default) to keep your existing OAuth token."; then
         need_auth=1
@@ -250,37 +384,89 @@ _gdrive_prompt_oauth_and_configure() {
       return 1
     fi
 
-    log_info "To authorize Google Drive on this headless VPS, run on a machine with a browser:"
-    if [[ -n "$client_id" && -n "$client_secret" ]]; then
-      log_info "  rclone authorize \"drive\" \"${client_id}\" \"<your-client-secret>\""
-    else
-      log_info "  rclone authorize \"drive\""
+    log_info "Step 2/2: Authorize Google Drive remote '[${remote}]' (Client ID & Secret already saved to ${RCLONE_CONFIG_FILE})."
+    local auth_choice=""
+    auth_choice="$(prompt_choice \
+      "Choose how to authorize Google Drive on this headless VPS:
+  [1] Paste OAuth token from another computer (runs 'rclone authorize' locally — recommended)
+  [2] Authorize via SSH tunnel from this VPS (no local rclone needed; uses 'rclone config reconnect')
+  [3] Advanced: open raw 'rclone config' menu (edit pre-created '[${remote}]' remote)" \
+      "Select authorization method [1/2/3] (default: 1)" \
+      "Your OAuth Client ID & Secret are already saved in ${RCLONE_CONFIG_FILE} and will not be asked again in options 1 or 2.")"
+
+    auth_choice="${auth_choice#"${auth_choice%%[![:space:]]*}"}"
+    auth_choice="${auth_choice%"${auth_choice##*[![:space:]]}"}"
+
+    local direct_token=""
+    if [[ "$auth_choice" == \{* || "$auth_choice" == *"Paste the following"* || ( ${#auth_choice} -gt 20 && "$auth_choice" != "skip" ) ]]; then
+      direct_token="$auth_choice"
+      auth_choice="1"
+    elif [[ -z "$auth_choice" ]]; then
+      auth_choice="1"
     fi
 
-    local pasted_token=""
-    printf 'Paste rclone OAuth JSON token (or press Enter to run interactive rclone config): '
-    if ! IFS= read -r pasted_token; then
-      printf '\n'
-      return 1
-    fi
-    pasted_token="${pasted_token#"${pasted_token%%[![:space:]]*}"}"
-    pasted_token="${pasted_token%"${pasted_token##*[![:space:]]}"}"
+    case "$auth_choice" in
+      1)
+        local pasted_token="$direct_token"
+        if [[ -z "$pasted_token" ]]; then
+          log_info "Step 1: On a computer with a browser and rclone installed, run:"
+          if [[ -n "$client_id" && -n "$client_secret" ]]; then
+            log_info "  rclone authorize \"drive\" \"${client_id}\" \"<your-client-secret>\""
+            log_info "  (Replace <your-client-secret> with the secret you entered in Step 1 — hidden here for security.)"
+          else
+            log_info "  rclone authorize \"drive\""
+          fi
+          log_info "Step 2: Sign in to Google in the browser that opens and allow access."
+          log_info "Step 3: Copy the token block printed in your terminal and paste it below."
+          pasted_token="$(_gdrive_read_token_paste)" || return 1
+        fi
+        local normalized_token=""
+        normalized_token="$(_gdrive_normalize_token_input "$pasted_token")" || return 1
+        _gdrive_write_rclone_section "$RCLONE_CONFIG_FILE" "$remote" "$client_id" "$client_secret" "$normalized_token" || return 1
+        ;;
+      2)
+        local host_hint="" user_hint="${ADMIN_USER:-root}"
+        if declare -F resolve_tailscale_ip >/dev/null 2>&1; then
+          host_hint="$(resolve_tailscale_ip 2>/dev/null || true)"
+        fi
+        host_hint="${host_hint:-<vps-ip>}"
+        log_info "Step 1: In a NEW terminal on your local computer, run:"
+        log_info "  ssh -L 53682:127.0.0.1:53682 ${user_hint}@${host_hint}"
+        log_info "Step 2: Press Enter here to run 'rclone config reconnect ${remote}:' (your Client ID & Secret are already saved and will NOT be asked again)."
+        log_info "Step 3: Answer 'y' to use web browser, then open the http://127.0.0.1:53682/auth?... URL in your local browser."
+        printf 'Press Enter once your SSH tunnel is open (or Ctrl+C to cancel)... ' >&2
+        IFS= read -r _ || true
 
-    if [[ -n "$pasted_token" ]]; then
-      token_json="$pasted_token"
-      _gdrive_write_rclone_section "$RCLONE_CONFIG_FILE" "$remote" "$client_id" "$client_secret" "$token_json" || return 1
-    else
-      mkdir -p "$(dirname "$RCLONE_CONFIG_FILE")" || return 1
-      chmod 700 "$(dirname "$RCLONE_CONFIG_FILE")" 2>/dev/null || true
-      if [[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]; then
-        rclone --config "$RCLONE_CONFIG_FILE" config </dev/tty || return 1
-      else
-        rclone --config "$RCLONE_CONFIG_FILE" config || return 1
-      fi
-      chmod 600 "$RCLONE_CONFIG_FILE" 2>/dev/null || true
-    fi
-  else
-    _gdrive_write_rclone_section "$RCLONE_CONFIG_FILE" "$remote" "$client_id" "$client_secret" "$token_json" || return 1
+        if [[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]; then
+          rclone --config "$RCLONE_CONFIG_FILE" config reconnect "${remote}:" </dev/tty || return 1
+        else
+          rclone --config "$RCLONE_CONFIG_FILE" config reconnect "${remote}:" || return 1
+        fi
+        chmod 600 "$RCLONE_CONFIG_FILE" 2>/dev/null || true
+        if ! _gdrive_remote_has_token "$remote"; then
+          log_err "rclone remote '[${remote}]' still has no OAuth token after reconnect."
+          return 1
+        fi
+        ;;
+      3)
+        log_info "Remote '[${remote}]' is already pre-created in ${RCLONE_CONFIG_FILE} with your Client ID & Secret."
+        log_info "Choose 'e' (Edit existing remote) -> '${remote}' rather than creating a new remote."
+        if [[ -t 0 && -r /dev/tty && "${FORCE_INTERACTIVE:-0}" != "1" ]]; then
+          rclone --config "$RCLONE_CONFIG_FILE" config </dev/tty || return 1
+        else
+          rclone --config "$RCLONE_CONFIG_FILE" config || return 1
+        fi
+        chmod 600 "$RCLONE_CONFIG_FILE" 2>/dev/null || true
+        if ! _gdrive_remote_has_token "$remote"; then
+          log_err "rclone remote '[${remote}]' has no OAuth token configured in ${RCLONE_CONFIG_FILE}."
+          return 1
+        fi
+        ;;
+      *)
+        log_err "Invalid Google Drive authorization selection '${auth_choice}' (expected 1, 2, or 3)."
+        return 1
+        ;;
+    esac
   fi
 
   if ! _gdrive_rclone_has_remote "$remote"; then
@@ -359,7 +545,7 @@ ExecStart=${rclone_bin} mount ${remote_target} ${mount_path} \\
   --allow-other \\
   --uid ${uid} \\
   --gid ${gid} \\
-  --umask 002 \\
+  --umask 007 \\
   --vfs-cache-mode full \\
   --vfs-cache-max-size ${cache_max_size} \\
   --vfs-cache-max-age ${cache_max_age} \\
@@ -429,8 +615,19 @@ with open(path, "r", encoding="utf-8") as f:
 
 out = []
 replaced = False
+cur_svc = None
+in_services = False
 for line in lines:
-    if re.search(r":/workspace/gdrive(:[A-Za-z0-9_,]+)?\s*$", line):
+    stripped = line.strip()
+    if not line.startswith(" ") and not line.startswith("\t") and stripped:
+        in_services = (stripped == "services:")
+        cur_svc = None
+    elif in_services:
+        m_svc = re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line)
+        if m_svc:
+            cur_svc = m_svc.group(1)
+
+    if cur_svc == "openbot" and re.search(r":/workspace/gdrive(:[A-Za-z0-9_,]+)?\s*$", line):
         indent = line[:len(line) - len(line.lstrip())]
         out.append(f"{indent}- {mount_line}\n")
         replaced = True
@@ -440,9 +637,20 @@ for line in lines:
 if not replaced:
     inserted = False
     out2 = []
+    cur_svc = None
+    in_services = False
     for line in out:
+        stripped = line.strip()
+        if not line.startswith(" ") and not line.startswith("\t") and stripped:
+            in_services = (stripped == "services:")
+            cur_svc = None
+        elif in_services:
+            m_svc = re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line)
+            if m_svc:
+                cur_svc = m_svc.group(1)
+
         out2.append(line)
-        if not inserted and re.search(r":/workspace\s*$", line):
+        if not inserted and cur_svc == "openbot" and re.search(r":/workspace\s*$", line):
             indent = line[:len(line) - len(line.lstrip())]
             out2.append(f"{indent}- {mount_line}\n")
             inserted = True

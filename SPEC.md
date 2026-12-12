@@ -169,7 +169,10 @@ TRAEFIK_DNS_PROVIDER=ask                # tailscale (default) | hostinger | clou
 TRAEFIK_CERT_RESOLVER=letsencrypt       # letsencrypt | tailscale (auto-synced from TRAEFIK_ACME_MODE)
 HOSTINGER_API_TOKEN=                    # Required if TRAEFIK_DNS_PROVIDER=hostinger (hPanel -> Profile -> API)
 CF_DNS_API_TOKEN=                       # Required if TRAEFIK_DNS_PROVIDER=cloudflare (Zone:DNS:Edit)
-ENABLE_DNS_AUTO_RECORDS=ask             # yes | no | ask (auto-upsert Tailscale A records for traefik/pihole/windmill)
+ENABLE_DNS_AUTO_RECORDS=ask             # yes | no | ask (auto-upsert Tailscale A records for traefik/pihole/windmill/prometheus/postgres)
+TRAEFIK_APEX_EXTERNAL_REDIRECT_URL=     # Optional public redirect URL for apex BASE_DOMAIN outside VPN (e.g. https://lucas7x.win); inside Tailscale redirects to Traefik services UI
+TRAEFIK_EXPOSE_POSTGRES_TCP=true        # true = route PostgreSQL through Traefik TCP strictly on ${TAILSCALE_IP}:5432 (tailscale-only-tcp@file)
+POSTGRES_DOMAIN=postgres.example.com
 
 # Phase 3: PostgreSQL (pgvector), Redis, Pi-hole
 ENABLE_POSTGRES=ask                     # yes | no | ask
@@ -219,6 +222,8 @@ PROMETHEUS_RETENTION_SIZE=2GB
 PROMETHEUS_SCRAPE_INTERVAL=60s
 PROMETHEUS_SCRAPE_TIMEOUT=15s
 PROMETHEUS_BIND_TAILSCALE_PORT=false    # true = bind ${TAILSCALE_IP}:9090:9090 (strict CGNAT guard)
+PROMETHEUS_EXPOSE_TRAEFIK=true          # true = expose Prometheus UI via Traefik (Tailscale :8445 or prometheus.<BASE_DOMAIN>, tailscale-only)
+PROMETHEUS_DOMAIN=prometheus.example.com
 PROMETHEUS_EXTERNAL_LABEL_INSTANCE=vps-debian13
 PROMETHEUS_REMOTE_WRITE_ENABLED=ask     # yes | no | ask (true prompts for URL if empty)
 PROMETHEUS_REMOTE_WRITE_URL=            # e.g. http://<local-pc-tailscale-ip>:9090/api/v1/write
@@ -268,8 +273,13 @@ OPENBOT_GIT_EMAIL=openbot@users.noreply.github.com
 OPENBOT_MEM_LIMIT=4g
 OPENBOT_SWAP_ADD=2g
 OPENBOT_CPUS=                           # Empty = uncapped CPU
-OPENBOT_EXPOSE_TRAEFIK=false
+OPENBOT_EXPOSE_TRAEFIK=false            # Upstream OpenBot has no inbound HTTP UI (connects outbound via WebRTC to openbot.run/app)
 OPENBOT_DOMAIN=openbot.example.com
+OPENBOT_ENABLE_DIND=true                # true = isolated Docker-in-Docker sidecar (openbot-dind) on OpenBot's loop disk
+OPENBOT_DIND_IMAGE=docker:29.10.2-dind  # Pinned multi-arch Docker-in-Docker image (never :latest or :dind)
+OPENBOT_DIND_MEM_LIMIT=2g               # RAM ceiling shared by openbot-dind + OpenBot's child containers
+OPENBOT_DIND_SWAP_ADD=1g                # Swap ceiling added on top of OPENBOT_DIND_MEM_LIMIT
+OPENBOT_DIND_CPUS=                      # Empty = uncapped CPU
 ENABLE_OPENBOT_IMPORT=ask               # yes | no | ask (import an existing OpenBot server archive/folder)
 OPENBOT_IMPORT_SOURCE=                  # Optional local path (zip/folder/tar), HTTP(S) URL, or curl command
 
@@ -452,16 +462,19 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 * Non-destructive policy: Scans `/srv/traefik/conf/traefik.yml`. If marked external or pre-configured, existing entrypoints and TLS resolvers remain untouched. Generates backup `/srv/traefik/conf/traefik.yml.bak` prior to modifying managed blocks.  
 * Deploys dynamic middleware `/srv/traefik/dynamic/middlewares.yml`:  
-  * `tailscale-only@file`: Uses `ipAllowList` with `sourceRange: ["100.64.0.0/10", "127.0.0.1/32"]`. Blocks non-Tailscale traffic at reverse-proxy boundary.  
+  * `tailscale-only@file`: Uses `ipAllowList` with `sourceRange: ["100.64.0.0/10", "127.0.0.1/32"]`. Blocks non-Tailscale HTTP traffic at reverse-proxy boundary.  
   * `sec-headers@file`: Enforces `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `referrerPolicy: "strict-origin-when-cross-origin"`.  
+  * `tailscale-only-tcp@file`: TCP `ipAllowList` (`100.64.0.0/10`, `127.0.0.1/32`) guarding the Traefik PostgreSQL TCP entrypoint.  
 * Domain & ACME Challenge Support (`TRAEFIK_DOMAIN_MODE`, `TRAEFIK_ACME_MODE`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_CERT_RESOLVER`):  
   * `tailscale` *(default / recommended, zero API tokens)*: Uses the node's Tailscale MagicDNS FQDN (`*.ts.net`) with Traefik's built-in `tailscale` cert resolver (`TRAEFIK_CERT_RESOLVER=tailscale`).  
   * `dns01`: Supports **Hostinger** (`HOSTINGER_API_TOKEN`) and **Cloudflare** (`CF_DNS_API_TOKEN`) DNS-01 providers, enabling Let's Encrypt wildcards and valid certificates on VPN-only endpoints without public port 80 exposure.  
   * `http01`: Standard automated Let's Encrypt challenge on ports 80/443.  
-* Automatic Tailscale DNS A Records (`04_dns_records.sh`, `--only dns-records` / `ENABLE_DNS_AUTO_RECORDS`): Idempotently upserts Tailscale CGNAT `A` records (`traefik`, `pihole`, `windmill`) via the Hostinger or Cloudflare API and tracks state via `.dns-records-synced`.  
+* Split-Horizon Apex Redirect (`TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`): When configured alongside a custom `BASE_DOMAIN`, generates `/srv/traefik/dynamic/apex-redirect.yml` with `apex-vpn` (priority `200`, `ClientIP` `100.64.0.0/10`) redirecting `https://<BASE_DOMAIN>` to `https://<TRAEFIK_DASHBOARD_DOMAIN>/dashboard/#/http/services` (`noop@internal`) and `apex-public` (priority `100`) redirecting external visitors to `TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`, paired with Pi-hole `FTLCONF_dns_hosts` so Tailscale clients resolve apex `BASE_DOMAIN` to `${TAILSCALE_IP}`.  
+* Tailscale-Only PostgreSQL TCP Routing (`TRAEFIK_EXPOSE_POSTGRES_TCP=true`): Adds Traefik TCP entrypoint `postgres` (`:5432` bound strictly to `${TAILSCALE_IP}:5432:5432`, never `0.0.0.0:5432`) and `/srv/traefik/dynamic/postgres-tcp.yml` forwarding `HostSNI(\`*\`)` -> `postgres:5432` behind `tailscale-only-tcp@file`, while keeping the `postgres` container strictly on `internal-net` with zero published ports.  
+* Automatic Tailscale DNS A Records (`04_dns_records.sh`, `--only dns-records` / `ENABLE_DNS_AUTO_RECORDS`): Idempotently upserts Tailscale CGNAT `A` records (`traefik`, `pihole`, `windmill`, `prometheus`, `postgres`) via the Hostinger or Cloudflare API and tracks state via `.dns-records-synced`.  
 * Read-Only Docker Socket Proxy (`traefik-socket-proxy`): Managed `/srv/traefik/docker-compose.yml` isolates `/var/run/docker.sock:ro` behind `tecnativa/docker-socket-proxy:v0.5.0` (`read_only: true`, `no-new-privileges:true`, `POST=0`, `EXEC=0`, `SECRETS=0`, allowing only read-only `CONTAINERS`, `NETWORKS`, `EVENTS`, `INFO`, `PING`, `VERSION`) on a dedicated `internal: true` network (`socket-proxy-net`). Traefik never mounts `docker.sock` and connects via `providers.docker.endpoint: "tcp://traefik-socket-proxy:2375"`. Running `--only traefik-hardening` automatically migrates existing VPS-Onboard-managed Traefik stacks to the socket proxy.
-* Internal Metrics Entrypoint: New Traefik scaffolds expose `metrics.prometheus` on internal entrypoint `:8082` and attach to `internal-net` (zero public port `8082` exposure) for scraping by Prometheus.
-* Tailscale-Gated Dashboard Routing: When `TRAEFIK_DASHBOARD_DOMAIN` is non-empty, newly scaffolded `/srv/traefik/docker-compose.yml` registers `traefik-dashboard` (`Host(\`${TRAEFIK_DASHBOARD_DOMAIN}\`)` -> `api@internal` on `websecure`) protected by `tailscale-only@file,sec-headers@file`.
+* Internal Metrics Entrypoint: New Traefik scaffolds expose `metrics.prometheus` on internal entrypoint `:8082` (with `addEntryPointsLabels: true`, `addRoutersLabels: true`, `addServicesLabels: true`) and attach to `internal-net` (zero public port `8082` exposure) for scraping by Prometheus.
+* Tailscale-Gated Routing & Entrypoints: When `TRAEFIK_DASHBOARD_DOMAIN` is non-empty, `/srv/traefik/docker-compose.yml` registers `traefik-dashboard` (`Host(\`${TRAEFIK_DASHBOARD_DOMAIN}\`)` -> `api@internal`) protected by `tailscale-only@file,sec-headers@file`. In `tailscale` MagicDNS mode (single `*.ts.net` hostname), Traefik serves Windmill on `:443` (`websecure`), Pi-hole on `${TAILSCALE_IP}:8443` (`pihole`), Traefik Dashboard on `${TAILSCALE_IP}:8444` (`traefik-ui`), and Prometheus on `${TAILSCALE_IP}:8445` (`prometheus`), each with valid native Tailscale HTTPS certificates.
 
 ## **Phase 3: Core Data & Infra Services (`phases/phase3/`)**
 
@@ -496,7 +509,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 * IP Guard: Executes `tailscale ip -4` dynamically. Verifies the retrieved IP matches RFC 6598 CGNAT pattern `^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.`. If unverified or missing, halts with diagnostic error; never binds DNS to `0.0.0.0`.  
 * Port Binding: Binds strictly to `${TAILSCALE_IP}:53:53/tcp` and `${TAILSCALE_IP}:53:53/udp`.  
-* Edge Ingress: UI published via Traefik labels protected by `tailscale-only@file` and `sec-headers@file`.  
+* Edge Ingress: UI published via Traefik labels (`pihole` entrypoint `:8443` in Tailscale mode or `websecure` in custom mode) protected by `tailscale-only@file`, `sec-headers@file`, and `pihole-root-redirect@docker` (redirects `/` to `/admin/` so visiting the base URL never returns 404).  
 * Upstream DNS: Configures upstream resolvers to Cloudflare (`1.1.1.1`) and Quad9 (`9.9.9.9`).
 
 ### **4\. `04_prometheus_observability.sh` (`/srv/infra/prometheus`)**
@@ -508,8 +521,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
     * In interactive mode (`is_interactive`), prompts the user for the local PC receiver URL (and optional Basic Auth username/password) and persists them to `/srv/infra/.env` (`chmod 600`).
     * In `--non-interactive`, `--dry-run`, or if left blank, safely skips `remote_write` without failing or hanging stdin.
 * **Strict Security & Resource Constraints:**
-  * Exporters (`node_exporter`, `cadvisor` with `--housekeeping_interval=60s`, `postgres_exporter` using read-only `pg_monitor` role, `redis_exporter`) attach **only** to `internal-net` with zero `ports:` bindings.
-  * Prometheus attaches to `internal-net` and optionally binds `${TAILSCALE_IP}:9090:9090` only when `PROMETHEUS_BIND_TAILSCALE_PORT=true` AND `TAILSCALE_IP` passes RFC 6598 `100.64.0.0/10` validation (aborts rather than binding `0.0.0.0:9090`).
+  * Exporters (`node_exporter`, `cadvisor` with `--housekeeping_interval=60s`, `postgres_exporter` using read-only `pg_monitor` role, `redis_exporter`) attach **only** to `internal-net` with zero `ports:` bindings and zero Traefik labels.
+  * Prometheus attaches to `internal-net`, optionally binds `${TAILSCALE_IP}:9090:9090` only when `PROMETHEUS_BIND_TAILSCALE_PORT=true` AND `TAILSCALE_IP` passes RFC 6598 `100.64.0.0/10` validation (aborts rather than binding `0.0.0.0:9090`), and when `PROMETHEUS_EXPOSE_TRAEFIK=true` (default) also joins `traefik-net` to expose the Prometheus UI on `${PROMETHEUS_TRAEFIK_ENTRYPOINT}` (`:8445` in Tailscale mode or `websecure` in custom mode) behind `tailscale-only@file,sec-headers@file`.
   * Every container defines explicit `mem_limit`, `memswap_limit` (`mem_limit + swap_add`), and `TZ=${VPS_TIMEZONE}`, with **no `cpus` cap**.
 
 ## **Phase 4: Application & AI Stack (`phases/phase4/`)**
@@ -522,11 +535,13 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **2\. `02_openbot.sh` (`/srv/openbot`)**
 
-* Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`.  
-* Mounts `/srv/openbot/workspace/data:/data` (owned by `UID:GID 1000:1000` for the non-root container) and `/srv/openbot/workspace:/workspace`, so all OpenBot data and workspaces sit inside the dedicated Phase 1 `openbot.img` loop disk under a single hard disk ceiling. When Phase 6 Google Drive mount is active and `GDRIVE_BIND_OPENBOT=true`, also binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave`.  
+* Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`. Upstream OpenBot has no inbound HTTP web UI (connects outbound via WebRTC to `openbot.run/app`), so `OPENBOT_EXPOSE_TRAEFIK` defaults to `false`.
+* Mounts `/srv/openbot/workspace/data:/data` (owned by `UID:GID 1000:1000` for the non-root container) and `/srv/openbot/workspace:/workspace`, so all OpenBot data and workspaces sit inside the dedicated Phase 1 `openbot.img` loop disk under a single hard disk ceiling. When Phase 6 Google Drive mount is active and `GDRIVE_BIND_OPENBOT=true`, also binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave` into the `openbot` service.  
+* **Isolated Docker-in-Docker Sidecar (`OPENBOT_ENABLE_DIND=true`):** Deploys a dedicated `openbot_dind` sidecar (`docker:29.10.2-dind`, `privileged: true`) on a private bridge network (`openbot-dind-net`) with mutual TLS (`DOCKER_TLS_VERIFY=1`, `DOCKER_HOST=tcp://openbot-dind:2376`, `DOCKER_CERT_PATH=/certs/client`), its daemon state stored under `/srv/openbot/workspace/.dind/docker` (mode `700`, inside the `openbot.img` loop disk), static Docker CLI + Compose plugins shared read-only into `openbot` (`/opt/docker-cli/docker` symlinked at `/data/.local/bin/docker`), and `host.docker.internal:host-gateway` for explicit host/Tailscale reachability. OpenBot **never** mounts the host `/var/run/docker.sock`, so host containers (`postgres`, `redis`, `traefik`, `windmill`, `pihole`, `prometheus`) remain invisible and untouchable.  
 * Server Import (`ENABLE_OPENBOT_IMPORT`, `OPENBOT_IMPORT_SOURCE`): Optionally stages and imports an existing OpenBot server archive/folder (local path, HTTP(S) URL, or `curl` command) into the container after startup.  
 * Resource Governance:  
-  * **`openbot`:** Single container capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
+  * **`openbot`:** Capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
+  * **`openbot_dind`:** Capped at `mem_limit: 2g` (`OPENBOT_DIND_MEM_LIMIT`) and `memswap_limit: 3g` (`OPENBOT_DIND_MEMSWAP_LIMIT`), uncapped CPU by default (`OPENBOT_DIND_CPUS` empty).
 * Inter-service Integration & Live DB Reconcile: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`) and Redis (`/1`). Reconciles `APP_DB_USER`, password, `APP_DB_NAME` ownership, and `vector` extension on the running `postgres` container before `compose up`.  
 * Post-start Authentication: Offers to run `docker exec -it openbot openbot login` interactively (or prints the command in non-interactive runs).
 
@@ -550,15 +565,15 @@ Executed as the **final step** of `install.sh` (after Phase 5 backups) so host h
     4. **herdr** (`INSTALL_CLI_HERDR`, binary `herdr`, default `CLI_HERDR_INSTALL_CMD="curl -fsSL https://herdr.dev/install.sh | sh"`).
     5. **tokless** (`INSTALL_CLI_TOKLESS`, binary `tokless`, default `CLI_TOKLESS_INSTALL_CMD="curl -fsSL https://raw.githubusercontent.com/HoangP8/tokless/main/scripts/install.sh | bash"`).
 * **Target User & `PATH` Hygiene:**
-  * User-scoped CLIs (`agy`, `claude`, `herdr`, `tokless`) install under the provisioned non-root `ADMIN_USER` (e.g., `deploy` if it exists, otherwise `root`) with `$HOME/.local/bin` idempotently ensured on `PATH` in `~/.bashrc` and `~/.profile`.
-  * Runs with TTY attached when interactive so any tool-specific interactive onboarding prompts work seamlessly.
+  * User-scoped CLIs (`agy`, `claude`, `herdr`, `tokless`) install under the provisioned non-root `ADMIN_USER` (e.g., `deploy` if it exists, otherwise `root`) with `$HOME/.local/bin` idempotently ensured on `PATH` in `~/.bashrc` and `~/.profile`, and `curl` + `ca-certificates` verified upfront when needed.
+  * When interactive on a real TTY, user-scoped commands run under `su -P - <user>` (pseudo-terminal allocation) so the target user owns `/dev/tty` for post-install interactive pickers such as `tokless`. If a binary installs successfully but its post-install configurator exits non-zero, `01_agents_cli.sh` preserves the installed binary and offers to launch `<bin>` directly (or prints `tokless doctor` guidance) instead of falsely reporting a download failure.
   * Selectable standalone via `--phase 6` or `--only agents-cli` (aliases: `cli`, `agents`).
 
 ### **2\. `02_gdrive_mount.sh`**
 
-* Evaluates `ENABLE_GDRIVE_MOUNT` (`yes | no | ask`). Installs `rclone` and `fuse3`, configures remote `${GDRIVE_REMOTE_NAME}` (default `gdrive`) scoped to subfolder `${GDRIVE_REMOTE_FOLDER}` (default `.agents`) using optional `GDRIVE_CLIENT_ID`/`GDRIVE_CLIENT_SECRET`/`GDRIVE_RCLONE_TOKEN` or interactive OAuth.
-* Deploys a persistent systemd service mounting `${GDRIVE_REMOTE_NAME}:${GDRIVE_REMOTE_FOLDER}` to `${GDRIVE_MOUNT_PATH}` (default `/srv/gdrive`) with VFS caching (`GDRIVE_VFS_CACHE_MAX_SIZE=2G`, `GDRIVE_VFS_CACHE_MAX_AGE=24h`).
-* When `GDRIVE_BIND_OPENBOT=true`, binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave` into OpenBot and restarts the container. Selectable standalone via `--phase 6 --only gdrive` (aliases: `rclone`, `drive`).
+* Evaluates `ENABLE_GDRIVE_MOUNT` (`yes | no | ask`). Installs `rclone` and `fuse3`, pre-saves `[${GDRIVE_REMOTE_NAME}]` (`client_id`, masked `client_secret`) to `rclone.conf` (`chmod 600`) **before** OAuth, and offers a clear 3-option headless authorization menu: `[1]` paste OAuth token (accepts raw JSON, `--->`/`<---` wrapped `rclone authorize` output, or base64-encoded JSON), `[2]` SSH tunnel + `rclone config reconnect` (never re-asking saved Client ID/Secret), or `[3]` advanced raw `rclone config` editing the pre-created remote.
+* Deploys a persistent systemd service mounting `${GDRIVE_REMOTE_NAME}:${GDRIVE_REMOTE_FOLDER}` (default `.agents`) to `${GDRIVE_MOUNT_PATH}` (default `/srv/gdrive`) with `--umask 007` and bounded VFS caching (`GDRIVE_VFS_CACHE_MAX_SIZE=2G`, `GDRIVE_VFS_CACHE_MAX_AGE=24h`).
+* When `GDRIVE_BIND_OPENBOT=true`, binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave` strictly inside the `openbot` service in `/srv/openbot/docker-compose.yml` and restarts the stack. Selectable standalone via `--phase 6 --only gdrive` (aliases: `rclone`, `drive`).
 
 # **5\. Compose Stack Blueprints (Phase 3 & Phase 4\)**
 

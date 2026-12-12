@@ -59,6 +59,13 @@ traefik_is_tailscale_mode() {
   [[ "$dmode" == "tailscale" || "$amode" == "tailscale" ]] || is_tailscale_dns_domain "${BASE_DOMAIN:-}"
 }
 
+traefik_postgres_tcp_enabled() {
+  case "${TRAEFIK_EXPOSE_POSTGRES_TCP:-true}" in
+    true|TRUE|yes|YES|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 traefik_effective_dns_provider() {
   local prov="${TRAEFIK_DNS_PROVIDER:-}"
   prov="${prov,,}"
@@ -96,7 +103,7 @@ _traefik_apply_tailscale_mode() {
   _traefik_persist_master_var "TRAEFIK_CERT_RESOLVER" "tailscale"
 
   local var="" cur=""
-  for var in TRAEFIK_DASHBOARD_DOMAIN PIHOLE_DOMAIN WINDMILL_DOMAIN OPENBOT_DOMAIN; do
+  for var in TRAEFIK_DASHBOARD_DOMAIN PIHOLE_DOMAIN PROMETHEUS_DOMAIN POSTGRES_DOMAIN WINDMILL_DOMAIN OPENBOT_DOMAIN; do
     cur="${!var:-}"
     if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] || is_placeholder_domain "$cur" || [[ -n "$old_base" && ( "$cur" == "$old_base" || "$cur" == *".${old_base}" ) ]]; then
       _traefik_persist_master_var "$var" "$ts_dns"
@@ -105,7 +112,7 @@ _traefik_apply_tailscale_mode() {
 
   log_ok "Using Tailscale MagicDNS hostname: ${ts_dns} (native Tailscale HTTPS certificates, zero API tokens on VPS)."
   log_info "Ensure 'HTTPS Certificates' is enabled in Tailscale Admin Console (DNS -> HTTPS Certificates)."
-  log_info "Tailscale Web UI URLs: Windmill=https://${ts_dns}/  Pi-hole=https://${ts_dns}:8443/admin  Traefik=https://${ts_dns}:8444/dashboard/"
+  log_info "Tailscale Web UI URLs: Windmill=https://${ts_dns}/  Pi-hole=https://${ts_dns}:8443/  Traefik=https://${ts_dns}:8444/dashboard/  Prometheus=https://${ts_dns}:8445/"
   return 0
 }
 
@@ -268,6 +275,8 @@ traefik_configure_domain_and_tls() {
       for pair in \
         "TRAEFIK_DASHBOARD_DOMAIN:traefik" \
         "PIHOLE_DOMAIN:pihole" \
+        "PROMETHEUS_DOMAIN:prometheus" \
+        "POSTGRES_DOMAIN:postgres" \
         "WINDMILL_DOMAIN:windmill" \
         "OPENBOT_DOMAIN:openbot"; do
         var="${pair%%:*}"
@@ -373,7 +382,7 @@ ensure_traefik_env_file() {
   fi
 
   local ts_ip=""
-  if traefik_is_tailscale_mode; then
+  if traefik_is_tailscale_mode || traefik_postgres_tcp_enabled; then
     ts_ip="$(resolve_tailscale_ip 2>/dev/null || true)"
   fi
 
@@ -447,7 +456,7 @@ EOF
   fi
   if [[ -n "$ts_ip" ]]; then
     set_env_var "TAILSCALE_IP" "$ts_ip" "$target" || return 1
-  elif ! traefik_is_tailscale_mode; then
+  elif ! traefik_is_tailscale_mode && ! traefik_postgres_tcp_enabled; then
     remove_env_var "TAILSCALE_IP" "$target" || true
   fi
   return 0
@@ -492,8 +501,15 @@ EOF
     address: ":8443"
   traefik-ui:
     address: ":8444"
-  openbot:
+  prometheus:
     address: ":8445"
+EOF
+  fi
+
+  if traefik_postgres_tcp_enabled; then
+    cat >> "$static_cfg" <<'EOF'
+  postgres:
+    address: ":5432"
 EOF
   fi
 
@@ -505,6 +521,7 @@ metrics:
   prometheus:
     entryPoint: metrics
     addEntryPointsLabels: true
+    addRoutersLabels: true
     addServicesLabels: true
 
 providers:
@@ -583,6 +600,7 @@ traefik_write_compose_file() {
 
   local ts_mode=0
   local ts_bind_ref=""
+  local pg_ts_bind_ref=""
   if traefik_is_tailscale_mode; then
     ts_mode=1
     if resolve_tailscale_ip >/dev/null 2>&1; then
@@ -590,6 +608,14 @@ traefik_write_compose_file() {
     else
       log_warn "Tailscale IPv4 not resolved; binding Tailscale HTTPS entrypoints (8443/8444/8445) to 127.0.0.1."
       ts_bind_ref="127.0.0.1"
+    fi
+  fi
+  if traefik_postgres_tcp_enabled; then
+    if resolve_tailscale_ip >/dev/null 2>&1; then
+      pg_ts_bind_ref="\${TAILSCALE_IP}"
+    else
+      log_warn "Tailscale IPv4 not resolved; binding Traefik PostgreSQL TCP entrypoint (5432) to 127.0.0.1."
+      pg_ts_bind_ref="127.0.0.1"
     fi
   fi
 
@@ -668,6 +694,11 @@ EOF
       - "${ts_bind_ref}:8443:8443"
       - "${ts_bind_ref}:8444:8444"
       - "${ts_bind_ref}:8445:8445"
+EOF
+  fi
+  if traefik_postgres_tcp_enabled; then
+    cat >> "$compose_file" <<EOF
+      - "${pg_ts_bind_ref}:5432:5432"
 EOF
   fi
 

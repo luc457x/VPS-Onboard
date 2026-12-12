@@ -81,6 +81,22 @@ _agents_cli_ensure_npm() {
   cmd_exists npm
 }
 
+_agents_cli_ensure_curl() {
+  if cmd_exists curl && [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    log_info "Ensuring curl and ca-certificates are installed..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates || return 1
+  fi
+  cmd_exists curl
+}
+
+_agents_cli_su_supports_pty() {
+  su --help 2>&1 | grep -Eq '(^|[[:space:]])(-P|--pty)([[:space:],]|$)'
+}
+
 _agents_cli_exec_cmd() {
   local cmd="$1"
   local scope="$2"
@@ -99,7 +115,11 @@ _agents_cli_exec_cmd() {
 
   if [[ "$run_as_user" == "1" ]]; then
     if [[ "$use_tty" == "1" ]]; then
-      su - "$user" -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; ${cmd}" </dev/tty
+      if _agents_cli_su_supports_pty; then
+        su -P - "$user" -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; ${cmd}" </dev/tty
+      else
+        su - "$user" -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; ${cmd}" </dev/tty
+      fi
     else
       su - "$user" -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; ${cmd}" </dev/null
     fi
@@ -110,6 +130,44 @@ _agents_cli_exec_cmd() {
       HOME="$home_dir" PATH="${home_dir}/.local/bin:${PATH}" bash -c "$cmd" </dev/null
     fi
   fi
+}
+
+_AGENTS_CLI_PARTIAL_CONFIG=0
+
+_agents_cli_run_install_attempt() {
+  local label="$1"
+  local bin_name="$2"
+  local install_cmd="$3"
+  local scope="$4"
+  local user="$5"
+  local home_dir="$6"
+  local was_installed="$7"
+
+  _AGENTS_CLI_PARTIAL_CONFIG=0
+  if _agents_cli_exec_cmd "$install_cmd" "$scope" "$user" "$home_dir"; then
+    return 0
+  fi
+
+  if [[ "$was_installed" -eq 0 ]] && _agents_cli_is_installed "$bin_name" "$user" "$home_dir"; then
+    log_warn "${label} (${bin_name}) binary was installed, but its post-install interactive setup did not finish cleanly."
+    if is_interactive && [[ "$DRY_RUN" != "1" ]] && prompt_yes_no \
+      "Run '${bin_name}' now as '${user}' to complete configuration?" \
+      "Skip to configure it later by running '${bin_name}' as '${user}'."; then
+      if _agents_cli_exec_cmd "$bin_name" "$scope" "$user" "$home_dir"; then
+        log_ok "${label} (${bin_name}) configured."
+        return 0
+      fi
+      log_warn "${label} (${bin_name}) interactive setup still did not complete cleanly."
+    fi
+    _AGENTS_CLI_PARTIAL_CONFIG=1
+    log_info "You can finish configuring ${label} anytime as '${user}' by running: ${bin_name}"
+    if [[ "$bin_name" == "tokless" ]]; then
+      log_info "If tokless reports tool-wiring errors, run 'tokless doctor' as '${user}'."
+    fi
+    return 0
+  fi
+
+  return 1
 }
 
 _agents_cli_install_one() {
@@ -160,14 +218,26 @@ _agents_cli_install_one() {
     fi
   fi
 
+  if [[ "$install_cmd" == *curl* ]]; then
+    if ! _agents_cli_ensure_curl; then
+      log_warn "Could not install curl/ca-certificates prerequisite for ${label} (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+      return 0
+    fi
+  fi
+
   if [[ "$scope" == "user" ]]; then
     _agents_cli_ensure_local_bin_path "$user" "$home_dir" || true
   fi
 
   log_run "Installing ${label} (${bin_name}) for user '${user}'"
-  if run_with_retry "${label} (${bin_name})" _agents_cli_exec_cmd "$install_cmd" "$scope" "$user" "$home_dir"; then
-    log_ok "${label} (${bin_name}) installed."
-    COUNT_RUN=$((COUNT_RUN + 1))
+  if run_with_retry "${label} (${bin_name})" _agents_cli_run_install_attempt "$label" "$bin_name" "$install_cmd" "$scope" "$user" "$home_dir" "$reinstalling"; then
+    if [[ "${_AGENTS_CLI_PARTIAL_CONFIG:-0}" == "1" ]]; then
+      COUNT_WARN=$((COUNT_WARN + 1))
+    else
+      log_ok "${label} (${bin_name}) installed."
+      COUNT_RUN=$((COUNT_RUN + 1))
+    fi
   else
     log_warn "${label} (${bin_name}) installation failed (continuing)."
     COUNT_WARN=$((COUNT_WARN + 1))

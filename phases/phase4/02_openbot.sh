@@ -536,6 +536,13 @@ _openbot_apply_staged_transfer_in_container() {
   return 0
 }
 
+_openbot_dind_enabled() {
+  case "${OPENBOT_ENABLE_DIND:-true}" in
+    true|TRUE|yes|YES|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 _openbot_expected_domain() {
   resolve_service_domain "${OPENBOT_DOMAIN:-}" "openbot"
 }
@@ -546,13 +553,7 @@ _openbot_expected_cert_resolver() {
 }
 
 _openbot_expected_entrypoint() {
-  local dom="$1"
-  local dmode="${TRAEFIK_DOMAIN_MODE:-}"
-  if [[ "${dmode,,}" == "tailscale" ]] || is_tailscale_dns_domain "$dom"; then
-    printf 'openbot\n'
-  else
-    printf 'websecure\n'
-  fi
+  printf 'websecure\n'
 }
 
 openbot_check() {
@@ -571,8 +572,16 @@ openbot_check() {
     cur_ep="$(load_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" 2>/dev/null || printf 'websecure')"
     [[ "$cur_dom" == "$exp_dom" && "$cur_res" == "$exp_res" && "$cur_ep" == "$exp_ep" ]] || return 1
   fi
+  if _openbot_dind_enabled; then
+    grep -Eq '^[[:space:]]*openbot_dind:' "${dir}/docker-compose.yml" || return 1
+  else
+    ! grep -Eq '^[[:space:]]*openbot_dind:' "${dir}/docker-compose.yml" || return 1
+  fi
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot' || return 1
+    if _openbot_dind_enabled; then
+      docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot-dind' || return 1
+    fi
   fi
   return 0
 }
@@ -745,6 +754,13 @@ openbot_apply() {
   OPENBOT_MEMSWAP_LIMIT="$(calc_memswap_limit "$OPENBOT_MEM_LIMIT" "$OPENBOT_SWAP_ADD")" || return 1
   export OPENBOT_CPUS="${OPENBOT_CPUS:-}"
   export OPENBOT_EXPOSE_TRAEFIK="${OPENBOT_EXPOSE_TRAEFIK:-false}"
+  export OPENBOT_ENABLE_DIND="${OPENBOT_ENABLE_DIND:-true}"
+  export OPENBOT_DIND_IMAGE="${OPENBOT_DIND_IMAGE:-docker:29.10.2-dind}"
+  export OPENBOT_DIND_MEM_LIMIT="${OPENBOT_DIND_MEM_LIMIT:-2g}"
+  export OPENBOT_DIND_SWAP_ADD="${OPENBOT_DIND_SWAP_ADD:-1g}"
+  export OPENBOT_DIND_MEMSWAP_LIMIT
+  OPENBOT_DIND_MEMSWAP_LIMIT="$(calc_memswap_limit "$OPENBOT_DIND_MEM_LIMIT" "$OPENBOT_DIND_SWAP_ADD")" || return 1
+  export OPENBOT_DIND_CPUS="${OPENBOT_DIND_CPUS:-}"
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     if prompt_yes_no "Expose OpenBot via Traefik (Tailscale-only) (currently: ${OPENBOT_EXPOSE_TRAEFIK})?" "Skip (default) to keep OpenBot on internal-net only."; then
@@ -753,6 +769,39 @@ openbot_apply() {
       export OPENBOT_EXPOSE_TRAEFIK="false"
     fi
     [[ -f "${ENV_FILE:-}" ]] && set_env_var "OPENBOT_EXPOSE_TRAEFIK" "$OPENBOT_EXPOSE_TRAEFIK" "$ENV_FILE" || true
+
+    if prompt_yes_no "Enable isolated Docker-in-Docker sidecar (openbot-dind) so OpenBot can run its own containers without seeing host containers (currently: ${OPENBOT_ENABLE_DIND})?" "Skip to run OpenBot without container creation."; then
+      export OPENBOT_ENABLE_DIND="true"
+    else
+      export OPENBOT_ENABLE_DIND="false"
+    fi
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "$ENV_FILE" || true
+  fi
+
+  if _openbot_dind_enabled; then
+    mkdir -p \
+      "${dir}/workspace/.dind/docker" \
+      "${dir}/workspace/.dind/certs/client" \
+      "${dir}/workspace/.dind/cli/bin" \
+      "${dir}/workspace/.dind/cli/cli-plugins" \
+      "${dir}/workspace/data/.local/bin" || return 1
+    chmod 755 \
+      "${dir}/workspace/.dind" \
+      "${dir}/workspace/.dind/certs" \
+      "${dir}/workspace/.dind/certs/client" \
+      "${dir}/workspace/.dind/cli" \
+      "${dir}/workspace/.dind/cli/bin" \
+      "${dir}/workspace/.dind/cli/cli-plugins" || return 1
+    chmod 700 "${dir}/workspace/.dind/docker" || return 1
+    ln -sfn /opt/docker-cli/docker "${dir}/workspace/data/.local/bin/docker" || return 1
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/data/.local" "${dir}/workspace/data/.local/bin" || return 1
+      chown -h "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/data/.local/bin/docker" 2>/dev/null || true
+    fi
+  else
+    if [[ -L "${dir}/workspace/data/.local/bin/docker" && "$(readlink "${dir}/workspace/data/.local/bin/docker" 2>/dev/null || true)" == "/opt/docker-cli/docker" ]]; then
+      rm -f "${dir}/workspace/data/.local/bin/docker" || true
+    fi
   fi
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
@@ -774,10 +823,12 @@ openbot_apply() {
     OPENBOT_GIT_NAME OPENBOT_GIT_EMAIL \
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD REDIS_PASSWORD \
     OPENBOT_MEM_LIMIT OPENBOT_MEMSWAP_LIMIT OPENBOT_CPUS \
+    OPENBOT_ENABLE_DIND OPENBOT_DIND_IMAGE OPENBOT_DIND_MEM_LIMIT OPENBOT_DIND_MEMSWAP_LIMIT OPENBOT_DIND_CPUS \
     OPENBOT_DOMAIN TRAEFIK_CERT_RESOLVER OPENBOT_TRAEFIK_ENTRYPOINT || return 1
 
   set_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
   set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+  set_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "${dir}/.env" || return 1
 
   _openbot_reconcile_postgres_db || true
 
@@ -809,10 +860,34 @@ services:
       REDIS_URL: redis://:\${REDIS_PASSWORD}@redis:6379/1
       GIT_AUTHOR_NAME: \${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: \${OPENBOT_GIT_EMAIL}
+EOF
+
+  if _openbot_dind_enabled; then
+    cat >> "$compose_file" <<'EOF'
+      DOCKER_HOST: tcp://openbot-dind:2376
+      DOCKER_TLS_VERIFY: "1"
+      DOCKER_CERT_PATH: /certs/client
+    depends_on:
+      openbot_dind:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+EOF
+  fi
+
+  cat >> "$compose_file" <<EOF
     volumes:
       - ${srv_root}/openbot/workspace/data:/data
       - ${srv_root}/openbot/workspace:/workspace
 EOF
+
+  if _openbot_dind_enabled; then
+    cat >> "$compose_file" <<EOF
+      - ${srv_root}/openbot/workspace/.dind/certs/client:/certs/client:ro
+      - ${srv_root}/openbot/workspace/.dind/cli/bin:/opt/docker-cli:ro
+      - ${srv_root}/openbot/workspace/.dind/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro
+EOF
+  fi
 
   if _openbot_gdrive_bind_enabled; then
     local gdrive_mount="${GDRIVE_MOUNT_PATH:-${srv_root}/gdrive}"
@@ -828,6 +903,9 @@ EOF
       - internal-net
 EOF
 
+  if _openbot_dind_enabled; then
+    printf '      - openbot-dind-net\n' >> "$compose_file"
+  fi
   if [[ "$OPENBOT_EXPOSE_TRAEFIK" == "true" ]]; then
     printf '      - traefik-net\n' >> "$compose_file"
   fi
@@ -853,6 +931,64 @@ EOF
 EOF
   fi
 
+  if _openbot_dind_enabled; then
+    cat >> "$compose_file" <<'EOF'
+
+  openbot_dind:
+    image: ${OPENBOT_DIND_IMAGE}
+    container_name: openbot-dind
+    hostname: openbot-dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      TZ: ${VPS_TIMEZONE}
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_TLS_SAN: DNS:openbot-dind,DNS:openbot_dind
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /dind-cli/bin /dind-cli/cli-plugins
+        cp -f /usr/local/bin/docker /dind-cli/bin/docker
+        if [ -d /usr/local/libexec/docker/cli-plugins ]; then
+          cp -f /usr/local/libexec/docker/cli-plugins/* /dind-cli/cli-plugins/ 2>/dev/null || true
+        fi
+        chmod -R a+rX /dind-cli
+        exec dockerd-entrypoint.sh "$$@"
+      - --
+    command:
+      - --log-driver=local
+      - --log-opt
+      - max-size=10m
+      - --log-opt
+      - max-file=3
+    volumes:
+EOF
+    cat >> "$compose_file" <<EOF
+      - ${srv_root}/openbot/workspace/.dind/docker:/var/lib/docker
+      - ${srv_root}/openbot/workspace/.dind/certs:/certs
+      - ${srv_root}/openbot/workspace/.dind/cli:/dind-cli
+      - ${srv_root}/openbot/workspace:/workspace
+EOF
+    cat >> "$compose_file" <<'EOF'
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /certs/client/cert.pem && test -x /dind-cli/bin/docker && DOCKER_HOST= docker info >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - openbot-dind-net
+    mem_limit: ${OPENBOT_DIND_MEM_LIMIT}
+    memswap_limit: ${OPENBOT_DIND_MEMSWAP_LIMIT}
+EOF
+    if [[ -n "$OPENBOT_DIND_CPUS" ]]; then
+      printf '    cpus: %s\n' "$OPENBOT_DIND_CPUS" >> "$compose_file"
+    fi
+  fi
+
   cat >> "$compose_file" <<'EOF'
 
 networks:
@@ -860,6 +996,12 @@ networks:
     external: true
     name: ${INTERNAL_NET_NAME}
 EOF
+  if _openbot_dind_enabled; then
+    cat >> "$compose_file" <<'EOF'
+  openbot-dind-net:
+    driver: bridge
+EOF
+  fi
   if [[ "$OPENBOT_EXPOSE_TRAEFIK" == "true" ]]; then
     cat >> "$compose_file" <<'EOF'
   traefik-net:

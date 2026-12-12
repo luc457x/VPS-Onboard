@@ -27,11 +27,19 @@ _pihole_expected_entrypoint() {
   fi
 }
 
+_pihole_apex_split_dns_host() {
+  [[ -n "${TRAEFIK_APEX_EXTERNAL_REDIRECT_URL:-}" ]] || return 1
+  ! is_placeholder_domain "${BASE_DOMAIN:-}" || return 1
+  ! is_tailscale_dns_domain "${BASE_DOMAIN:-}" || return 1
+  printf '%s\n' "${BASE_DOMAIN%.}"
+}
+
 pihole_check() {
   local dir
   dir="$(pihole_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   grep -Fq 'FTLCONF_dns_listeningMode' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'pihole-root-redirect' "${dir}/docker-compose.yml" || return 1
   [[ -f "${dir}/.env" ]] || return 1
 
   local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
@@ -46,6 +54,14 @@ pihole_check() {
   [[ "$cur_dom" == "$exp_dom" ]] || return 1
   [[ "$cur_res" == "$exp_res" ]] || return 1
   [[ "$cur_ep" == "$exp_ep" ]] || return 1
+
+  local exp_split="" cur_split=""
+  exp_split="$(_pihole_apex_split_dns_host 2>/dev/null || true)"
+  cur_split="$(load_env_var "PIHOLE_APEX_SPLIT_HOST" "${dir}/.env" 2>/dev/null || true)"
+  [[ "$cur_split" == "$exp_split" ]] || return 1
+  if [[ -n "$exp_split" ]]; then
+    grep -Fq 'FTLCONF_dns_hosts:' "${dir}/docker-compose.yml" || return 1
+  fi
 
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'pihole' || return 1
@@ -99,6 +115,8 @@ pihole_apply() {
   resolve_existing_or_generate_secret "PIHOLE_WEBPASSWORD" "${dir}/.env"
   export PIHOLE_UPSTREAM_DNS_1="${PIHOLE_UPSTREAM_DNS_1:-1.1.1.1}"
   export PIHOLE_UPSTREAM_DNS_2="${PIHOLE_UPSTREAM_DNS_2:-9.9.9.9}"
+  export PIHOLE_APEX_SPLIT_HOST=""
+  PIHOLE_APEX_SPLIT_HOST="$(_pihole_apex_split_dns_host 2>/dev/null || true)"
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     local in_val=""
@@ -123,12 +141,14 @@ pihole_apply() {
     TAILSCALE_IP VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
     PIHOLE_IMAGE PIHOLE_MEM_LIMIT PIHOLE_MEMSWAP_LIMIT \
     PIHOLE_DOMAIN TRAEFIK_CERT_RESOLVER PIHOLE_TRAEFIK_ENTRYPOINT \
-    PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 || return 1
+    PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 \
+    PIHOLE_APEX_SPLIT_HOST || return 1
 
   set_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
   set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
   set_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
   set_env_var "PIHOLE_WEBPASSWORD" "$PIHOLE_WEBPASSWORD" "${dir}/.env" || return 1
+  set_env_var "PIHOLE_APEX_SPLIT_HOST" "$PIHOLE_APEX_SPLIT_HOST" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:
@@ -144,6 +164,11 @@ services:
       FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
       FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
       FTLCONF_dns_listeningMode: ALL
+EOF
+  if [[ -n "$PIHOLE_APEX_SPLIT_HOST" ]]; then
+    printf '      FTLCONF_dns_hosts: "${TAILSCALE_IP} ${PIHOLE_APEX_SPLIT_HOST}"\n' >> "${dir}/docker-compose.yml"
+  fi
+  cat >> "${dir}/docker-compose.yml" <<'EOF'
     volumes:
       - ./etc-pihole:/etc/pihole
       - ./etc-dnsmasq.d:/etc/dnsmasq.d
@@ -155,10 +180,13 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.regex=^(https?://[^/]+)/?$"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.replacement=$${1}/admin/"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.permanent=false"
       - "traefik.http.routers.pihole.rule=Host(`${PIHOLE_DOMAIN}`)"
       - "traefik.http.routers.pihole.entrypoints=${PIHOLE_TRAEFIK_ENTRYPOINT}"
       - "traefik.http.routers.pihole.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
-      - "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file"
+      - "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file,pihole-root-redirect@docker"
       - "traefik.http.services.pihole.loadbalancer.server.port=80"
 
 networks:
@@ -177,9 +205,9 @@ EOF
     cleanup_stale_temp_files "$dir" || true
   fi
   if [[ "$PIHOLE_TRAEFIK_ENTRYPOINT" == "pihole" ]]; then
-    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}:8443/admin"
+    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}:8443/ (redirects to /admin/)"
   else
-    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}/admin"
+    log_info "Pi-hole Web UI (Tailscale-only): https://${PIHOLE_DOMAIN}/ (redirects to /admin/)"
   fi
   return 0
 }

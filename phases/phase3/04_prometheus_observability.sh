@@ -9,12 +9,53 @@ prometheus_dir() {
   printf '%s/infra/prometheus\n' "${SRV_ROOT:-/srv}"
 }
 
+_prometheus_traefik_enabled() {
+  case "${PROMETHEUS_EXPOSE_TRAEFIK:-true}" in
+    true|TRUE|yes|YES|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_prometheus_expected_domain() {
+  resolve_service_domain "${PROMETHEUS_DOMAIN:-}" "prometheus"
+}
+
+_prometheus_expected_cert_resolver() {
+  local dom="$1"
+  resolve_traefik_cert_resolver "$dom"
+}
+
+_prometheus_expected_entrypoint() {
+  local dom="$1"
+  local dmode="${TRAEFIK_DOMAIN_MODE:-}"
+  if [[ "${dmode,,}" == "tailscale" ]] || is_tailscale_dns_domain "$dom"; then
+    printf 'prometheus\n'
+  else
+    printf 'websecure\n'
+  fi
+}
+
 prometheus_check() {
   local dir
   dir="$(prometheus_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   [[ -f "${dir}/prometheus.yml" ]] || return 1
   [[ -f "${dir}/.env" ]] || return 1
+
+  if _prometheus_traefik_enabled; then
+    grep -Fq 'traefik.http.routers.prometheus.rule' "${dir}/docker-compose.yml" || return 1
+    local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
+    exp_dom="$(_prometheus_expected_domain)"
+    exp_res="$(_prometheus_expected_cert_resolver "$exp_dom")"
+    exp_ep="$(_prometheus_expected_entrypoint "$exp_dom")"
+    cur_dom="$(load_env_var "PROMETHEUS_DOMAIN" "${dir}/.env" 2>/dev/null || true)"
+    cur_res="$(load_env_var "TRAEFIK_CERT_RESOLVER" "${dir}/.env" 2>/dev/null || printf 'letsencrypt')"
+    cur_ep="$(load_env_var "PROMETHEUS_TRAEFIK_ENTRYPOINT" "${dir}/.env" 2>/dev/null || printf 'websecure')"
+    [[ "$cur_dom" == "$exp_dom" && "$cur_res" == "$exp_res" && "$cur_ep" == "$exp_ep" ]] || return 1
+  else
+    ! grep -Fq 'traefik.enable=true' "${dir}/docker-compose.yml" || return 1
+  fi
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'prometheus' || return 1
   fi
@@ -162,13 +203,32 @@ prometheus_apply() {
 
   _configure_remote_write_interactive
 
+  export PROMETHEUS_EXPOSE_TRAEFIK="${PROMETHEUS_EXPOSE_TRAEFIK:-true}"
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+    if prompt_yes_no \
+      "Expose Prometheus UI via Traefik (Tailscale-only) (currently: ${PROMETHEUS_EXPOSE_TRAEFIK})?" \
+      "Skip to keep Prometheus UI unexposed via Traefik (internal-net only)."; then
+      export PROMETHEUS_EXPOSE_TRAEFIK="true"
+    else
+      export PROMETHEUS_EXPOSE_TRAEFIK="false"
+    fi
+    [[ -f "${ENV_FILE:-}" ]] && set_env_var "PROMETHEUS_EXPOSE_TRAEFIK" "$PROMETHEUS_EXPOSE_TRAEFIK" "$ENV_FILE" || true
+  fi
+
   local dir
   dir="$(prometheus_dir)"
   mkdir -p "${dir}/data" || return 1
   chown 65534:65534 "${dir}/data" 2>/dev/null || true
 
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
+  export TRAEFIK_NET_NAME="${TRAEFIK_NET_NAME:-traefik-net}"
   export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
+  export PROMETHEUS_DOMAIN
+  PROMETHEUS_DOMAIN="$(_prometheus_expected_domain)"
+  export TRAEFIK_CERT_RESOLVER
+  TRAEFIK_CERT_RESOLVER="$(_prometheus_expected_cert_resolver "$PROMETHEUS_DOMAIN")"
+  export PROMETHEUS_TRAEFIK_ENTRYPOINT
+  PROMETHEUS_TRAEFIK_ENTRYPOINT="$(_prometheus_expected_entrypoint "$PROMETHEUS_DOMAIN")"
 
   export PROMETHEUS_IMAGE="${PROMETHEUS_IMAGE:-prom/prometheus:v2.55.1}"
   export PROMETHEUS_MEM_LIMIT="${PROMETHEUS_MEM_LIMIT:-384m}"
@@ -309,9 +369,17 @@ EOF
   if [[ "$bind_ts" == "true" ]]; then
     env_keys+=(TAILSCALE_IP)
   fi
+  if _prometheus_traefik_enabled; then
+    env_keys+=(TRAEFIK_NET_NAME PROMETHEUS_DOMAIN TRAEFIK_CERT_RESOLVER PROMETHEUS_TRAEFIK_ENTRYPOINT)
+  fi
   render_env_file "${dir}/.env" "${env_keys[@]}" || return 1
   set_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
   set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+  if _prometheus_traefik_enabled; then
+    set_env_var "PROMETHEUS_DOMAIN" "$PROMETHEUS_DOMAIN" "${dir}/.env" || return 1
+    set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+    set_env_var "PROMETHEUS_TRAEFIK_ENTRYPOINT" "$PROMETHEUS_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+  fi
   if [[ "$bind_ts" != "true" && "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     remove_env_var "TAILSCALE_IP" "${dir}/.env" || true
   fi
@@ -350,8 +418,27 @@ EOF
   cat >> "$compose_file" <<'EOF'
     networks:
       - internal-net
+EOF
+  if _prometheus_traefik_enabled; then
+    printf '      - traefik-net\n' >> "$compose_file"
+  fi
+  cat >> "$compose_file" <<'EOF'
     mem_limit: ${PROMETHEUS_MEM_LIMIT}
     memswap_limit: ${PROMETHEUS_MEMSWAP_LIMIT}
+EOF
+  if _prometheus_traefik_enabled; then
+    cat >> "$compose_file" <<'EOF'
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NET_NAME}"
+      - "traefik.http.routers.prometheus.rule=Host(`${PROMETHEUS_DOMAIN}`)"
+      - "traefik.http.routers.prometheus.entrypoints=${PROMETHEUS_TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.prometheus.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      - "traefik.http.routers.prometheus.middlewares=tailscale-only@file,sec-headers@file"
+      - "traefik.http.services.prometheus.loadbalancer.server.port=9090"
+EOF
+  fi
+  cat >> "$compose_file" <<'EOF'
 
   node_exporter:
     image: ${NODE_EXPORTER_IMAGE}
@@ -421,6 +508,13 @@ networks:
     external: true
     name: ${INTERNAL_NET_NAME}
 EOF
+  if _prometheus_traefik_enabled; then
+    cat >> "$compose_file" <<'EOF'
+  traefik-net:
+    external: true
+    name: ${TRAEFIK_NET_NAME}
+EOF
+  fi
   chmod 644 "$compose_file"
 
   # Idempotently provision/reconcile pg_monitor role & password if postgres container is already running
@@ -446,6 +540,13 @@ EOSQL
   fi
 
   compose_up_stack "$dir" "Prometheus Observability" || return 1
+  if _prometheus_traefik_enabled; then
+    if [[ "$PROMETHEUS_TRAEFIK_ENTRYPOINT" == "prometheus" ]]; then
+      log_info "Prometheus UI (Tailscale-only): https://${PROMETHEUS_DOMAIN}:8445/"
+    else
+      log_info "Prometheus UI (Tailscale-only): https://${PROMETHEUS_DOMAIN}/"
+    fi
+  fi
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     prune_old_archives "prometheus" || true
     cleanup_stale_temp_files "$dir" || true
