@@ -4,40 +4,24 @@ An idempotent, check-first, interactive Bash installer for **Debian 13 (`trixie`
 
 ## 1. How to Use (Quick Start on a Fresh VPS)
 
-Choose the method that best fits your setup (in order of recommendation):
-
-### Method 1 (Recommended — No Token Needed): SSH Agent Forwarding
-If your local machine already has SSH key access to GitHub, forward your SSH agent when connecting to the VPS so `git clone` works with no token:
+### Method 1 (Recommended): `curl` One-Liner (No `git`, SSH Key, or Token Needed)
+Run this directly on your VPS to download the repository and launch `install.sh` interactively:
 
 ```bash
-ssh -A root@<vps-ip>
-git clone git@github.com:luc457x/VPS-Onboard.git /tmp/vps-onboard && sudo /tmp/vps-onboard/install.sh
-```
-
-### Method 2 (`curl` One-Liner with a Read-Only GitHub Token)
-If `git` isn't installed on the VPS (or you don't want to use SSH agent forwarding), create a **Fine-Grained Personal Access Token** on GitHub (**Settings → Developer settings → Personal access tokens → Fine-grained tokens**):
-- **Repository access:** Only select repositories → **`VPS-Onboard`**
-- **Repository permissions:** **Contents → Read-only** (leave all other permissions as *No access*)
-
-Then run this on your VPS — it pauses at `GitHub Token: `, hides what you paste, wipes the token from memory, and launches `install.sh` interactively:
-
-```bash
-read -rsp "GitHub Token: " GH_TOKEN && echo && \
 rm -rf /tmp/vps-onboard && mkdir -p /tmp/vps-onboard && \
-curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-  https://api.github.com/repos/luc457x/VPS-Onboard/tarball/master \
+curl -fsSL https://github.com/luc457x/VPS-Onboard/archive/refs/heads/master.tar.gz \
   | tar -xz --strip-components=1 -C /tmp/vps-onboard && \
-unset GH_TOKEN && \
 sudo /tmp/vps-onboard/install.sh
 ```
 
 *(Optional cleanup after installation: `rm -rf /tmp/vps-onboard`.)*
 
-### Method 3 (Optional Short `curl` URL via Public Loader)
-If you prefer a short `curl -fsSL https://<your-short-url> | bash` command, host a small public loader script (containing no secrets) in a public Gist or repository that:
-1. Prompts for `GH_TOKEN` from `/dev/tty`,
-2. Downloads the private `VPS-Onboard` tarball into `/tmp/vps-onboard`,
-3. Runs `sudo /tmp/vps-onboard/install.sh </dev/tty` and removes `/tmp/vps-onboard` on exit.
+### Method 2: `git clone` (HTTPS)
+If `git` is already installed on the VPS:
+
+```bash
+git clone https://github.com/luc457x/VPS-Onboard.git /tmp/vps-onboard && sudo /tmp/vps-onboard/install.sh
+```
 
 ---
 
