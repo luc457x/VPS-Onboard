@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 4 Block 1: Windmill Workflow Automation (/srv/windmill)
-# - Deploys windmill_server, 1 windmill_worker (NUM_WORKERS=1), and optional windmill_lsp
+# - Deploys windmill_server, 2 windmill_workers (NUM_WORKERS=2), and optional windmill_lsp (disabled by default)
 # - Routes administrative UI via Traefik protected by tailscale-only@file & sec-headers@file
 # - Optional isolated webhook route (/api/w/*/jobs/run/*) when WINDMILL_PUBLIC_WEBHOOKS=true
 
@@ -170,7 +170,7 @@ windmill_apply() {
   WINDMILL_DOMAIN="$(_windmill_expected_domain)"
   export TRAEFIK_CERT_RESOLVER
   TRAEFIK_CERT_RESOLVER="$(_windmill_expected_cert_resolver "$WINDMILL_DOMAIN")"
-  export WINDMILL_WORKERS="${WINDMILL_WORKERS:-1}"
+  export WINDMILL_WORKERS="${WINDMILL_WORKERS:-2}"
   export WINDMILL_DB_NAME="${WINDMILL_DB_NAME:-windmill}"
   export WINDMILL_DB_USER="${WINDMILL_DB_USER:-windmill}"
   resolve_existing_or_generate_secret "WINDMILL_DB_PASSWORD" "${SRV_ROOT:-/srv}/data/postgres/.env" "${dir}/.env"
@@ -184,7 +184,7 @@ windmill_apply() {
         [[ -f "${ENV_FILE:-}" ]] && set_env_var "WINDMILL_WORKERS" "$WINDMILL_WORKERS" "$ENV_FILE" || true
       fi
     fi
-    if prompt_yes_no "Enable Windmill LSP container (currently: ${WINDMILL_ENABLE_LSP:-true})?" "Disabling removes the windmill_lsp container cleanly."; then
+    if prompt_yes_no "Enable Windmill LSP container (currently: ${WINDMILL_ENABLE_LSP:-false})?" "Disabling removes the windmill_lsp container cleanly."; then
       export WINDMILL_ENABLE_LSP="true"
     else
       export WINDMILL_ENABLE_LSP="false"
@@ -209,7 +209,7 @@ windmill_apply() {
   export WINDMILL_SERVER_MEMSWAP_LIMIT
   WINDMILL_SERVER_MEMSWAP_LIMIT="$(calc_memswap_limit "$WINDMILL_SERVER_MEM_LIMIT" "$WINDMILL_SERVER_SWAP_ADD")" || return 1
 
-  export WINDMILL_WORKER_MEM_LIMIT="${WINDMILL_WORKER_MEM_LIMIT:-1024m}"
+  export WINDMILL_WORKER_MEM_LIMIT="${WINDMILL_WORKER_MEM_LIMIT:-2048m}"
   export WINDMILL_WORKER_SWAP_ADD="${WINDMILL_WORKER_SWAP_ADD:-1024m}"
   export WINDMILL_WORKER_MEMSWAP_LIMIT
   WINDMILL_WORKER_MEMSWAP_LIMIT="$(calc_memswap_limit "$WINDMILL_WORKER_MEM_LIMIT" "$WINDMILL_WORKER_SWAP_ADD")" || return 1
@@ -301,7 +301,7 @@ EOF
     memswap_limit: ${WINDMILL_WORKER_MEMSWAP_LIMIT}
 EOF
 
-  if [[ "${WINDMILL_ENABLE_LSP:-true}" != "false" ]]; then
+  if [[ "${WINDMILL_ENABLE_LSP:-false}" == "true" ]]; then
     cat >> "$compose_file" <<'EOF'
 
   windmill_lsp:
@@ -352,7 +352,7 @@ run_block_windmill() {
     "Windmill stack ($(windmill_dir))" \
     windmill_check \
     windmill_status \
-    "Deploy Windmill (server + 1 worker + LSP) with Traefik tailscale-only ingress?" \
+    "Deploy Windmill (server + 2 workers) with Traefik tailscale-only ingress?" \
     "Skip if Windmill is not needed." \
     windmill_apply
 }

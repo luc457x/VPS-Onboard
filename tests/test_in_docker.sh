@@ -1446,6 +1446,10 @@ wm_svcs = compiled[f"{srv}/windmill"]["services"]
 assert wm_svcs["windmill_server"]["environment"]["BASE_URL"].startswith("https://")
 assert "/api/version" in " ".join(wm_svcs["windmill_server"]["healthcheck"]["test"])
 assert wm_svcs["windmill_worker"]["depends_on"]["windmill_server"]["condition"] == "service_healthy"
+assert str(wm_svcs["windmill_worker"]["environment"]["NUM_WORKERS"]) == "2"
+assert to_mib(wm_svcs["windmill_worker"]["mem_limit"]) == 2048
+assert to_mib(wm_svcs["windmill_worker"]["memswap_limit"]) == 3072
+assert "windmill_lsp" not in wm_svcs, "windmill_lsp must be disabled by default (WINDMILL_ENABLE_LSP=false)"
 assert not os.path.exists(f"{srv}/data/postgres/initdb/02-jev-hybrid-schema.sh"), "02-jev-hybrid-schema.sh must not exist"
 assert "JEV_MODEL_ID" not in compiled[f"{srv}/data/postgres"]["services"]["postgres"]["environment"]
 PY

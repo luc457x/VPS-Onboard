@@ -39,7 +39,7 @@ Extend `/home/luc45/vps/` modularly without altering or refactoring existing Pha
 │   │   ├── 03_pihole.sh                    # /srv/infra/pihole + strict ${TAILSCALE_IP}:53 binding guard
 │   │   └── 04_prometheus_observability.sh  # /srv/infra/prometheus + exporters + Tailscale remote_write (60s scrape, 3d/2GB local)
 │   ├── phase4/                             # Application & AI Stack
-│   │   ├── 01_windmill.sh                  # /srv/windmill (1 worker, dual-route UI vs optional webhook, live DB role reconcile)
+│   │   ├── 01_windmill.sh                  # /srv/windmill (2 workers, optional LSP off by default, dual-route UI vs optional webhook, live DB role reconcile)
 │   │   └── 02_openbot.sh                   # /srv/openbot (single container, 4 GB RAM + 2 GB swap, import & optional GDrive bind)
 │   ├── phase5/                             # Automated Encrypted Cloudflare R2 Backups
 │   │   ├── 01_restic_setup.sh              # Install restic, interactive R2 auth, init repo, deploy GFS backup/restore scripts
@@ -248,12 +248,12 @@ ENABLE_WINDMILL=ask                     # yes | no | ask
 WINDMILL_IMAGE=ghcr.io/windmill-labs/windmill:1.907.0
 WINDMILL_LSP_IMAGE=ghcr.io/windmill-labs/windmill-lsp@sha256:4e76621383915a938b8d45a9fab4bf4b8769068a73c079fccbbbc23be8da092e
 WINDMILL_DOMAIN=windmill.example.com
-WINDMILL_WORKERS=1
+WINDMILL_WORKERS=2
 WINDMILL_SERVER_MEM_LIMIT=512m
 WINDMILL_SERVER_SWAP_ADD=512m
-WINDMILL_WORKER_MEM_LIMIT=1024m
+WINDMILL_WORKER_MEM_LIMIT=2048m
 WINDMILL_WORKER_SWAP_ADD=1024m
-WINDMILL_ENABLE_LSP=true
+WINDMILL_ENABLE_LSP=false
 WINDMILL_LSP_MEM_LIMIT=384m
 WINDMILL_LSP_SWAP_ADD=256m
 WINDMILL_PUBLIC_WEBHOOKS=false          # true = expose /api/w/*/jobs/run/* publicly without tailscale-only
@@ -516,7 +516,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **1\. `01_windmill.sh` (`/srv/windmill`)**
 
-* Architecture: Deploys Windmill Server, 1 Windmill Worker (`NUM_WORKERS=1`), and optional language server `windmill_lsp`.  
+* Architecture: Deploys Windmill Server, 2 Windmill Workers (`NUM_WORKERS=2`, `2048m` RAM + `1024m` swap), and optional language server `windmill_lsp` (`WINDMILL_ENABLE_LSP=false` by default).  
 * Internal Database Routing & Live Reconcile: Connects directly via internal Docker network (`postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable`) and reconciles `WINDMILL_DB_USER`, `windmill_user`, `windmill_admin` (`BYPASSRLS`), database ownership, and extensions on the running `postgres` container before `compose up`.  
 * Ingress Control: Traefik routes administrative UI to `${WINDMILL_DOMAIN}` governed by `tailscale-only@file`. If `WINDMILL_PUBLIC_WEBHOOKS=true`, generates isolated route for `/api/w/*/jobs/run/*` bypassing IP restriction for webhook consumers while leaving UI secured.
 

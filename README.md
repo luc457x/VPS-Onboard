@@ -59,7 +59,7 @@ git clone https://github.com/luc457x/VPS-Onboard.git /tmp/vps-onboard && sudo /t
 │   │   └── 04_prometheus_observability.sh  # Lean Prometheus (3d/2GB, 60s) + exporters + Tailscale remote_write
 │   ├── phase4/                             # Phase 4: Application & AI Stack
 │   │   ├── run.sh
-│   │   ├── 01_windmill.sh                  # Windmill server + 1 worker + LSP (tailscale-only UI)
+│   │   ├── 01_windmill.sh                  # Windmill server + 2 workers, optional LSP (tailscale-only UI)
 │   │   └── 02_openbot.sh                   # OpenBot container (4 GB max RAM + 2 GB max swap)
 │   ├── phase5/                             # Phase 5: Automated Encrypted Cloudflare R2 Backups
 │   │   ├── run.sh
