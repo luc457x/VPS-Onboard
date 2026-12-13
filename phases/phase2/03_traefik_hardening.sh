@@ -59,6 +59,17 @@ traefik_hardening_check() {
     fi
     if _traefik_is_managed_compose "$compose_file"; then
       grep -Fq 'container_name: traefik-socket-proxy' "$compose_file" || return 1
+      local expected_uid="" expected_gid=""
+      expected_uid="$(declare -F _traefik_uid >/dev/null 2>&1 && _traefik_uid || printf '%s' "${TRAEFIK_UID:-65532}")"
+      expected_gid="$(declare -F _traefik_gid >/dev/null 2>&1 && _traefik_gid || printf '%s' "${TRAEFIK_GID:-65532}")"
+      grep -Fq "user: \"${expected_uid}:${expected_gid}\"" "$compose_file" || return 1
+      grep -Fq 'cap_drop:' "$compose_file" || return 1
+      grep -Fq 'net.ipv4.ip_unprivileged_port_start=80' "$compose_file" || return 1
+      if [[ -f "${TRAEFIK_DIR}/acme/acme.json" ]]; then
+        local acme_uid=""
+        acme_uid="$(stat -c '%u' "${TRAEFIK_DIR}/acme/acme.json" 2>/dev/null || true)"
+        [[ "$acme_uid" == "$expected_uid" ]] || return 1
+      fi
       if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1; then
         if traefik_postgres_tcp_enabled; then
           grep -Fq ':5432:5432' "$compose_file" || return 1
@@ -91,6 +102,9 @@ traefik_hardening_check() {
       ! grep -Eq '^[[:space:]]*openbot:' "$static_cfg" || return 1
       if _traefik_is_managed_compose "$compose_file"; then
         grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file" || return 1
+      fi
+      if declare -F traefik_tailscaled_cert_uid_check >/dev/null 2>&1; then
+        traefik_tailscaled_cert_uid_check || return 1
       fi
     fi
 
@@ -306,11 +320,27 @@ EOF
       fi
     fi
 
+    if declare -F traefik_ensure_acme_permissions >/dev/null 2>&1; then
+      traefik_ensure_acme_permissions || return 1
+    fi
+    if declare -F traefik_configure_tailscale_cert_uid >/dev/null 2>&1; then
+      traefik_configure_tailscale_cert_uid || return 1
+    fi
+
     if _traefik_is_managed_compose "$compose_file"; then
       local needs_compose_rewrite=0
+      local expected_uid="" expected_gid=""
+      expected_uid="$(declare -F _traefik_uid >/dev/null 2>&1 && _traefik_uid || printf '%s' "${TRAEFIK_UID:-65532}")"
+      expected_gid="$(declare -F _traefik_gid >/dev/null 2>&1 && _traefik_gid || printf '%s' "${TRAEFIK_GID:-65532}")"
       if grep -Fq -- '--certificatesresolvers.letsencrypt.acme.email=' "$compose_file"; then
         needs_compose_rewrite=1
       elif ! grep -Fq 'container_name: traefik-socket-proxy' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif ! grep -Fq "user: \"${expected_uid}:${expected_gid}\"" "$compose_file"; then
+        needs_compose_rewrite=1
+      elif ! grep -Fq 'cap_drop:' "$compose_file"; then
+        needs_compose_rewrite=1
+      elif ! grep -Fq 'net.ipv4.ip_unprivileged_port_start=80' "$compose_file"; then
         needs_compose_rewrite=1
       elif traefik_is_tailscale_mode && ! grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
         needs_compose_rewrite=1

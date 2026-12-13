@@ -32,6 +32,92 @@ _traefik_persist_master_var() {
   fi
 }
 
+_traefik_uid() {
+  local uid="${TRAEFIK_UID:-65532}"
+  [[ "$uid" =~ ^[0-9]+$ ]] || uid="65532"
+  printf '%s\n' "$uid"
+}
+
+_traefik_gid() {
+  local gid="${TRAEFIK_GID:-65532}"
+  [[ "$gid" =~ ^[0-9]+$ ]] || gid="65532"
+  printf '%s\n' "$gid"
+}
+
+traefik_ensure_acme_permissions() {
+  local acme_dir="${TRAEFIK_DIR}/acme"
+  local acme_file="${acme_dir}/acme.json"
+  local uid="" gid=""
+  uid="$(_traefik_uid)"
+  gid="$(_traefik_gid)"
+
+  mkdir -p "$acme_dir" || return 1
+  if [[ ! -f "$acme_file" ]]; then
+    (
+      umask 077
+      : > "$acme_file"
+    ) || return 1
+  fi
+  chmod 600 "$acme_file" || return 1
+  chown "${uid}:${gid}" "$acme_dir" "$acme_file" || return 1
+}
+
+traefik_tailscaled_cert_dropin_path() {
+  printf '%s/tailscaled.service.d/10-vps-onboard-cert-uid.conf\n' "${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+}
+
+traefik_tailscaled_cert_uid_check() {
+  traefik_is_tailscale_mode || return 0
+  local uid="" dropin_file=""
+  uid="$(_traefik_uid)"
+  dropin_file="$(traefik_tailscaled_cert_dropin_path)"
+  [[ -f "$dropin_file" ]] || return 1
+  grep -Fqx "Environment=\"TS_PERMIT_CERT_UID=${uid}\"" "$dropin_file"
+}
+
+traefik_configure_tailscale_cert_uid() {
+  local uid="" dropin_file=""
+  uid="$(_traefik_uid)"
+  dropin_file="$(traefik_tailscaled_cert_dropin_path)"
+
+  if traefik_is_tailscale_mode; then
+    if [[ -f /etc/default/tailscaled ]]; then
+      local existing_default=""
+      existing_default="$(grep -E '^[[:space:]]*TS_PERMIT_CERT_UID=' /etc/default/tailscaled | tail -n 1 || true)"
+      if [[ -n "$existing_default" && "$existing_default" != "TS_PERMIT_CERT_UID=${uid}" ]]; then
+        log_warn "/etc/default/tailscaled sets ${existing_default}; systemd EnvironmentFile overrides drop-in Environment= (ensure UID ${uid} is permitted)."
+      fi
+    fi
+
+    if [[ -f "$dropin_file" ]] && grep -Fqx "Environment=\"TS_PERMIT_CERT_UID=${uid}\"" "$dropin_file"; then
+      return 0
+    fi
+
+    mkdir -p "$(dirname "$dropin_file")" || return 1
+    cat > "$dropin_file" <<EOF
+# Managed by VPS-Onboard — permit non-root Traefik UID to fetch Tailscale TLS certs only
+[Service]
+Environment="TS_PERMIT_CERT_UID=${uid}"
+EOF
+    chmod 644 "$dropin_file" || return 1
+    log_ok "Configured Tailscale TS_PERMIT_CERT_UID=${uid} in ${dropin_file}."
+
+    if has_systemd; then
+      systemctl daemon-reload 2>/dev/null || true
+      if systemctl is-active --quiet tailscaled 2>/dev/null; then
+        systemctl restart tailscaled || log_warn "Could not restart tailscaled after setting TS_PERMIT_CERT_UID."
+      fi
+    fi
+  elif [[ -f "$dropin_file" ]] && grep -Fq '# Managed by VPS-Onboard' "$dropin_file"; then
+    archive_config_file "$dropin_file" "traefik" || true
+    safe_remove_file "$dropin_file" "Traefik Tailscale mode disabled" || true
+    if has_systemd; then
+      systemctl daemon-reload 2>/dev/null || true
+    fi
+  fi
+  return 0
+}
+
 traefik_effective_acme_mode() {
   local mode="${TRAEFIK_ACME_MODE:-}"
   mode="${mode,,}"
@@ -597,6 +683,9 @@ traefik_write_compose_file() {
   local socket_proxy_memswap=""
   socket_proxy_memswap="$(calc_memswap_limit "$socket_proxy_mem" "$socket_proxy_swap" 2>/dev/null || printf '128m')"
   local traefik_tz="${VPS_TIMEZONE:-UTC}"
+  local traefik_uid="" traefik_gid=""
+  traefik_uid="$(_traefik_uid)"
+  traefik_gid="$(_traefik_gid)"
 
   local ts_mode=0
   local ts_bind_ref=""
@@ -675,9 +764,14 @@ services:
     image: ${traefik_image}
     container_name: traefik
     restart: unless-stopped
+    user: "${traefik_uid}:${traefik_gid}"
     depends_on:
       traefik-socket-proxy:
         condition: service_healthy
+    cap_drop:
+      - ALL
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
     security_opt:
       - no-new-privileges:true
     env_file:
@@ -851,16 +945,13 @@ traefik_apply() {
 
   traefik_configure_domain_and_tls || return 1
 
-  mkdir -p "${TRAEFIK_DIR}/conf" "${TRAEFIK_DIR}/dynamic" "${TRAEFIK_DIR}/acme" || return 1
-
-  if [[ ! -f "${TRAEFIK_DIR}/acme/acme.json" ]]; then
-    : > "${TRAEFIK_DIR}/acme/acme.json" || return 1
-    chmod 600 "${TRAEFIK_DIR}/acme/acme.json" || return 1
-  fi
+  mkdir -p "${TRAEFIK_DIR}/conf" "${TRAEFIK_DIR}/dynamic" || return 1
+  traefik_ensure_acme_permissions || return 1
 
   ensure_traefik_env_file "$TRAEFIK_ENV_FILE" || return 1
   traefik_write_static_config "${TRAEFIK_DIR}/conf/traefik.yml" || return 1
   traefik_write_compose_file "${TRAEFIK_DIR}/docker-compose.yml" || return 1
+  traefik_configure_tailscale_cert_uid || return 1
 
   log_info "Traefik v3 base scaffold created in ${TRAEFIK_DIR}."
 
