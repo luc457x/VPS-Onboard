@@ -107,7 +107,9 @@ echo "=== Suite C1: Phase 1 Block 7 (Admin User, SSH Keys & Hardening) ==="
 cleanup_ssh_state() {
   userdel -r deploy >/dev/null 2>&1 || true
   rm -f /etc/sudoers.d/90-vps-onboard-deploy \
+        /etc/ssh/sshd_config.d/01-vps-onboard-root.conf \
         /etc/ssh/sshd_config.d/99-vps-onboard-root.conf \
+        /etc/ssh/sshd_config.d/50-cloud-init.conf \
         /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf \
         /root/.ssh/authorized_keys
   service ssh restart >/dev/null 2>&1 || true
@@ -127,7 +129,7 @@ OUT_C1_GUARD="/tmp/out_c1_guard.log"
 printf 'n\nn\n' | /work/vps/install.sh --only ssh --force-interactive >"$OUT_C1_GUARD" 2>&1
 assert_grep "Anti-lockout guard refuses disabling PasswordAuthentication" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_GUARD"
 assert_ok "Anti-lockout guard did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
-assert_ok "Root lock skipped without non-root user (no 99 conf)" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "Root lock skipped without non-root user (no 01 conf)" test ! -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 assert_ok "Admin user not created when declined" bash -c '! id -u deploy >/dev/null 2>&1'
 
 # 2) Create admin user (default name, password-required sudo, no docker group) + invalid GitHub username
@@ -141,7 +143,7 @@ assert_not_grep "Sudoers drop-in does NOT grant NOPASSWD by default" 'NOPASSWD' 
 assert_ok "Admin user deploy has usable sudo password set" bash -c 'test "$(passwd -S deploy | awk "{print \$2}")" = "P"'
 assert_grep "Invalid GitHub username rejected" '\[ERR\] Invalid GitHub username' "$OUT_C1_BAD"
 assert_grep "Anti-lockout guard still blocks hardening after failed import" '\[WARN\] Refusing to disable PasswordAuthentication' "$OUT_C1_BAD"
-assert_ok "Root lock skipped while admin user has no keys" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "Root lock skipped while admin user has no keys" test ! -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 
 # 3) Admin user exists -> misspelled GitHub user -> interactive retry -> octocat import + hardening + root lock
 OUT_C1="/tmp/out_c1.log"
@@ -159,7 +161,7 @@ assert_ok "Keys were NOT written to /root/.ssh/authorized_keys" test ! -f /root/
 assert_ok "sshd -t passes" sshd -t
 assert_ok "sshd -T reports passwordauthentication no" bash -c "sshd -T | grep -qx 'passwordauthentication no'"
 assert_ok "sshd -T reports pubkeyauthentication yes" bash -c "sshd -T | grep -qx 'pubkeyauthentication yes'"
-assert_ok "99-vps-onboard-root.conf created after keys verified" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "01-vps-onboard-root.conf created after keys verified" test -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
 
 # 4) Idempotent re-run
@@ -195,7 +197,25 @@ GITHUB_KEYS_BASE_URL=file:///tmp/mock_github \
   bash -c 'printf "n\ny\noctocat\n\ny\n" | /work/vps/install.sh --only ssh --force-interactive' >"$OUT_C1_ROOT" 2>&1
 assert_ok "Root fallback imports 2 keys into /root/.ssh/authorized_keys" test "$(wc -l < /root/.ssh/authorized_keys)" -eq 2
 assert_ok "Root fallback still sets passwordauthentication no" bash -c "sshd -T | grep -qx 'passwordauthentication no'"
-assert_ok "Root fallback never writes PermitRootLogin no conf" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "Root fallback never writes PermitRootLogin no conf" test ! -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
+
+# 8) Cloud-init drop-in precedence (50-cloud-init.conf) & legacy 99- migration
+cleanup_ssh_state
+DEPLOY_PW_C1_HASH="$(openssl passwd -6 'StrongSudoPass123!')"
+printf 'PermitRootLogin yes\n' > /etc/ssh/sshd_config.d/50-cloud-init.conf
+printf 'PermitRootLogin no\n' > /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+mkdir -p /home/deploy/.ssh
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy ADMIN_PASSWORD_HASH="$DEPLOY_PW_C1_HASH" LOCK_ROOT_SSH=no GITHUB_USER="" \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >/dev/null 2>&1
+cat /tmp/test_id_ed25519_1.pub > /home/deploy/.ssh/authorized_keys
+chmod 600 /home/deploy/.ssh/authorized_keys
+chown -R deploy:deploy /home/deploy/.ssh
+ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
+  /work/vps/install.sh --phase 1 --only admin-user --non-interactive >/dev/null 2>&1
+assert_ok "01-vps-onboard-root.conf overrides 50-cloud-init.conf" test -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
+assert_ok "Legacy 99-vps-onboard-root.conf migrated and removed" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "sshd -T enforces permitrootlogin no over 50-cloud-init.conf" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
+cleanup_ssh_state
 
 # ---------------------------------------------------------------------------
 # Suite C2: Phase 1 Block 8 (Tailscale + DNS + UFW) with mocked binaries
@@ -245,6 +265,8 @@ case "${1:-}" in
 esac
 EOF
 
+rm -f /tmp/ufw_rules
+: > /tmp/ufw_rules
 cat > "${MOCK_NET}/ufw" <<'EOF'
 #!/usr/bin/env bash
 echo "ufw $*" >> /tmp/ufw_calls.log
@@ -252,8 +274,22 @@ case "${1:-}" in
   status)
     if [[ -f /tmp/ufw_active ]]; then
       echo "Status: active"
+      if [[ -f /tmp/ufw_rules ]]; then
+        while IFS= read -r spec; do
+          [[ -n "$spec" ]] && printf '%-27s ALLOW       Anywhere\n' "$spec"
+        done < /tmp/ufw_rules
+      fi
     else
       echo "Status: inactive"
+    fi
+    ;;
+  allow)
+    rule_spec="${2:-}"
+    if [[ "$rule_spec" == "in" && "${3:-}" == "on" ]]; then
+      rule_spec="Anywhere on ${4:-}"
+    fi
+    if [[ -n "$rule_spec" ]] && ! grep -Fxq "$rule_spec" /tmp/ufw_rules 2>/dev/null; then
+      printf '%s\n' "$rule_spec" >> /tmp/ufw_rules
     fi
     ;;
   --force)
@@ -282,6 +318,19 @@ PATH="${MOCK_NET}:${PATH}" /work/vps/install.sh --only network --non-interactive
 assert_grep "Network re-run logs [OK] Tailscale connection" '\[OK\] Tailscale connection' "$OUT_C2_RE"
 assert_grep "Network re-run logs [OK] Tailscale DNS" '\[OK\] Tailscale DNS' "$OUT_C2_RE"
 assert_grep "Network re-run logs [OK] UFW" '\[OK\] Firewall \(UFW allow-list\)' "$OUT_C2_RE"
+
+# UFW detects unallowed custom SSH_PORT and adds it on apply
+assert_ok "ufw_check detects missing custom SSH_PORT=2222 and ufw_apply allows it" bash -c '
+  export PATH="/tmp/mock_net_bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase1/08_network_firewall.sh
+  SSH_PORT=2222
+  ! ufw_check &&
+  ufw_apply >/dev/null &&
+  ufw_check
+'
+assert_grep "UFW allow custom SSH 2222/tcp called" '^ufw allow 2222/tcp ' "$UFW_LOG"
 
 # Tailscale signed APT repository installation (no curl | sh)
 assert_not_grep "08_network_firewall.sh does NOT pipe curl into sh" 'tailscale\.com/install\.sh|curl.*\|[[:space:]]*sh' /work/vps/phases/phase1/08_network_firewall.sh
@@ -921,12 +970,14 @@ EOF
 chmod +x /tmp/mock_ts_dns_bin/tailscale
 
 OUT_C6C="/tmp/out_c6c.log"
+rm -rf /tmp/test_c6c_systemd
 PATH="/tmp/mock_ts_dns_bin:${MOCK_DOCKER}:${PATH}" \
 SRV_ROOT=/tmp/test_ts_srv \
 ENV_FILE=/tmp/test_ts_srv/infra/.env \
 TRAEFIK_DIR=/tmp/srv/traefik_ts \
 TRAEFIK_ENV_FILE=/tmp/srv/traefik_ts/.env \
 TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+SYSTEMD_UNIT_DIR=/tmp/test_c6c_systemd \
   bash -c 'printf "y\n\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_C6C" 2>&1
 assert_ok "Tailscale MagicDNS interactive setup exits 0" test "$?" -eq 0
 assert_grep "Tailscale mode strips trailing dot for BASE_DOMAIN" '^BASE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_ts_srv/infra/.env
@@ -938,6 +989,13 @@ assert_grep "Tailscale traefik.yml defines traefik-ui :8444 entrypoint" 'address
 assert_grep "Tailscale traefik.yml defines prometheus :8445 entrypoint" 'address: ":8445"' /tmp/srv/traefik_ts/conf/traefik.yml
 assert_not_grep "Tailscale traefik.yml removes unused openbot entrypoint" '^[[:space:]]*openbot:' /tmp/srv/traefik_ts/conf/traefik.yml
 assert_grep "Tailscale traefik compose mounts /var/run/tailscale:ro" '/var/run/tailscale:/var/run/tailscale:ro' /tmp/srv/traefik_ts/docker-compose.yml
+assert_grep "Tailscale traefik compose runs as non-root UID:GID 65532:65532" 'user: "65532:65532"' /tmp/srv/traefik_ts/docker-compose.yml
+assert_grep "Tailscale traefik compose drops all capabilities" 'cap_drop:' /tmp/srv/traefik_ts/docker-compose.yml
+assert_grep "Tailscale traefik compose lowers ip_unprivileged_port_start=80" 'net\.ipv4\.ip_unprivileged_port_start=80' /tmp/srv/traefik_ts/docker-compose.yml
+assert_ok "Tailscale traefik acme.json is chmod 600 and owned by UID 65532" bash -c '
+  test "$(stat -c "%a %u %g" /tmp/srv/traefik_ts/acme/acme.json)" = "600 65532 65532"
+'
+assert_grep "Tailscale mode deploys TS_PERMIT_CERT_UID=65532 drop-in" 'Environment="TS_PERMIT_CERT_UID=65532"' /tmp/test_c6c_systemd/tailscaled.service.d/10-vps-onboard-cert-uid.conf
 assert_grep "Tailscale traefik compose binds \${TAILSCALE_IP}:8443:8443" '\$\{TAILSCALE_IP\}:8443:8443' /tmp/srv/traefik_ts/docker-compose.yml
 assert_grep "Tailscale traefik compose binds \${TAILSCALE_IP}:8445:8445" '\$\{TAILSCALE_IP\}:8445:8445' /tmp/srv/traefik_ts/docker-compose.yml
 
@@ -1123,6 +1181,40 @@ assert_ok "run_with_retry does not retry in --non-interactive mode" bash -c '
   test "$attempts" -eq 1
 '
 
+# Test Case 1.4: .env load ordering — .env overrides module defaults while caller env wins
+rm -f /tmp/test_order.env
+cat > /tmp/test_order.env <<'EOF'
+TRAEFIK_DIR=/tmp/env_override_traefik
+VPS_RECONFIG_KEEP_ARCHIVES=7
+VPS_KEEP_INLINE_BACKUPS=4
+EOF
+chmod 600 /tmp/test_order.env
+assert_ok "install.sh caller env wins over .env which wins over module defaults" bash -c '
+  env -u TRAEFIK_ENV_FILE TRAEFIK_DIR=/tmp/caller_wins_traefik ENV_FILE=/tmp/test_order.env \
+    /work/vps/install.sh --phase 2 --only traefik-hardening --dry-run 2>&1 \
+    | grep -Fq "/tmp/caller_wins_traefik"
+'
+assert_ok "install.sh --dry-run uses TRAEFIK_DIR from .env when unset in caller" bash -c '
+  env -u TRAEFIK_DIR -u TRAEFIK_ENV_FILE -u VPS_RECONFIG_KEEP_ARCHIVES -u VPS_KEEP_INLINE_BACKUPS \
+    ENV_FILE=/tmp/test_order.env /work/vps/install.sh --phase 2 --only traefik-hardening --dry-run 2>&1 \
+    | grep -Fq "/tmp/env_override_traefik"
+'
+assert_ok "cleanup.sh lazy retention defaults honor .env loaded after source" bash -c '
+  rm -rf /tmp/test_order_arch /tmp/test_order_inline
+  mkdir -p /tmp/test_order_arch/s /tmp/test_order_inline
+  unset TRAEFIK_DIR TRAEFIK_ENV_FILE VPS_RECONFIG_KEEP_ARCHIVES VPS_KEEP_INLINE_BACKUPS
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  load_env_file /tmp/test_order.env
+  test "$TRAEFIK_DIR" = "/tmp/env_override_traefik" &&
+  test "$VPS_RECONFIG_KEEP_ARCHIVES" = "7" &&
+  test "$VPS_KEEP_INLINE_BACKUPS" = "4" &&
+  touch /tmp/test_order_inline/f &&
+  for i in 1 2 3 4 5; do touch "/tmp/test_order_inline/f.bak.2026010100000${i}-001"; done &&
+  prune_inline_backups /tmp/test_order_inline/f >/dev/null &&
+  test "$(ls /tmp/test_order_inline/f.bak.* | wc -l)" -eq 4
+'
+
 # ---------------------------------------------------------------------------
 # Suite F: Section 7.2 — Timezone & OS Fallback Verification
 # ---------------------------------------------------------------------------
@@ -1137,6 +1229,33 @@ VPS_TIMEZONE=America/Sao_Paulo ENV_FILE=/tmp/tz_test.env \
 assert_ok "Timezone explicit America/Sao_Paulo exits 0" test "$?" -eq 0
 assert_grep "/etc/timezone set to America/Sao_Paulo" '^America/Sao_Paulo$' /etc/timezone
 assert_ok "/etc/localtime points to America/Sao_Paulo" bash -c 'readlink -f /etc/localtime | grep -q "America/Sao_Paulo$"'
+
+# Empty VPS_TIMEZONE in .env auto-detects OS timezone and exports it out of subshell (does NOT revert to UTC)
+sed -i 's/^VPS_TIMEZONE=.*/VPS_TIMEZONE=/' /tmp/tz_test.env
+OUT_F2="/tmp/out_f2.log"
+env -u VPS_TIMEZONE ENV_FILE=/tmp/tz_test.env \
+  /work/vps/install.sh --phase 1 --only timezone --non-interactive >"$OUT_F2" 2>&1
+assert_ok "Empty VPS_TIMEZONE re-run exits 0" test "$?" -eq 0
+assert_grep "Empty VPS_TIMEZONE resolves & keeps America/Sao_Paulo idempotently" '\[OK\] Timezone \(America/Sao_Paulo\) & NTP — already configured\.' "$OUT_F2"
+assert_grep "/etc/timezone remains America/Sao_Paulo" '^America/Sao_Paulo$' /etc/timezone
+
+# Symlink alias idempotency (UTC -> /usr/share/zoneinfo/Etc/UTC) + traversal guard
+VPS_TIMEZONE=UTC ENV_FILE=/tmp/tz_test.env \
+  /work/vps/install.sh --phase 1 --only timezone --non-interactive >/tmp/out_f3_set.log 2>&1
+assert_ok "Timezone UTC apply exits 0" test "$?" -eq 0
+OUT_F3_RE="/tmp/out_f3_re.log"
+VPS_TIMEZONE=UTC ENV_FILE=/tmp/tz_test.env \
+  /work/vps/install.sh --phase 1 --only timezone --non-interactive >"$OUT_F3_RE" 2>&1
+assert_grep "Timezone UTC alias re-run reports [OK] idempotently" '\[OK\] Timezone \(UTC\) & NTP — already configured\.' "$OUT_F3_RE"
+assert_ok "Invalid traversal timezone rejected cleanly" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase1/04_timezone_ntp.sh
+  VPS_TIMEZONE="../../etc/passwd"
+  ! timezone_ntp_apply >/dev/null 2>&1
+'
+# Restore America/Sao_Paulo for downstream suites (K1b reconfigures back to UTC)
+VPS_TIMEZONE=America/Sao_Paulo ENV_FILE=/tmp/tz_test.env \
+  /work/vps/install.sh --phase 1 --only timezone --non-interactive >/dev/null 2>&1
 
 # Fallback logic when VPS_TIMEZONE is unset
 assert_ok "resolve_vps_timezone reads /etc/timezone then falls back to UTC" bash -c '
@@ -1158,7 +1277,7 @@ echo ""
 echo "=== Suite G: Section 7.3 (Phase 1 Host Hardening) ==="
 # Test Case 3.2 (Guard A): refuse PermitRootLogin no when admin user has no authorized_keys
 userdel -r deploy >/dev/null 2>&1 || true
-rm -f /etc/sudoers.d/90-vps-onboard-deploy /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+rm -f /etc/sudoers.d/90-vps-onboard-deploy /etc/ssh/sshd_config.d/01-vps-onboard-root.conf /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
 rm -f /root/.ssh/authorized_keys
 OUT_G_GUARD="/tmp/out_g_guard.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes GITHUB_USER="" \
@@ -1168,7 +1287,7 @@ assert_ok "Admin user deploy in sudo group and NOT in docker group by default" b
 assert_ok "Sudoers drop-in created with chmod 440" test "$(stat -c '%a' /etc/sudoers.d/90-vps-onboard-deploy)" = "440"
 assert_not_grep "Sudoers drop-in has no NOPASSWD by default" 'NOPASSWD' /etc/sudoers.d/90-vps-onboard-deploy
 assert_grep "Root SSH lock refused without valid admin key" 'Refusing to lock root SSH' "$OUT_G_GUARD"
-assert_ok "99-vps-onboard-root.conf was NOT created when keys empty" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "01-vps-onboard-root.conf was NOT created when keys empty" test ! -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 
 # Test Case 3.2 (Guard B): with valid key but NO sudo password (and ADMIN_SUDO_NOPASSWD=false), refuse root lock
 mkdir -p /home/deploy/.ssh && chmod 700 /home/deploy/.ssh
@@ -1179,7 +1298,7 @@ OUT_G_NOPW="/tmp/out_g_nopw.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
   /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_NOPW" 2>&1
 assert_grep "Root SSH lock refused when admin user has no sudo password" 'requires a sudo password .* has no password set yet' "$OUT_G_NOPW"
-assert_ok "99-vps-onboard-root.conf NOT created without usable sudo password" test ! -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "01-vps-onboard-root.conf NOT created without usable sudo password" test ! -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 
 # Test Case 3.2 (Success): with valid key AND sudo password (via ADMIN_PASSWORD_HASH), root SSH lock succeeds
 DEPLOY_PW_HASH="$(openssl passwd -6 'StrongSudoPass123!')"
@@ -1195,9 +1314,23 @@ chown -R deploy:deploy /home/deploy/.ssh
 OUT_G_LOCK="/tmp/out_g_lock.log"
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy LOCK_ROOT_SSH=yes \
   /work/vps/install.sh --phase 1 --only admin-user --non-interactive >"$OUT_G_LOCK" 2>&1
-assert_ok "99-vps-onboard-root.conf created" test -f /etc/ssh/sshd_config.d/99-vps-onboard-root.conf
+assert_ok "01-vps-onboard-root.conf created" test -f /etc/ssh/sshd_config.d/01-vps-onboard-root.conf
 assert_ok "sshd -t passes after root lock" sshd -t
 assert_ok "sshd -T reports permitrootlogin no" bash -c "sshd -T | grep -qx 'permitrootlogin no'"
+
+# Test Case 3.2 (Guard C): non-sudo user with password is rejected by _admin_user_can_sudo
+assert_ok "_admin_user_can_sudo rejects passworded user without sudo grant" bash -c '
+  userdel -r nosudouser >/dev/null 2>&1 || true
+  useradd -m -s /bin/bash nosudouser &&
+  printf "nosudouser:%s\n" "StrongPass123!" | chpasswd &&
+  source /work/vps/lib/common.sh &&
+  source /work/vps/lib/cleanup.sh &&
+  source /work/vps/phases/phase1/07_ssh.sh &&
+  ! _admin_user_can_sudo nosudouser
+  rc=$?
+  userdel -r nosudouser >/dev/null 2>&1 || true
+  exit "$rc"
+'
 
 # Test Case 3.2 (Opt-in & downgrade): ADMIN_SUDO_NOPASSWD=true + ADMIN_DOCKER_GROUP=true works when opted in, and resets cleanly
 ENABLE_ADMIN_USER=yes ADMIN_USER=deploy ADMIN_SUDO_NOPASSWD=true ADMIN_DOCKER_GROUP=true LOCK_ROOT_SSH=no \
@@ -1248,6 +1381,33 @@ ENABLE_FAIL2BAN=yes \
 assert_grep "sshd.local sets backend = systemd" '^backend = systemd$' /etc/fail2ban/jail.d/sshd.local
 assert_grep "sshd.local whitelists Tailscale CGNAT" '100\.64\.0\.0/10' /etc/fail2ban/jail.d/sshd.local
 assert_ok "fail2ban-client -t passes cleanly" fail2ban-client -t
+assert_ok "fail2ban_check detects SSH_PORT drift and fail2ban_apply reloads active service" bash -c '
+  rm -rf /tmp/mock_f2b_sys
+  mkdir -p /tmp/mock_f2b_sys
+  : > /tmp/mock_f2b_sys/calls.log
+  cat > /tmp/mock_f2b_sys/systemctl <<'\''EOF'\''
+#!/usr/bin/env bash
+printf "%s\n" "$*" >> /tmp/mock_f2b_sys/calls.log
+if [[ "${1:-}" == "is-active" ]]; then
+  exit 0
+fi
+exit 0
+EOF
+  chmod +x /tmp/mock_f2b_sys/systemctl
+  export PATH="/tmp/mock_f2b_sys:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase1/09_fail2ban.sh
+  has_systemd() { return 0; }
+  SSH_PORT=2222
+  ! fail2ban_check &&
+  fail2ban_apply >/dev/null 2>&1 &&
+  grep -qx "port = 2222" /etc/fail2ban/jail.d/sshd.local &&
+  fail2ban_check &&
+  grep -qx "reload fail2ban" /tmp/mock_f2b_sys/calls.log
+'
+# Restore default SSH_PORT=22 in sshd.local for clean state
+SSH_PORT=22 ENABLE_FAIL2BAN=yes /work/vps/install.sh --phase 1 --only fail2ban --non-interactive >/dev/null 2>&1
 
 # Test Case 3.5: Hostname configuration, interactive retry on invalid name, /etc/hosts sync & idempotent re-run
 rm -f /tmp/test_hostname /tmp/test_hosts /tmp/test_host.env
@@ -1322,6 +1482,12 @@ assert_grep "traefik.yml enables addRoutersLabels metrics" 'addRoutersLabels: tr
 assert_grep "traefik.yml defines postgres TCP entrypoint" '^[[:space:]]*postgres:' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "hardening migration injects docker-socket-proxy endpoint" 'endpoint: "tcp://traefik-socket-proxy:2375"' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "hardening migration upgrades compose to traefik-socket-proxy" 'container_name: traefik-socket-proxy' /tmp/test_srv/traefik/docker-compose.yml
+assert_grep "hardening migration sets non-root user 65532:65532" 'user: "65532:65532"' /tmp/test_srv/traefik/docker-compose.yml
+assert_grep "hardening migration adds cap_drop ALL" 'cap_drop:' /tmp/test_srv/traefik/docker-compose.yml
+assert_grep "hardening migration adds ip_unprivileged_port_start=80" 'net\.ipv4\.ip_unprivileged_port_start=80' /tmp/test_srv/traefik/docker-compose.yml
+assert_ok "hardening migration sets acme.json chmod 600 and UID 65532" bash -c '
+  test "$(stat -c "%a %u %g" /tmp/test_srv/traefik/acme/acme.json)" = "600 65532 65532"
+'
 assert_ok "dynamic/postgres-tcp.yml exists and routes postgres:5432 behind tailscale-only-tcp@file" python3 - <<'PY'
 import yaml
 with open("/tmp/test_srv/traefik/dynamic/postgres-tcp.yml") as f:
@@ -1399,16 +1565,19 @@ TAILSCALE_IP=100.80.90.100 ENABLE_PIHOLE=yes \
   /work/vps/install.sh --phase 3 --only pihole --non-interactive >/tmp/out_h2_pi_init.log 2>&1
 assert_grep "Initial Pi-hole uses placeholder pihole.example.com" '^PIHOLE_DOMAIN=pihole\.example\.com$' /tmp/test_upgrade_srv/infra/pihole/.env
 
+rm -rf /tmp/test_h2_systemd
 PATH="/tmp/mock_ts_dns_bin:${PATH}" \
 SRV_ROOT=/tmp/test_upgrade_srv \
 ENV_FILE=/tmp/test_upgrade_srv/infra/.env \
 TRAEFIK_DIR=/tmp/test_upgrade_srv/traefik \
 TRAEFIK_ENV_FILE=/tmp/test_upgrade_srv/traefik/.env \
+SYSTEMD_UNIT_DIR=/tmp/test_h2_systemd \
 ENABLE_TRAEFIK_HARDENING=yes \
   bash -c 'printf "\n" | /work/vps/install.sh --phase 2 --only traefik-hardening --force-interactive' >/tmp/out_h2_th.log 2>&1
 assert_ok "Traefik hardening upgrade to Tailscale MagicDNS exits 0" test "$?" -eq 0
 assert_grep "Upgraded traefik.yml switches to tailscale certResolver" 'tailscale: \{\}' /tmp/test_upgrade_srv/traefik/conf/traefik.yml
 assert_grep "Upgraded master .env updates PIHOLE_DOMAIN to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/.env
+assert_grep "H2 hardening upgrade deploys TS_PERMIT_CERT_UID=65532 drop-in" 'Environment="TS_PERMIT_CERT_UID=65532"' /tmp/test_h2_systemd/tailscaled.service.d/10-vps-onboard-cert-uid.conf
 
 PATH="/tmp/mock_ts_dns_bin:${PATH}" \
 SRV_ROOT=/tmp/test_upgrade_srv \
@@ -1816,7 +1985,22 @@ ENABLE_R2_BACKUP=yes \
   /work/vps/install.sh --phase 5 --non-interactive >"$OUT_I_SETUP" 2>&1
 assert_ok "Phase 5 setup exits 0" test "$?" -eq 0
 assert_ok "run-backup.sh deployed and executable" test -x /tmp/test_srv/infra/backup/run-backup.sh
+assert_ok "BACKUP_DIR is chmod 700 (private root-only staging)" test "$(stat -c '%a' /tmp/test_srv/infra/backup)" = "700"
 assert_ok "restore-runbook.sh deployed and executable" test -x /tmp/test_srv/infra/backup/restore-runbook.sh
+assert_not_grep "run-backup.sh no longer uses /tmp/vps-backup-staging" '/tmp/vps-backup-staging' /tmp/test_srv/infra/backup/run-backup.sh
+assert_grep "run-backup.sh uses /run/vps-backup.lock" '/run/vps-backup\.lock' /tmp/test_srv/infra/backup/run-backup.sh
+assert_ok "restore-runbook.sh passes bash -n and avoids /tmp/restore" bash -c '
+  bash -n /tmp/test_srv/infra/backup/restore-runbook.sh &&
+  ! grep -Fq "/tmp/restore" /tmp/test_srv/infra/backup/restore-runbook.sh &&
+  grep -Fq "/srv/infra/backup/.restore." /tmp/test_srv/infra/backup/restore-runbook.sh &&
+  grep -Fq "etc-pihole" /tmp/test_srv/infra/backup/restore-runbook.sh &&
+  grep -Fq "65534:65534" /tmp/test_srv/infra/backup/restore-runbook.sh &&
+  grep -Fq "POSTGRES_SUPERUSER" /tmp/test_srv/infra/backup/restore-runbook.sh
+'
+assert_ok "run-backup.sh fails loudly when BACKUP_LOCK_FILE cannot be opened" bash -c '
+  ! env BACKUP_LOCK_FILE=/tmp RESTIC_PASSWORD=test R2_ACCOUNT_ID=a R2_BUCKET=b R2_ACCESS_KEY_ID=k R2_SECRET_ACCESS_KEY=s \
+      BACKUP_LOG_FILE=/tmp/test_backup.log /tmp/test_srv/infra/backup/run-backup.sh daily >/dev/null 2>&1
+'
 assert_ok "vps-backup-daily.service created" test -f /tmp/test_systemd_units/vps-backup-daily.service
 assert_ok "vps-backup-daily.timer created" test -f /tmp/test_systemd_units/vps-backup-daily.timer
 assert_ok "vps-backup-weekly.service created" test -f /tmp/test_systemd_units/vps-backup-weekly.service
@@ -1868,7 +2052,7 @@ assert_ok "run-backup.sh daily executes encrypted snapshot cleanly" test "$RC_I_
 RESTIC_LIST="/tmp/restic_files.log"
 RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
   restic ls latest >"$RESTIC_LIST"
-assert_grep "Snapshot includes pg_dumpall.sql" '/tmp/vps-backup-staging/pg_dumpall\.sql$' "$RESTIC_LIST"
+assert_grep "Snapshot includes pg_dumpall.sql" '/backup/\.staging/pg_dumpall\.sql$' "$RESTIC_LIST"
 assert_grep "Snapshot includes traefik middlewares.yml" '/tmp/test_srv/traefik/dynamic/middlewares\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes traefik docker-compose.yml" '/tmp/test_srv/traefik/docker-compose\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes prometheus.yml" '/tmp/test_srv/infra/prometheus/prometheus\.yml$' "$RESTIC_LIST"
@@ -2231,12 +2415,14 @@ assert_ok "K1d: Agy installer re-invoked (total calls = 4)" test "$(wc -l < "$CL
 
 # K2: Traefik reconfiguration (Hostinger DNS-01 -> Tailscale MagicDNS) & safe cleanup
 OUT_K2="/tmp/out_k2_traefik.log"
+rm -rf /tmp/test_k2_systemd
 PATH="/tmp/mock_ts_dns_bin:${MOCK_DOCKER}:${PATH}" \
 TAILSCALE_IP=100.80.90.100 \
 ENV_FILE=/tmp/test_hst_master.env \
 TRAEFIK_DIR=/tmp/srv/traefik_hst \
 TRAEFIK_ENV_FILE=/tmp/srv/traefik_hst/.env \
 TRAEFIK_SKIP_DEFAULT_PATHS=1 \
+SYSTEMD_UNIT_DIR=/tmp/test_k2_systemd \
 VPS_ARCHIVE_DIR=/tmp/test_k_archives \
   bash -c 'printf "y\n1\nn\n" | /work/vps/install.sh --only traefik --force-interactive' >"$OUT_K2" 2>&1
 assert_ok "K2: Traefik interactive reconfiguration exits 0" test "$?" -eq 0
