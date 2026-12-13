@@ -14,6 +14,8 @@ restic_setup_check() {
   [[ -f "${BACKUP_DIR}/excludes.txt" ]] || return 1
   [[ -x "${BACKUP_DIR}/run-backup.sh" ]] || return 1
   grep -Fq 'enforce_repo_size_cap' "${BACKUP_DIR}/run-backup.sh" || return 1
+  ! grep -Fq '/tmp/vps-backup-staging' "${BACKUP_DIR}/run-backup.sh" || return 1
+  grep -Fq '/run/vps-backup.lock' "${BACKUP_DIR}/run-backup.sh" || return 1
   [[ -x "${BACKUP_DIR}/restore-runbook.sh" ]] || return 1
   return 0
 }
@@ -96,6 +98,7 @@ restic_setup_apply() {
 
   local srv_root="${SRV_ROOT:-/srv}"
   mkdir -p "$BACKUP_DIR" "$(dirname "$BACKUP_LOG_FILE")" || return 1
+  chmod 700 "$BACKUP_DIR" || return 1
   touch "$BACKUP_LOG_FILE" || return 1
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
@@ -115,6 +118,7 @@ EOF
   cat > "${BACKUP_DIR}/run-backup.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 MODE="${1:-daily}"
 case "$MODE" in
@@ -130,8 +134,14 @@ ENV_FILE="${ENV_FILE:-/srv/infra/.env}"
 SRV_ROOT="${SRV_ROOT:-/srv}"
 BACKUP_LOG_FILE="${BACKUP_LOG_FILE:-/var/log/vps-backup.log}"
 EXCLUDES_FILE="${EXCLUDES_FILE:-${SCRIPT_DIR}/excludes.txt}"
-STAGING_DIR="/tmp/vps-backup-staging"
-BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-${TMPDIR:-/tmp}/vps-backup.lock}"
+STAGING_DIR="${BACKUP_STAGING_DIR:-${SCRIPT_DIR}/.staging}"
+if [[ -z "${BACKUP_LOCK_FILE:-}" ]]; then
+  if [[ -d /run && -w /run ]]; then
+    BACKUP_LOCK_FILE="/run/vps-backup.lock"
+  else
+    BACKUP_LOCK_FILE="${SCRIPT_DIR}/.vps-backup.lock"
+  fi
+fi
 
 _parse_env_value() {
   local raw="$1"
@@ -201,16 +211,20 @@ fi
 mkdir -p "$(dirname "$BACKUP_LOG_FILE")" 2>/dev/null || true
 
 if command -v flock >/dev/null 2>&1; then
-  if exec 9>"$BACKUP_LOCK_FILE" 2>/dev/null; then
-    flock -w 300 9 || {
-      printf '%s [ERR] Could not acquire backup lock %s.\n' "$(date -Is)" "$BACKUP_LOCK_FILE" | tee -a "$BACKUP_LOG_FILE" >&2
-      exit 1
-    }
+  if ! exec 9>"$BACKUP_LOCK_FILE"; then
+    printf '%s [ERR] Could not open backup lock %s.\n' "$(date -Is)" "$BACKUP_LOCK_FILE" | tee -a "$BACKUP_LOG_FILE" >&2
+    exit 1
   fi
+  flock -w 300 9 || {
+    printf '%s [ERR] Could not acquire backup lock %s.\n' "$(date -Is)" "$BACKUP_LOCK_FILE" | tee -a "$BACKUP_LOG_FILE" >&2
+    exit 1
+  }
 fi
 
 cleanup() {
-  rm -rf "$STAGING_DIR"
+  if [[ -n "${STAGING_DIR:-}" && "${STAGING_DIR}" != "/" && ! -L "${STAGING_DIR}" ]]; then
+    rm -rf "$STAGING_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -323,12 +337,18 @@ enforce_repo_size_cap() {
 }
 
 run_daily() {
+  if [[ -z "${STAGING_DIR:-}" || "${STAGING_DIR}" == "/" || -L "${STAGING_DIR}" ]]; then
+    printf '%s [ERR] Refusing unsafe STAGING_DIR=%s\n' "$(date -Is)" "${STAGING_DIR:-unset}" | tee -a "$BACKUP_LOG_FILE" >&2
+    return 1
+  fi
   rm -rf "$STAGING_DIR"
   mkdir -p "$STAGING_DIR"
   chmod 700 "$STAGING_DIR"
 
   if command -v docker >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres'; then
     docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER:-postgres}" --clean --if-exists > "${STAGING_DIR}/pg_dumpall.sql"
+  else
+    printf '%s [WARN] PostgreSQL container '\''postgres'\'' is not running; skipping pg_dumpall.sql.\n' "$(date -Is)" | tee -a "$BACKUP_LOG_FILE" >&2
   fi
 
   local candidates=(
@@ -340,6 +360,8 @@ run_daily() {
     "${SRV_ROOT}/traefik/acme/acme.json"
     "${SRV_ROOT}/traefik/conf"
     "${SRV_ROOT}/traefik/dynamic"
+    "${SRV_ROOT}/data/postgres/conf/postgresql.conf"
+    "${SRV_ROOT}/data/postgres/initdb"
     "${SRV_ROOT}/infra/pihole/etc-pihole"
     "${SRV_ROOT}/infra/pihole/etc-dnsmasq.d"
     "${SRV_ROOT}/infra/prometheus/prometheus.yml"
@@ -405,6 +427,11 @@ EOF
   cat > "${BACKUP_DIR}/restore-runbook.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
+
+# Prerequisite on a bare VPS:
+# Run `install.sh` (Phases 1-4) first so Docker networks, Compose files, and
+# directory layouts exist before running this disaster-recovery restore.
 
 # 1. Export Cloudflare R2 & Restic environment
 export RESTIC_REPOSITORY="s3:https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com/<R2_BUCKET>"
@@ -412,26 +439,73 @@ export AWS_ACCESS_KEY_ID="<R2_ACCESS_KEY_ID>"
 export AWS_SECRET_ACCESS_KEY="<R2_SECRET_ACCESS_KEY>"
 export RESTIC_PASSWORD="<RESTIC_PASSWORD>"
 
-# 2. Restore latest snapshot to temporary staging area
-mkdir -p /tmp/restore
-restic restore latest --target /tmp/restore
+# 2. Restore latest snapshot to a private root-only staging area
+mkdir -p /srv/infra/backup
+chmod 700 /srv/infra/backup
+RESTORE_DIR="$(mktemp -d /srv/infra/backup/.restore.XXXXXX)"
+cleanup() {
+  if [[ -n "${RESTORE_DIR:-}" && "${RESTORE_DIR}" != "/" && ! -L "${RESTORE_DIR}" ]]; then
+    rm -rf "$RESTORE_DIR"
+  fi
+}
+trap cleanup EXIT
+
+restic restore latest --target "$RESTORE_DIR"
 
 # 3. Restore secrets, configuration files, and certificates with strict permissions
-install -m 600 /tmp/restore/srv/infra/.env /srv/infra/.env
-install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.json
-cp -a /tmp/restore/srv/traefik/docker-compose.yml /srv/traefik/docker-compose.yml
-cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
-cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
-cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
-mkdir -p /srv/infra/prometheus/data
-cp -a /tmp/restore/srv/infra/prometheus/prometheus.yml /srv/infra/prometheus/prometheus.yml
-cp -a /tmp/restore/srv/infra/prometheus/docker-compose.yml /srv/infra/prometheus/docker-compose.yml
+mkdir -p \
+  /srv/infra \
+  /srv/traefik/acme \
+  /srv/traefik/conf \
+  /srv/traefik/dynamic \
+  /srv/data/postgres/conf \
+  /srv/data/postgres/initdb \
+  /srv/infra/pihole/etc-pihole \
+  /srv/infra/pihole/etc-dnsmasq.d \
+  /srv/infra/prometheus/data
+
+install -m 600 "${RESTORE_DIR}/srv/infra/.env" /srv/infra/.env
+if [[ -f "${RESTORE_DIR}/srv/traefik/.env" ]]; then
+  install -m 600 "${RESTORE_DIR}/srv/traefik/.env" /srv/traefik/.env
+fi
+install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
+chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+
+cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
+cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
+cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+if [[ -f "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" ]]; then
+  cp -a "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" /srv/data/postgres/conf/postgresql.conf
+fi
+if [[ -d "${RESTORE_DIR}/srv/data/postgres/initdb" ]]; then
+  cp -a "${RESTORE_DIR}/srv/data/postgres/initdb/." /srv/data/postgres/initdb/
+fi
+if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-pihole" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-pihole/." /srv/infra/pihole/etc-pihole/
+fi
+cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
+cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
+cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+chown 65534:65534 /srv/infra/prometheus/data
+
+POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-$(awk -F= '/^[[:space:]]*POSTGRES_SUPERUSER=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, ""); print; exit}' /srv/infra/.env 2>/dev/null || true)}"
+POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-postgres}"
+
+PG_DUMP_FILE="${RESTORE_DIR}/srv/infra/backup/.staging/pg_dumpall.sql"
+if [[ ! -f "$PG_DUMP_FILE" && -f "${RESTORE_DIR}/tmp/vps-backup-staging/pg_dumpall.sql" ]]; then
+  PG_DUMP_FILE="${RESTORE_DIR}/tmp/vps-backup-staging/pg_dumpall.sql"
+fi
 
 # 4. Bring up core data layer & ingest database dump
 docker compose -f /srv/data/postgres/docker-compose.yml up -d
 echo "Waiting for postgres to become healthy..."
-docker compose -f /srv/data/postgres/docker-compose.yml exec -T postgres sh -c 'until pg_isready -U postgres; do sleep 2; done'
-cat /tmp/restore/tmp/vps-backup-staging/pg_dumpall.sql | docker exec -i postgres psql -U postgres
+docker compose -f /srv/data/postgres/docker-compose.yml exec -T postgres \
+  sh -c 'until pg_isready -U "$1"; do sleep 2; done' _ "$POSTGRES_SUPERUSER"
+if [[ -f "$PG_DUMP_FILE" ]]; then
+  docker exec -i postgres psql -U "$POSTGRES_SUPERUSER" < "$PG_DUMP_FILE"
+else
+  echo "Warning: pg_dumpall.sql not found in snapshot; skipping SQL import." >&2
+fi
 
 # 5. Bring up remaining infrastructure and application stacks
 docker compose -f /srv/traefik/docker-compose.yml up -d --force-recreate
@@ -441,8 +515,6 @@ docker compose -f /srv/data/redis/docker-compose.yml up -d
 docker compose -f /srv/windmill/docker-compose.yml up -d
 docker compose -f /srv/openbot/docker-compose.yml up -d
 
-# 6. Cleanup
-rm -rf /tmp/restore
 echo "Disaster recovery restore completed successfully."
 EOF
   chmod 700 "${BACKUP_DIR}/restore-runbook.sh"
