@@ -4,8 +4,19 @@
 # - Applies timezone via timedatectl or /etc/localtime + /etc/timezone fallback
 # - Enables systemd-timesyncd when systemd is available
 
+_timezone_is_valid_name() {
+  local tz="${1:-}"
+  [[ -n "$tz" && "$tz" != /* && "$tz" != *..* && "$tz" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]]
+}
+
 timezone_ntp_check() {
   local target_tz="${VPS_TIMEZONE:-UTC}"
+  _timezone_is_valid_name "$target_tz" || return 1
+
+  local target_canon=""
+  target_canon="$(readlink -f "/usr/share/zoneinfo/${target_tz}" 2>/dev/null || true)"
+  [[ -n "$target_canon" && -f "$target_canon" ]] || return 1
+
   local current_tz=""
   if cmd_exists timedatectl && has_systemd; then
     current_tz="$(timedatectl show -p Timezone --value 2>/dev/null || true)"
@@ -13,10 +24,17 @@ timezone_ntp_check() {
     current_tz="$(awk 'NF {print $1; exit}' "$TIMEZONE_FILE" 2>/dev/null || true)"
   fi
 
-  [[ "$current_tz" == "$target_tz" ]] || return 1
+  if [[ "$current_tz" != "$target_tz" ]]; then
+    local current_canon=""
+    if _timezone_is_valid_name "$current_tz"; then
+      current_canon="$(readlink -f "/usr/share/zoneinfo/${current_tz}" 2>/dev/null || true)"
+    fi
+    [[ -n "$current_canon" && "$current_canon" == "$target_canon" ]] || return 1
+  fi
+
   local link_target=""
   link_target="$(readlink -f "$LOCALTIME_FILE" 2>/dev/null || true)"
-  [[ "$link_target" == */zoneinfo/"$target_tz" ]] || return 1
+  [[ -n "$link_target" && "$link_target" == "$target_canon" ]] || return 1
 
   if has_systemd; then
     systemctl is-active --quiet systemd-timesyncd || return 1
@@ -26,6 +44,11 @@ timezone_ntp_check() {
 
 timezone_ntp_apply() {
   local target_tz="${VPS_TIMEZONE:-UTC}"
+  if ! _timezone_is_valid_name "$target_tz"; then
+    log_err "Invalid timezone '${target_tz}'."
+    return 1
+  fi
+
   local zonefile="/usr/share/zoneinfo/${target_tz}"
 
   if [[ ! -f "$zonefile" ]]; then
@@ -66,6 +89,10 @@ timezone_ntp_reconfigure_apply() {
     new_tz="${new_tz#"${new_tz%%[![:space:]]*}"}"
     new_tz="${new_tz%"${new_tz##*[![:space:]]}"}"
     new_tz="${new_tz:-$cur_tz}"
+    if ! _timezone_is_valid_name "$new_tz"; then
+      log_err "Invalid timezone '${new_tz}'."
+      return 1
+    fi
     export VPS_TIMEZONE="$new_tz"
   fi
 
@@ -82,6 +109,7 @@ run_block_timezone_ntp() {
 
   local resolved_tz=""
   resolved_tz="$(resolve_vps_timezone "$ENV_FILE")"
+  export VPS_TIMEZONE="$resolved_tz"
   log_info "Resolved VPS_TIMEZONE=${resolved_tz}"
 
   if timezone_ntp_check; then
