@@ -34,7 +34,7 @@ assert_grep() {
   local desc="$1"
   local pattern="$2"
   local file="$3"
-  if grep -Eq "$pattern" "$file"; then
+  if grep -Eq -- "$pattern" "$file"; then
     printf '[PASS] %s\n' "$desc"
     PASS_COUNT=$((PASS_COUNT + 1))
   else
@@ -47,7 +47,7 @@ assert_not_grep() {
   local desc="$1"
   local pattern="$2"
   local file="$3"
-  if ! grep -Eq "$pattern" "$file"; then
+  if ! grep -Eq -- "$pattern" "$file"; then
     printf '[PASS] %s\n' "$desc"
     PASS_COUNT=$((PASS_COUNT + 1))
   else
@@ -527,6 +527,117 @@ FSTAB_FILE=/tmp/test_fstab_low \
   bash -c 'printf "y\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_LOW" 2>&1
 assert_grep "Insufficient space logs warning and refuses to starve /" 'Insufficient free space on /' "$OUT_C4_LOW"
 assert_ok "Insufficient space did NOT create openbot.img" test ! -f /tmp/openbot-imgs-low/openbot.img
+
+# Resize shrink guard + DinD container stop/start ordering + rebuild
+MOCK_DISK_RESIZE="/tmp/mock_disk_resize"
+rm -rf "$MOCK_DISK_RESIZE" /tmp/srv_rsz /tmp/openbot-imgs-rsz /tmp/test_fstab_rsz /tmp/mounted_rsz /tmp/rsz_calls.log
+mkdir -p "$MOCK_DISK_RESIZE" /tmp/srv_rsz/openbot/workspace /tmp/openbot-imgs-rsz
+/usr/bin/truncate -s 2G /tmp/openbot-imgs-rsz/openbot.img
+printf '%s\n' '/tmp/srv_rsz/openbot/workspace' > /tmp/mounted_rsz
+printf '/tmp/openbot-imgs-rsz/openbot.img /tmp/srv_rsz/openbot/workspace ext4 loop,defaults,nofail 0 2\n' > /tmp/test_fstab_rsz
+
+cat > "${MOCK_DISK_RESIZE}/mountpoint" <<'EOF'
+#!/usr/bin/env bash
+target="${2:-$1}"
+grep -Fxq "$target" /tmp/mounted_rsz
+EOF
+cat > "${MOCK_DISK_RESIZE}/mount" <<'EOF'
+#!/usr/bin/env bash
+echo "mount $*" >> /tmp/rsz_calls.log
+if [[ "${1:-}" == "-a" ]]; then
+  awk '!/^[[:space:]]*#/ && NF>=2 {print $2}' /tmp/test_fstab_rsz > /tmp/mounted_rsz
+fi
+exit 0
+EOF
+cat > "${MOCK_DISK_RESIZE}/umount" <<'EOF'
+#!/usr/bin/env bash
+echo "umount $*" >> /tmp/rsz_calls.log
+: > /tmp/mounted_rsz
+exit 0
+EOF
+cat > "${MOCK_DISK_RESIZE}/truncate" <<'EOF'
+#!/usr/bin/env bash
+echo "truncate $*" >> /tmp/rsz_calls.log
+/usr/bin/truncate "$@"
+EOF
+cat > "${MOCK_DISK_RESIZE}/e2fsck" <<'EOF'
+#!/usr/bin/env bash
+echo "e2fsck $*" >> /tmp/rsz_calls.log
+exit 0
+EOF
+cat > "${MOCK_DISK_RESIZE}/resize2fs" <<'EOF'
+#!/usr/bin/env bash
+echo "resize2fs $*" >> /tmp/rsz_calls.log
+exit 0
+EOF
+cat > "${MOCK_DISK_RESIZE}/docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*" >> /tmp/rsz_calls.log
+if [[ "${1:-}" == "ps" ]]; then
+  printf 'openbot\nopenbot-dind\n'
+fi
+exit 0
+EOF
+chmod +x "${MOCK_DISK_RESIZE}/"{mountpoint,mount,umount,truncate,e2fsck,resize2fs,docker}
+
+OUT_C4_SHRINK="/tmp/out_c4_shrink.log"
+: > /tmp/rsz_calls.log
+PATH="${MOCK_DISK_RESIZE}:${PATH}" \
+SRV_ROOT=/tmp/srv_rsz \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs-rsz \
+OPENBOT_ROOT_AVAIL_GB=20 \
+ENV_FILE=/tmp/srv_rsz/infra/.env \
+FSTAB_FILE=/tmp/test_fstab_rsz \
+  bash -c 'printf "y\n1\n1\nn\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_SHRINK" 2>&1
+assert_grep "Disk grow rejects shrink attempt (1G <= 2G)" 'Refusing to shrink or keep same size' "$OUT_C4_SHRINK"
+assert_ok "Shrink attempt kept openbot.img at 2 GiB" test "$(stat -c '%s' /tmp/openbot-imgs-rsz/openbot.img)" -eq $((2 * 1073741824))
+assert_not_grep "Shrink attempt did NOT invoke truncate or docker stop" 'truncate|docker stop' /tmp/rsz_calls.log
+
+OUT_C4_SAME="/tmp/out_c4_same.log"
+: > /tmp/rsz_calls.log
+PATH="${MOCK_DISK_RESIZE}:${PATH}" \
+SRV_ROOT=/tmp/srv_rsz \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs-rsz \
+OPENBOT_ROOT_AVAIL_GB=20 \
+ENV_FILE=/tmp/srv_rsz/infra/.env \
+FSTAB_FILE=/tmp/test_fstab_rsz \
+  bash -c 'printf "y\n1\n2\nn\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_SAME" 2>&1
+assert_grep "Disk grow rejects equal size attempt (2G <= 2G)" 'Refusing to shrink or keep same size' "$OUT_C4_SAME"
+
+OUT_C4_GROW="/tmp/out_c4_grow.log"
+: > /tmp/rsz_calls.log
+PATH="${MOCK_DISK_RESIZE}:${PATH}" \
+SRV_ROOT=/tmp/srv_rsz \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs-rsz \
+OPENBOT_ROOT_AVAIL_GB=20 \
+ENV_FILE=/tmp/srv_rsz/infra/.env \
+FSTAB_FILE=/tmp/test_fstab_rsz \
+  bash -c 'printf "y\n1\n4\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_GROW" 2>&1
+assert_grep "Disk grow 2G -> 4G succeeds" 'Resized OpenBot loop image to 4G safely' "$OUT_C4_GROW"
+assert_ok "Disk grow updated openbot.img to 4 GiB" test "$(stat -c '%s' /tmp/openbot-imgs-rsz/openbot.img)" -eq $((4 * 1073741824))
+assert_ok "Disk grow stopped openbot & openbot-dind before umount and restarted them in reverse" python3 -c '
+with open("/tmp/rsz_calls.log", "r", encoding="utf-8") as f:
+    lines = [l.strip() for l in f if l.strip()]
+assert lines.index("docker stop openbot") < lines.index("docker stop openbot-dind") < lines.index("umount /tmp/srv_rsz/openbot/workspace"), lines
+assert lines.index("umount /tmp/srv_rsz/openbot/workspace") < lines.index("truncate -s 4G /tmp/openbot-imgs-rsz/openbot.img") < lines.index("resize2fs /tmp/openbot-imgs-rsz/openbot.img"), lines
+assert lines.index("mount -a") < lines.index("docker start openbot-dind") < lines.index("docker start openbot"), lines
+'
+
+OUT_C4_REBUILD="/tmp/out_c4_rebuild.log"
+: > /tmp/rsz_calls.log
+PATH="${MOCK_DISK_RESIZE}:${PATH}" \
+SRV_ROOT=/tmp/srv_rsz \
+OPENBOT_IMG_DIR=/tmp/openbot-imgs-rsz \
+OPENBOT_DISK_SIZE=16M \
+ENV_FILE=/tmp/srv_rsz/infra/.env \
+FSTAB_FILE=/tmp/test_fstab_rsz \
+  bash -c 'printf "y\n2\nREBUILD\n" | /work/vps/install.sh --only disk --force-interactive' >"$OUT_C4_REBUILD" 2>&1
+assert_ok "Disk rebuild stopped both openbot and openbot-dind before umount" python3 -c '
+with open("/tmp/rsz_calls.log", "r", encoding="utf-8") as f:
+    lines = [l.strip() for l in f if l.strip()]
+assert lines.index("docker stop openbot") < lines.index("umount /tmp/srv_rsz/openbot/workspace"), lines
+assert lines.index("docker stop openbot-dind") < lines.index("umount /tmp/srv_rsz/openbot/workspace"), lines
+'
 
 # ---------------------------------------------------------------------------
 # Suite C5: Block 5 (Docker daemon.json & networks)
@@ -1363,7 +1474,14 @@ def load_env(path):
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
+            v = v.strip()
+            if len(v) >= 2 and v[0] in ('"', "'") and v[0] in v[1:]:
+                v = v[1:v.index(v[0], 1)]
+            else:
+                v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                if v.startswith("#"):
+                    v = ""
+            env[k.strip()] = v
     return env
 
 def subst(obj, env):
@@ -1484,6 +1602,11 @@ assert "host.docker.internal:host-gateway" in ob_svc.get("extra_hosts", [])
 assert os.path.islink(f"{srv}/openbot/workspace/data/.local/bin/docker")
 assert os.readlink(f"{srv}/openbot/workspace/data/.local/bin/docker") == "/opt/docker-cli/docker"
 assert (os.stat(f"{srv}/openbot/workspace/.dind/docker").st_mode & 0o777) == 0o700
+assert (os.stat(f"{srv}/openbot/workspace/.dind").st_mode & 0o777) == 0o700
+assert f"{srv}/openbot/dind/certs/client:/certs/client:ro" in ob_svc["volumes"]
+assert f"{srv}/openbot/dind/cli/bin:/opt/docker-cli:ro" in ob_svc["volumes"]
+assert f"{srv}/openbot/dind/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro" in ob_svc["volumes"]
+assert "/workspace/.dind:ro,size=1m,mode=0000" in ob_svc.get("tmpfs", []), f"Missing /workspace/.dind tmpfs mask: {ob_svc.get('tmpfs')}"
 assert dind_svc.get("hostname") == "openbot-dind"
 assert dind_svc.get("privileged") is True
 assert "ports" not in dind_svc
@@ -1494,10 +1617,14 @@ assert dind_svc["environment"].get("DOCKER_TLS_CERTDIR") == "/certs"
 assert "openbot-dind" in dind_svc["environment"].get("DOCKER_TLS_SAN", "")
 assert "host.docker.internal:host-gateway" in dind_svc.get("extra_hosts", [])
 assert f"{srv}/openbot/workspace/.dind/docker:/var/lib/docker" in dind_svc["volumes"]
+assert f"{srv}/openbot/dind/certs:/certs" in dind_svc["volumes"]
+assert f"{srv}/openbot/dind/cli:/dind-cli" in dind_svc["volumes"]
 assert "/var/run/docker.sock" not in yaml.safe_dump(openbot_doc), "Host docker.sock must NEVER appear in openbot compose"
 
-# 4.6 Traefik middleware isolation & Pi-hole root -> /admin/ redirect
-pi_labels = "\n".join(compiled[f"{srv}/infra/pihole"]["services"]["pihole"]["labels"])
+# 4.6 Traefik middleware isolation, Pi-hole traefik-net-only & root -> /admin/ redirect
+pi_svc_doc = compiled[f"{srv}/infra/pihole"]["services"]["pihole"]
+assert pi_svc_doc.get("networks") == ["traefik-net"], f"Pi-hole must attach only to traefik-net, got {pi_svc_doc.get('networks')}"
+pi_labels = "\n".join(pi_svc_doc["labels"])
 assert "tailscale-only@file" in pi_labels
 assert "traefik.http.middlewares.pihole-root-redirect.redirectregex.regex=^(https?://[^/]+)/?$" in pi_labels
 assert "traefik.http.middlewares.pihole-root-redirect.redirectregex.replacement=$${1}/admin/" in pi_labels
@@ -1513,9 +1640,13 @@ for sname, sdef in prom_svcs.items():
     assert "ports" not in sdef, f"{sname} must not define ports when PROMETHEUS_BIND_TAILSCALE_PORT=false"
     assert "cpus" not in sdef, f"{sname} must not define cpus limit"
     assert "TZ" in sdef.get("environment", {}), f"{sname} must set TZ"
+    assert "no-new-privileges:true" in sdef.get("security_opt", []), f"{sname} missing no-new-privileges:true"
     if sname != "prometheus":
         assert "labels" not in sdef, f"{sname} must not have Traefik labels"
         assert sdef.get("networks") == ["internal-net"], f"{sname} must stay on internal-net only, got {sdef.get('networks')}"
+cadv_vols = prom_svcs["cadvisor"].get("volumes", [])
+assert "/var/run:/var/run:ro" not in cadv_vols, f"cadvisor must not mount full /var/run: {cadv_vols}"
+assert "/var/run/docker.sock:/var/run/docker.sock:ro" in cadv_vols, f"cadvisor missing narrowed docker.sock mount: {cadv_vols}"
 prom_labels = "\n".join(prom_svcs["prometheus"].get("labels", []))
 assert "traefik.enable=true" in prom_labels
 assert "tailscale-only@file,sec-headers@file" in prom_labels
@@ -2036,7 +2167,7 @@ INSTALL_CLI_CLAUDE=no \
 INSTALL_CLI_HERDR=no \
 INSTALL_CLI_TOKLESS=yes \
 CLI_TOKLESS_INSTALL_CMD="mkdir -p \$HOME/.local/bin && printf '#!/bin/sh\necho tokless-configured\n' > \$HOME/.local/bin/tokless && chmod +x \$HOME/.local/bin/tokless && exit 1" \
-  bash -c 'printf "y\n" | /work/vps/install.sh --phase 6 --only agents-cli --force-interactive' >"$OUT_J_TOKLESS" 2>&1
+  bash -c 'printf "n\nn\ny\n" | /work/vps/install.sh --phase 6 --only agents-cli --force-interactive' >"$OUT_J_TOKLESS" 2>&1
 assert_ok "Tokless post-install recovery exits 0" test "$?" -eq 0
 assert_grep "Tokless post-install recovery detects installed binary" 'binary was installed, but its post-install interactive setup did not finish cleanly' "$OUT_J_TOKLESS"
 assert_grep "Tokless post-install recovery runs tokless directly and succeeds" '\[OK\] tokless \(tokless\) configured\.' "$OUT_J_TOKLESS"
@@ -2303,6 +2434,89 @@ assert_ok "L6b: Rejects Zip-Slip path traversal archive" bash -c '
   mkdir -p /tmp/test_ob_l6
   ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-zipslip.zip" /tmp/test_ob_l6 >/dev/null 2>&1 &&
   test ! -f /tmp/pwned_zipslip.txt
+'
+
+rm -f /tmp/pwned_tarslip_abs.txt /tmp/pwned_tarslip_rel.txt
+rm -rf /tmp/test_ob_l6_dir_sym /tmp/test_ob_l6_tar_ok
+mkdir -p /tmp/test_ob_l6_dir_sym
+ln -s /etc/hostname /tmp/test_ob_l6_dir_sym/host_leak.txt
+python3 - <<'PY'
+import io, tarfile
+
+# Malicious tar with relative traversal
+with tarfile.open("/tmp/test_ob_imports/evil-tarslip-rel.tar.gz", "w:gz") as tf:
+    ti = tarfile.TarInfo("../../pwned_tarslip_rel.txt")
+    data = b"evil-rel"
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+
+# Malicious tar with absolute path (caught by lstrip("./") bug previously)
+with tarfile.open("/tmp/test_ob_imports/evil-tarslip-abs.tar.gz", "w:gz") as tf:
+    ti = tarfile.TarInfo("/tmp/pwned_tarslip_abs.txt")
+    data = b"evil-abs"
+    ti.size = len(data)
+    tf.addfile(ti, io.BytesIO(data))
+
+# Malicious tar with FIFO special file
+with tarfile.open("/tmp/test_ob_imports/evil-fifo.tar", "w") as tf:
+    ti = tarfile.TarInfo("data/pipe")
+    ti.type = tarfile.FIFOTYPE
+    tf.addfile(ti)
+
+# Valid tar.gz with ./data/openbot.db prefix
+with tarfile.open("/tmp/test_ob_imports/valid-dot-prefix.tar.gz", "w:gz") as tf:
+    d_root = tarfile.TarInfo("./")
+    d_root.type = tarfile.DIRTYPE
+    tf.addfile(d_root)
+    d_data = tarfile.TarInfo("./data")
+    d_data.type = tarfile.DIRTYPE
+    tf.addfile(d_data)
+    f_db = tarfile.TarInfo("./data/openbot.db")
+    db_bytes = b"sqlite-dot-tar-db\n"
+    f_db.size = len(db_bytes)
+    tf.addfile(f_db, io.BytesIO(db_bytes))
+PY
+
+assert_ok "L6c: Rejects relative Tar-Slip traversal archive" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-tarslip-rel.tar.gz" /tmp/test_ob_l6 >/dev/null 2>&1 &&
+  test ! -f /tmp/pwned_tarslip_rel.txt
+'
+assert_ok "L6d: Rejects absolute-path Tar-Slip archive" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-tarslip-abs.tar.gz" /tmp/test_ob_l6 >/dev/null 2>&1 &&
+  test ! -f /tmp/pwned_tarslip_abs.txt
+'
+assert_ok "L6e: Rejects FIFO special file in tar archive" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "/tmp/test_ob_imports/evil-fifo.tar" /tmp/test_ob_l6 >/dev/null 2>&1
+'
+assert_ok "L6f: Valid ./data tar.gz archive imports cleanly" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6_tar_ok
+  _openbot_stage_or_extract_import "/tmp/test_ob_imports/valid-dot-prefix.tar.gz" /tmp/test_ob_l6_tar_ok >/dev/null 2>&1 &&
+  grep -qx "sqlite-dot-tar-db" /tmp/test_ob_l6_tar_ok/workspace/data/openbot.db
+'
+assert_ok "L6g: Rejects symlink inside directory import" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_stage_or_extract_import "/tmp/test_ob_l6_dir_sym" /tmp/test_ob_l6 >/dev/null 2>&1
+'
+assert_ok "L6h: Rejects curl @file / cookie-file read flags" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  mkdir -p /tmp/test_ob_l6
+  ! _openbot_download_from_curl_or_url "curl -H @/etc/hostname file:///tmp/test_ob_imports/my-server.zip" /tmp/test_ob_l6/dl >/dev/null 2>&1 &&
+  ! _openbot_download_from_curl_or_url "curl -b /etc/hostname file:///tmp/test_ob_imports/my-server.zip" /tmp/test_ob_l6/dl >/dev/null 2>&1 &&
+  ! _openbot_download_from_curl_or_url "curl --data-urlencode foo@/etc/hostname file:///tmp/test_ob_imports/my-server.zip" /tmp/test_ob_l6/dl >/dev/null 2>&1
 '
 
 # ---------------------------------------------------------------------------

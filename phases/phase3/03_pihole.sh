@@ -40,6 +40,7 @@ pihole_check() {
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   grep -Fq 'FTLCONF_dns_listeningMode' "${dir}/docker-compose.yml" || return 1
   grep -Fq 'pihole-root-redirect' "${dir}/docker-compose.yml" || return 1
+  ! grep -Eq '^[[:space:]]*-[[:space:]]*internal-net' "${dir}/docker-compose.yml" || return 1
   [[ -f "${dir}/.env" ]] || return 1
 
   local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
@@ -99,7 +100,6 @@ pihole_apply() {
   export TAILSCALE_IP="$ts_ip"
   export VPS_TIMEZONE="${VPS_TIMEZONE:-UTC}"
   export TRAEFIK_NET_NAME="${TRAEFIK_NET_NAME:-traefik-net}"
-  export INTERNAL_NET_NAME="${INTERNAL_NET_NAME:-internal-net}"
   export PIHOLE_IMAGE="${PIHOLE_IMAGE:-pihole/pihole:2026.11.0}"
   export PIHOLE_MEM_LIMIT="${PIHOLE_MEM_LIMIT:-384m}"
   export PIHOLE_SWAP_ADD="${PIHOLE_SWAP_ADD:-128m}"
@@ -138,7 +138,7 @@ pihole_apply() {
   fi
 
   render_env_file "${dir}/.env" \
-    TAILSCALE_IP VPS_TIMEZONE TRAEFIK_NET_NAME INTERNAL_NET_NAME \
+    TAILSCALE_IP VPS_TIMEZONE TRAEFIK_NET_NAME \
     PIHOLE_IMAGE PIHOLE_MEM_LIMIT PIHOLE_MEMSWAP_LIMIT \
     PIHOLE_DOMAIN TRAEFIK_CERT_RESOLVER PIHOLE_TRAEFIK_ENTRYPOINT \
     PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 \
@@ -174,7 +174,6 @@ EOF
       - ./etc-dnsmasq.d:/etc/dnsmasq.d
     networks:
       - traefik-net
-      - internal-net
     mem_limit: ${PIHOLE_MEM_LIMIT}
     memswap_limit: ${PIHOLE_MEMSWAP_LIMIT}
     labels:
@@ -193,9 +192,6 @@ networks:
   traefik-net:
     external: true
     name: ${TRAEFIK_NET_NAME}
-  internal-net:
-    external: true
-    name: ${INTERNAL_NET_NAME}
 EOF
   chmod 644 "${dir}/docker-compose.yml"
 

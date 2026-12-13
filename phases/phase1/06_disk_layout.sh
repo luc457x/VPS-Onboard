@@ -89,6 +89,46 @@ openbot_disk_status() {
   log_info "  Root (/) free: $root_avail (Linux reserve: ${LINUX_RESERVE_GB:-45}G)"
 }
 
+_OB_STOPPED_OPENBOT=0
+_OB_STOPPED_DIND=0
+
+_openbot_img_bytes() {
+  local img_path="$1"
+  if stat -c '%s' "$img_path" >/dev/null 2>&1; then
+    stat -c '%s' "$img_path"
+  else
+    wc -c < "$img_path" | tr -d '[:space:]'
+  fi
+}
+
+_openbot_stop_loop_containers() {
+  _OB_STOPPED_OPENBOT=0
+  _OB_STOPPED_DIND=0
+  cmd_exists docker || return 0
+  local running=""
+  running="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  if printf '%s\n' "$running" | grep -Fxq 'openbot'; then
+    _OB_STOPPED_OPENBOT=1
+    docker stop openbot >/dev/null 2>&1 || true
+  fi
+  if printf '%s\n' "$running" | grep -Fxq 'openbot-dind'; then
+    _OB_STOPPED_DIND=1
+    docker stop openbot-dind >/dev/null 2>&1 || true
+  fi
+}
+
+_openbot_start_loop_containers() {
+  cmd_exists docker || return 0
+  if [[ "${_OB_STOPPED_DIND:-0}" -eq 1 ]]; then
+    docker start openbot-dind >/dev/null 2>&1 || true
+  fi
+  if [[ "${_OB_STOPPED_OPENBOT:-0}" -eq 1 ]]; then
+    docker start openbot >/dev/null 2>&1 || true
+  fi
+  _OB_STOPPED_OPENBOT=0
+  _OB_STOPPED_DIND=0
+}
+
 openbot_disk_apply() {
   local size_spec="${_CURRENT_OPENBOT_SIZE:-$OPENBOT_DISK_SIZE}"
   local img_path="${OPENBOT_IMG_DIR}/openbot.img"
@@ -118,21 +158,58 @@ openbot_disk_apply() {
           log_err "Invalid size '${new_gb}' (expected positive integer GB)."
           return 1
         fi
-        local was_running=0
-        if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
-          was_running=1
-          docker stop openbot >/dev/null 2>&1 || true
-        fi
-        if ! umount "$mount_path"; then
-          log_err "Could not unmount ${mount_path} (in use); aborting resize safely."
-          [[ "$was_running" -eq 1 ]] && docker start openbot >/dev/null 2>&1 || true
+        local cur_bytes="" new_bytes=""
+        cur_bytes="$(_openbot_img_bytes "$img_path" 2>/dev/null || printf '0')"
+        new_bytes=$((new_gb * 1073741824))
+        if [[ ! "$cur_bytes" =~ ^[0-9]+$ ]] || (( new_bytes <= cur_bytes )); then
+          log_err "Refusing to shrink or keep same size (${new_gb}G <= current ${cur_size:-${cur_bytes}B}). Growing ext4 requires a strictly larger size."
           return 1
         fi
-        truncate -s "${new_gb}G" "$img_path" || { mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true; return 1; }
-        e2fsck -f -y "$img_path" >/dev/null 2>&1 || true
-        resize2fs "$img_path" >/dev/null || { mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true; return 1; }
-        mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || return 1
-        [[ "$was_running" -eq 1 ]] && docker start openbot >/dev/null 2>&1 || true
+        if [[ "${OPENBOT_SKIP_SPACE_CHECK:-0}" != "1" ]]; then
+          local avail_kb=""
+          if [[ -n "${OPENBOT_ROOT_AVAIL_GB:-}" && "${OPENBOT_ROOT_AVAIL_GB}" =~ ^[0-9]+$ ]]; then
+            avail_kb=$((OPENBOT_ROOT_AVAIL_GB * 1048576))
+          else
+            avail_kb="$(df -Pk "$(dirname "$img_path")" | awk 'NR==2 {print $4}')"
+          fi
+          local delta_kb=$(( (new_bytes - cur_bytes + 1023) / 1024 ))
+          if [[ -n "$avail_kb" && "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < delta_kb + 1048576 )); then
+            log_err "Insufficient free space in $(dirname "$img_path") to grow by $((delta_kb / 1024)) MiB (need >= 1 GiB host headroom)."
+            return 1
+          fi
+        fi
+        _openbot_stop_loop_containers
+        if ! umount "$mount_path"; then
+          log_err "Could not unmount ${mount_path} (in use); aborting resize safely."
+          _openbot_start_loop_containers
+          return 1
+        fi
+        if ! truncate -s "${new_gb}G" "$img_path"; then
+          mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true
+          _openbot_start_loop_containers
+          return 1
+        fi
+        local fsck_rc=0
+        e2fsck -f -p "$img_path" >/dev/null 2>&1 || fsck_rc=$?
+        if [[ "$fsck_rc" -gt 1 ]]; then
+          log_err "e2fsck reported uncorrected errors (exit ${fsck_rc}) on ${img_path}; aborting resize2fs."
+          mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true
+          _openbot_start_loop_containers
+          return 1
+        fi
+        if ! resize2fs "$img_path" >/dev/null; then
+          mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || true
+          _openbot_start_loop_containers
+          return 1
+        fi
+        if ! (mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path"); then
+          log_err "Resized ${img_path}, but failed to remount ${mount_path}."
+          return 1
+        fi
+        _openbot_start_loop_containers
+        if [[ -f "${ENV_FILE:-}" && "$DRY_RUN" != "1" && "${OPENBOT_DISK_GB:-auto}" =~ ^[1-9][0-9]*$ ]]; then
+          set_env_var "OPENBOT_DISK_GB" "$new_gb" "$ENV_FILE" || true
+        fi
         log_ok "Resized OpenBot loop image to ${new_gb}G safely."
         return 0
         ;;
@@ -143,11 +220,10 @@ openbot_disk_apply() {
           log_skip "OpenBot loop image rebuild cancelled."
           return 0
         fi
-        if cmd_exists docker && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
-          docker stop openbot >/dev/null 2>&1 || true
-        fi
+        _openbot_stop_loop_containers
         if ! umount "$mount_path"; then
           log_err "Could not unmount ${mount_path}; refusing to delete active loop image."
+          _openbot_start_loop_containers
           return 1
         fi
         safe_remove_file "$img_path" "rebuilding OpenBot loop image" || return 1

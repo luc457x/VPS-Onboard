@@ -56,6 +56,9 @@ prometheus_check() {
     ! grep -Fq 'traefik.enable=true' "${dir}/docker-compose.yml" || return 1
   fi
 
+  ! grep -Fq '/var/run:/var/run:ro' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'no-new-privileges:true' "${dir}/docker-compose.yml" || return 1
+
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'prometheus' || return 1
   fi
@@ -391,6 +394,8 @@ services:
     image: ${PROMETHEUS_IMAGE}
     container_name: prometheus
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -444,6 +449,8 @@ EOF
     image: ${NODE_EXPORTER_IMAGE}
     container_name: node_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -460,6 +467,8 @@ EOF
     image: ${CADVISOR_IMAGE}
     container_name: cadvisor
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -468,7 +477,7 @@ EOF
       - "--disable_metrics=percpu,sched,tcp,udp,disk,diskIO,hugetlb,referenced_memory,cpu_topology,resctrl"
     volumes:
       - /:/rootfs:ro
-      - /var/run:/var/run:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
     networks:
@@ -480,6 +489,8 @@ EOF
     image: ${POSTGRES_EXPORTER_IMAGE}
     container_name: postgres_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
       DATA_SOURCE_URI: postgres:5432/postgres?sslmode=disable
@@ -494,6 +505,8 @@ EOF
     image: ${REDIS_EXPORTER_IMAGE}
     container_name: redis_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
       REDIS_ADDR: redis://redis:6379

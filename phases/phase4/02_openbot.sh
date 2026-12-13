@@ -148,8 +148,14 @@ while i < len(tokens):
             print(f"Flag '{tok}' requires a value.", file=sys.stderr)
             sys.exit(1)
         val = tokens[i + 1]
-        if tok in ("-d", "--data") and val.startswith("@"):
-            print("Rejected file-reading @ argument in curl --data.", file=sys.stderr)
+        if tok in ("-d", "--data", "-H", "--header") and val.startswith("@"):
+            print(f"Rejected file-reading @ argument in curl {tok}.", file=sys.stderr)
+            sys.exit(1)
+        if tok == "--data-urlencode" and (val.startswith("@") or re.match(r"^[^=]*@", val)):
+            print(f"Rejected file-reading @ argument in curl {tok}.", file=sys.stderr)
+            sys.exit(1)
+        if tok in ("-b", "--cookie") and "=" not in val:
+            print(f"Rejected cookie-file argument in curl {tok} (inline name=value only).", file=sys.stderr)
             sys.exit(1)
         safe_flags.extend([tok, val])
         i += 2
@@ -294,6 +300,11 @@ if kind == "unknown":
 
 unpacked = os.path.join(tmp_work, "unpacked")
 os.makedirs(unpacked, exist_ok=True)
+unpacked_real = os.path.realpath(unpacked)
+
+def is_within_unpacked(rel_path: str) -> bool:
+    target = os.path.realpath(os.path.join(unpacked_real, rel_path))
+    return target == unpacked_real or target.startswith(unpacked_real + os.sep)
 
 if kind == "zip":
     try:
@@ -305,11 +316,12 @@ if kind == "zip":
             for info in infos:
                 name = info.filename
                 if name.endswith("/"):
-                    if not is_safe_relpath(name.rstrip("/")):
+                    stripped = name.rstrip("/")
+                    if stripped and (not is_safe_relpath(stripped) or not is_within_unpacked(stripped)):
                         print(f"Unsafe path in ZIP archive: {name}", file=sys.stderr)
                         sys.exit(1)
                     continue
-                if not is_safe_relpath(name):
+                if not is_safe_relpath(name) or not is_within_unpacked(name):
                     print(f"Unsafe path in ZIP archive: {name}", file=sys.stderr)
                     sys.exit(1)
                 mode = info.external_attr >> 16
@@ -338,25 +350,44 @@ elif kind in ("tar.gz", "tar", "tar.zst"):
                 print("Tar archive is empty.", file=sys.stderr)
                 sys.exit(1)
             for m in members:
-                clean_m = m.name.lstrip("./")
-                if not clean_m:
+                raw_name = m.name
+                if "\x00" in raw_name or raw_name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw_name):
+                    print(f"Unsafe path in tar archive: {raw_name}", file=sys.stderr)
+                    sys.exit(1)
+                clean_m = raw_name
+                while clean_m.startswith("./"):
+                    clean_m = clean_m[2:]
+                clean_m = clean_m.rstrip("/")
+                if clean_m in ("", "."):
+                    if not m.isdir():
+                        print(f"Unsafe non-directory root entry in tar archive: {raw_name}", file=sys.stderr)
+                        sys.exit(1)
                     continue
-                if not is_safe_relpath(clean_m):
-                    print(f"Unsafe path in tar archive: {m.name}", file=sys.stderr)
+                if not is_safe_relpath(clean_m) or not is_within_unpacked(clean_m):
+                    print(f"Unsafe path in tar archive: {raw_name}", file=sys.stderr)
                     sys.exit(1)
-                if m.issym() or m.islnk():
-                    print(f"Rejected symlink/hardlink inside tar archive: {m.name}", file=sys.stderr)
+                if not (m.isfile() or m.isdir()):
+                    print(f"Rejected non-regular/symlink entry inside tar archive: {raw_name}", file=sys.stderr)
                     sys.exit(1)
-            tf.extractall(unpacked)
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(unpacked, filter="data")
+            else:
+                tf.extractall(unpacked)
     except tarfile.TarError as exc:
         print(f"Invalid tar archive: {exc}", file=sys.stderr)
         sys.exit(1)
 else:
-    # Directory input: copy safely into unpacked
+    # Directory input: reject symlinks and copy safely into unpacked
     entries = os.listdir(src_path)
     if not entries:
         print("Import directory is empty.", file=sys.stderr)
         sys.exit(1)
+    for root_d, dirs, files in os.walk(src_path, followlinks=False):
+        for entry_name in dirs + files:
+            full_entry = os.path.join(root_d, entry_name)
+            if os.path.islink(full_entry):
+                print(f"Rejected symlink inside import directory: {full_entry}", file=sys.stderr)
+                sys.exit(1)
     shutil.copytree(src_path, unpacked, dirs_exist_ok=True, symlinks=False)
 
 # Locate transfer manifest (root or 1 level deep)
@@ -414,13 +445,17 @@ os.makedirs(data_dest, exist_ok=True)
 
 existing_items = [e for e in os.listdir(data_dest) if e not in (".", "..")]
 if existing_items:
+    os.makedirs(archive_root, mode=0o700, exist_ok=True)
+    os.chmod(archive_root, 0o700)
     ob_arch_dir = os.path.join(archive_root, "openbot")
-    os.makedirs(ob_arch_dir, exist_ok=True)
+    os.makedirs(ob_arch_dir, mode=0o700, exist_ok=True)
+    os.chmod(ob_arch_dir, 0o700)
     ts = time.strftime("%Y%m%d%H%M%S")
     bak_tar = os.path.join(ob_arch_dir, f"data-pre-import-{ts}.tar.gz")
-    with tarfile.open(bak_tar, "w:gz") as tf:
-        tf.add(data_dest, arcname="data")
-    os.chmod(bak_tar, 0o600)
+    fd = os.open(bak_tar, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fobj:
+        with tarfile.open(fileobj=fobj, mode="w:gz") as tf:
+            tf.add(data_dest, arcname="data")
 
 shutil.copytree(data_src, data_dest, dirs_exist_ok=True)
 print("DATA_RESTORED")
@@ -574,6 +609,8 @@ openbot_check() {
   fi
   if _openbot_dind_enabled; then
     grep -Eq '^[[:space:]]*openbot_dind:' "${dir}/docker-compose.yml" || return 1
+    grep -Fq "${dir}/dind/certs/client:/certs/client:ro" "${dir}/docker-compose.yml" || return 1
+    grep -Fq '/workspace/.dind:ro,size=1m,mode=0000' "${dir}/docker-compose.yml" || return 1
   else
     ! grep -Eq '^[[:space:]]*openbot_dind:' "${dir}/docker-compose.yml" || return 1
   fi
@@ -781,18 +818,18 @@ openbot_apply() {
   if _openbot_dind_enabled; then
     mkdir -p \
       "${dir}/workspace/.dind/docker" \
-      "${dir}/workspace/.dind/certs/client" \
-      "${dir}/workspace/.dind/cli/bin" \
-      "${dir}/workspace/.dind/cli/cli-plugins" \
+      "${dir}/dind/certs/client" \
+      "${dir}/dind/cli/bin" \
+      "${dir}/dind/cli/cli-plugins" \
       "${dir}/workspace/data/.local/bin" || return 1
     chmod 755 \
-      "${dir}/workspace/.dind" \
-      "${dir}/workspace/.dind/certs" \
-      "${dir}/workspace/.dind/certs/client" \
-      "${dir}/workspace/.dind/cli" \
-      "${dir}/workspace/.dind/cli/bin" \
-      "${dir}/workspace/.dind/cli/cli-plugins" || return 1
-    chmod 700 "${dir}/workspace/.dind/docker" || return 1
+      "${dir}/dind" \
+      "${dir}/dind/certs" \
+      "${dir}/dind/certs/client" \
+      "${dir}/dind/cli" \
+      "${dir}/dind/cli/bin" \
+      "${dir}/dind/cli/cli-plugins" || return 1
+    chmod 700 "${dir}/workspace/.dind" "${dir}/workspace/.dind/docker" || return 1
     ln -sfn /opt/docker-cli/docker "${dir}/workspace/data/.local/bin/docker" || return 1
     if [[ "$(id -u)" -eq 0 ]]; then
       chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/data/.local" "${dir}/workspace/data/.local/bin" || return 1
@@ -883,9 +920,9 @@ EOF
 
   if _openbot_dind_enabled; then
     cat >> "$compose_file" <<EOF
-      - ${srv_root}/openbot/workspace/.dind/certs/client:/certs/client:ro
-      - ${srv_root}/openbot/workspace/.dind/cli/bin:/opt/docker-cli:ro
-      - ${srv_root}/openbot/workspace/.dind/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro
+      - ${srv_root}/openbot/dind/certs/client:/certs/client:ro
+      - ${srv_root}/openbot/dind/cli/bin:/opt/docker-cli:ro
+      - ${srv_root}/openbot/dind/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro
 EOF
   fi
 
@@ -896,6 +933,13 @@ EOF
       chown "${OPENBOT_UID}:${OPENBOT_GID}" "${dir}/workspace/gdrive" 2>/dev/null || true
     fi
     printf '      - %s:/workspace/gdrive:rslave\n' "$gdrive_mount" >> "$compose_file"
+  fi
+
+  if _openbot_dind_enabled; then
+    cat >> "$compose_file" <<'EOF'
+    tmpfs:
+      - /workspace/.dind:ro,size=1m,mode=0000
+EOF
   fi
 
   cat >> "$compose_file" <<'EOF'
@@ -966,8 +1010,8 @@ EOF
 EOF
     cat >> "$compose_file" <<EOF
       - ${srv_root}/openbot/workspace/.dind/docker:/var/lib/docker
-      - ${srv_root}/openbot/workspace/.dind/certs:/certs
-      - ${srv_root}/openbot/workspace/.dind/cli:/dind-cli
+      - ${srv_root}/openbot/dind/certs:/certs
+      - ${srv_root}/openbot/dind/cli:/dind-cli
       - ${srv_root}/openbot/workspace:/workspace
 EOF
     cat >> "$compose_file" <<'EOF'
@@ -1012,6 +1056,14 @@ EOF
   chmod 644 "$compose_file"
 
   compose_up_stack "$dir" "OpenBot" || return 1
+  if _openbot_dind_enabled; then
+    local legacy_sub=""
+    for legacy_sub in certs cli; do
+      if [[ -d "${dir}/workspace/.dind/${legacy_sub}" && ! -L "${dir}/workspace/.dind/${legacy_sub}" ]]; then
+        rm -rf "${dir}/workspace/.dind/${legacy_sub}" 2>/dev/null || true
+      fi
+    done
+  fi
   _openbot_apply_staged_transfer_in_container "$dir"
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     prune_old_archives "openbot" || true

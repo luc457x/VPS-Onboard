@@ -4,44 +4,50 @@ Modular orchestration framework, host hardening, memory governance, and producti
 
 # **1\. Repository File Tree & Extension Plan**
 
-Extend `/home/luc45/vps/` modularly without altering or refactoring existing Phase 1 or Phase 2 core logic:
+Modular repository layout:
 
 ```text
-/home/luc45/vps/
+VPS-Onboard/
 ├── .env.example                            # Version-controlled master config & prompt-override schema
 ├── BACKLOG.md                              # Tracked fixes & upcoming improvements
+├── README.md                               # Quick-start guide and CLI usage reference
 ├── SECURITY_REPORT.md                      # Static security review findings & controls
 ├── install-keys.sh                         # Standalone GitHub SSH authorized_keys installer helper
-├── install.sh                              # Extended entrypoint: loads .env, supports --phase 1|2|3|4|5|6, --skip-agents-cli
+├── install.sh                              # Extended entrypoint: loads .env, supports --phase 1|2|3|4|5|6, --only, --skip-agents-cli
 ├── lib/
 │   ├── common.sh                           # Safe .env parser, prompts, tz resolver, swap math, multi-file secret fallback
 │   ├── cleanup.sh                          # Interactive reconfiguration archiving & safe cleanup helpers
 │   └── compose.sh                          # Shared helpers: render/validate Compose, render_env_file(), health wait
 ├── phases/
 │   ├── phase1/                             # Base VPS Setup & Host Hardening
+│   │   ├── run.sh
 │   │   ├── 01_apt_upgrade.sh               # System apt-get update && apt-get upgrade with safe conffile defaults
 │   │   ├── 02_unattended_upgrades.sh       # Debian 13 trixie-security unattended-upgrades + apt-listchanges
 │   │   ├── 03_hostname.sh                  # Optional RFC 1123 hostname (hostnamectl + /etc/hosts 127.0.1.1 sync)
 │   │   ├── 04_timezone_ntp.sh              # VPS_TIMEZONE (default America/Sao_Paulo, OS fallback) + timesyncd
 │   │   ├── 05_swap.sh                      # Dynamic RAM-based swap (SWAP_MODE=full|half|quarter|skip|ask; recommended: full=8G)
 │   │   ├── 06_disk_layout.sh               # 45G Linux reserve + auto remainder OpenBot ext4 loop image & /srv tree
-│   │   ├── 07_ssh.sh                       # Unified: admin user (sudo/docker) -> SSH keys into that user -> key-only hardening -> guarded root lock
-│   │   ├── 08_network_firewall.sh          # Tailscale, Tailscale DNS & UFW allow-list
+│   │   ├── 07_ssh.sh                       # Unified: admin user (sudo; password required by default, docker group opt-in) -> SSH keys -> key-only hardening -> guarded root lock
+│   │   ├── 08_network_firewall.sh          # Tailscale (signed APT repo), Tailscale DNS & UFW allow-list
 │   │   └── 09_fail2ban.sh                  # systemd-backend sshd jail ignoring loopback & Tailscale CGNAT
 │   ├── phase2/
+│   │   ├── run.sh
 │   │   ├── 01_docker.sh                    # Docker CE + Compose, daemon.json local log driver, shared networks
 │   │   ├── 02_traefik.sh                   # Traefik v3 detection ("Do Not Touch" preserved) + Tailscale/Hostinger/Cloudflare TLS scaffold
 │   │   ├── 03_traefik_hardening.sh         # Additive middlewares.yml (tailscale-only@file, sec-headers@file) + ACME TLS sync
 │   │   └── 04_dns_records.sh               # Automatic Tailscale DNS A-record upsert via Hostinger or Cloudflare API
 │   ├── phase3/                             # Core Data, DNS & Observability (Portainer omitted)
+│   │   ├── run.sh
 │   │   ├── 01_postgres_pgvector.sh         # /srv/data/postgres + Windmill/App/pg_monitor roles + pgvector extension
 │   │   ├── 02_redis.sh                     # /srv/data/redis + password auth + maxmemory guardrail
 │   │   ├── 03_pihole.sh                    # /srv/infra/pihole + strict ${TAILSCALE_IP}:53 binding guard
 │   │   └── 04_prometheus_observability.sh  # /srv/infra/prometheus + exporters + Tailscale remote_write (60s scrape, 3d/2GB local)
 │   ├── phase4/                             # Application & AI Stack
+│   │   ├── run.sh
 │   │   ├── 01_windmill.sh                  # /srv/windmill (2 workers, optional LSP off by default, dual-route UI vs optional webhook, live DB role reconcile)
-│   │   └── 02_openbot.sh                   # /srv/openbot (single container, 4 GB RAM + 2 GB swap, import & optional GDrive bind)
+│   │   └── 02_openbot.sh                   # /srv/openbot (4 GB RAM + 2 GB swap, operational openbot_dind sidecar, import & optional GDrive bind)
 │   ├── phase5/                             # Automated Encrypted Cloudflare R2 Backups
+│   │   ├── run.sh
 │   │   ├── 01_restic_setup.sh              # Install restic, interactive R2 auth, init repo, deploy GFS backup/restore scripts
 │   │   └── 02_backup_timer.sh              # systemd GFS daily/weekly/monthly timers + 4 GB->3 GB monthly cap guard
 │   └── phase6/                             # Optional Interactive Agents CLI & Developer Tools (auto-skipped when unattended)
@@ -58,14 +64,14 @@ Extend `/home/luc45/vps/` modularly without altering or refactoring existing Pha
 
 * `/srv/infra/.env` (`root:root`, `chmod 600`): Canonical single source of truth on the host. Phase modules generate service-scoped `.env` files (`chmod 600`) without overwriting manual customizations.
 * `/srv/infra/.reconfig-archives/` (`chmod 700`): Timestamped backups of modified config files created during interactive reconfiguration (retaining `VPS_RECONFIG_KEEP_ARCHIVES=3` per component).
-* `/srv/infra/pihole/`: Contains Pi-hole Compose blueprint, `etc-pihole/`, and `etc-dnsmasq.d/`.
+* `/srv/infra/pihole/`: Contains Pi-hole Compose blueprint, service `.env` (`chmod 600`), `etc-pihole/`, and `etc-dnsmasq.d/`.
 * `/srv/infra/prometheus/`: Contains Prometheus + exporters Compose blueprint, `prometheus.yml`, service `.env` (`chmod 600`), optional `remote_write_password` (`chmod 600`), and `data/` TSDB blocks (3d / 2 GB local retention, excluded from Phase 5 offsite backups).
 * `/srv/infra/backup/`: Houses `run-backup.sh`, `restore-runbook.sh`, `excludes.txt`, and runtime log `/var/log/vps-backup.log`.
 * `/srv/data/postgres/`: Contains Compose definition, service `.env` (`chmod 600`), `initdb/` (roles, databases, and `pgvector` extension), `conf/postgresql.conf`, and `pgdata/`.
 * `/srv/data/redis/`: Contains Redis Compose definition, service `.env` (`chmod 600`), and persistent `data/` volume.
-* `/srv/traefik/`: Houses Compose blueprint, `conf/traefik.yml`, `dynamic/middlewares.yml`, and `acme/acme.json` (`chmod 600`).
-* `/srv/windmill/`: Contains Windmill stack Compose and `worker_logs/`.
-* `/srv/openbot/`: Contains OpenBot Compose blueprint, service `.env` (`chmod 600`), and isolated ext4 loopback mount point `/srv/openbot/workspace` (default `OPENBOT_DISK_GB=auto` = remaining disk after `45 GB` Linux `/` reserve and `8 GB` `/swapfile`, ~`42–47 GB` on a 100 GB VPS; excluded from Phase 5 offsite backups).
+* `/srv/traefik/`: Houses Compose blueprint, `.env` (`chmod 600`), `conf/traefik.yml`, `dynamic/` (`middlewares.yml`, optional `postgres-tcp.yml`, optional `apex-redirect.yml`), `.dns-records-synced`, and `acme/acme.json` (`chmod 600`).
+* `/srv/windmill/`: Contains Windmill stack Compose, service `.env` (`chmod 600`), and `worker_logs/`.
+* `/srv/openbot/`: Contains OpenBot Compose blueprint, service `.env` (`chmod 600`), `seccomp.json`, root-owned `dind/{certs,cli}/` DinD mTLS/CLI staging, and isolated ext4 loopback mount point `/srv/openbot/workspace` (default `OPENBOT_DISK_GB=auto` = remaining disk after `45 GB` Linux `/` reserve and `8 GB` `/swapfile`, ~`42–47 GB` on a 100 GB VPS; excluded from Phase 5 offsite backups).
 * `/srv/gdrive/` *(optional, Phase 6)*: rclone FUSE3 mountpoint for Google Drive `.agents` subfolder, optionally bind-mounted into OpenBot at `/workspace/gdrive:rslave`.
 
 ## 2. Master `.env.example` Schema & 8 GB RAM Budget Math
@@ -77,26 +83,27 @@ Host Physical RAM: **8,192 MiB (8 GB)** | Host Swap: **8,192 MiB (`SWAP_MODE=ful
 | Service / Component | Idle RAM | Hard Limit (`mem_limit`) | Swap Cushion (`SWAP_ADD`) | Total Ceiling (`memswap_limit`) | CPU Cap | Network Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Host OS + Tailscale + Dockerd** | ~450 MiB | Uncapped | N/A | Host Managed | Uncapped | Host / `tailscale0` |
-| **Traefik v3 Edge Proxy** | ~65 MiB | 256 MiB | 256 MiB | 512 MiB | Uncapped | `traefik-net` (`:80`, `:443`) + `socket-proxy-net` |
+| **Traefik v3 Edge Proxy** | ~65 MiB | 256 MiB | 256 MiB | 512 MiB | Uncapped | `traefik-net` + `internal-net` + `socket-proxy-net` (`:80`, `:443`, Tailscale `:5432`, `:8443–8445`) |
 | **Traefik Docker Socket Proxy (RO)** | ~10 MiB | 64 MiB | 64 MiB | 128 MiB | Uncapped | `socket-proxy-net` (`internal: true`, no ports) |
 | **PostgreSQL 16 + pgvector** | ~220 MiB | 768 MiB | 512 MiB | 1,280 MiB | Uncapped | `internal-net` (No public ports) |
 | **Redis 7 (`maxmemory 256mb`)** | ~25 MiB | 382 MiB | 128 MiB | 510 MiB | Uncapped | `internal-net` (No public ports) |
 | **Pi-hole DNS Server** | ~95 MiB | 384 MiB | 128 MiB | 512 MiB | Uncapped | `traefik-net` + `${TAILSCALE_IP}:53` |
-| **Prometheus (3d / 2 GB TSDB, 60s scrape)** | ~90 MiB | 384 MiB | 256 MiB | 640 MiB | Uncapped | `internal-net` (+ optional `${TAILSCALE_IP}:9090`) |
+| **Prometheus (3d / 2 GB TSDB, 60s scrape)** | ~90 MiB | 384 MiB | 256 MiB | 640 MiB | Uncapped | `internal-net` + `traefik-net` (+ optional `${TAILSCALE_IP}:9090`) |
 | **Node Exporter** | ~15 MiB | 64 MiB | 64 MiB | 128 MiB | Uncapped | `internal-net` only |
 | **cAdvisor (`--housekeeping_interval=60s`)** | ~45 MiB | 128 MiB | 64 MiB | 192 MiB | Uncapped | `internal-net` only |
 | **PostgreSQL Exporter (`pg_monitor` role)** | ~20 MiB | 64 MiB | 64 MiB | 128 MiB | Uncapped | `internal-net` only |
 | **Redis Exporter** | ~15 MiB | 64 MiB | 64 MiB | 128 MiB | Uncapped | `internal-net` only |
 | **Windmill Server** | ~130 MiB | 512 MiB | 512 MiB | 1,024 MiB | Uncapped | `traefik-net` + `internal-net` |
-| **Windmill Worker (`NUM=1`)** | ~160 MiB | 1,024 MiB | 1,024 MiB | 2,048 MiB | Uncapped | `internal-net` only |
-| **Windmill LSP (Optional)** | ~90 MiB | 384 MiB | 256 MiB | 640 MiB | Uncapped | `internal-net` only |
-| **OpenBot** | ~250 MiB | 4,096 MiB | 2,048 MiB | 6,144 MiB | Uncapped | `internal-net` (+ optional edge) |
-| **TOTALS** | **~1,680 MiB** | **8,574 MiB (Overcommit)** | **5,440 MiB** | **14,014 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
+| **Windmill Worker (`NUM_WORKERS=2`)** | ~220 MiB | 2,048 MiB | 1,024 MiB | 3,072 MiB | Uncapped | `internal-net` only |
+| **Windmill LSP** *(Opt-in, `WINDMILL_ENABLE_LSP=false`)* | *(~90 MiB)* | *(384 MiB)* | *(256 MiB)* | *(640 MiB)* | Uncapped | `internal-net` only *(excluded from default totals)* |
+| **OpenBot** | ~250 MiB | 4,096 MiB | 2,048 MiB | 6,144 MiB | Uncapped | `internal-net` + `openbot-dind-net` |
+| **OpenBot DinD (`OPENBOT_ENABLE_DIND=true`)** | ~100 MiB | 2,048 MiB | 1,024 MiB | 3,072 MiB | Uncapped | `openbot-dind-net` only |
+| **TOTALS (Default Stack)** | **~1,750 MiB** | **11,262 MiB (Overcommit)** | **6,208 MiB** | **17,470 MiB** | **Uncapped** | **Zero Public DB/DNS/Metrics Ports** |
 
 #### Budget Analysis
-* **Steady-State Footprint (~1.68 GB / 8.0 GB):** Leaves ~6.3 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
+* **Steady-State Footprint (~1.75 GB / 8.0 GB):** Leaves ~6.25 GB of unallocated physical RAM available for the Linux virtual memory manager, page caching, PostgreSQL shared/effective cache hits, and burst allocations without swapping.
 * **Split-Retention Observability:** Grafana is **not** deployed on the VPS. Prometheus runs lean with `3d` / `2GB` WAL-compressed local TSDB retention and a `60s` scrape interval, pushing samples via `remote_write` over the private Tailscale mesh (`100.64.0.0/10` / MagicDNS) to a local PC receiver (Prometheus `--web.enable-remote-write-receiver` or VictoriaMetrics) where Grafana provides long-term (`30d–180d+`) retention.
-* **Spike Safety & Zero Virtual-Memory Overcommit:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)** — exceeding the theoretical simultaneous peak of all containers (`14,014 MiB` / `13.69 GiB`) plus Host OS (`~450 MiB` → `~14.13 GiB` total). The single OpenBot container is capped at `4,096 MiB` (4 GB) physical RAM with an explicit `2,048 MiB` (2 GB) swap cushion (`memswap_limit: 6,144 MiB`), isolating transient compute spikes from the kernel Out-Of-Memory (OOM) killer while `vm.swappiness=10` keeps normal steady-state workloads in RAM.
+* **Spike Safety & Statistical Overcommit Headroom:** With `SWAP_MODE=full` (8 GB `/swapfile` created in Phase 1), total host virtual memory is **16,384 MiB (16.0 GiB)**. Simultaneous peak limits across all default containers sum to `17,470 MiB` (`11,262 MiB` RAM + `6,208 MiB` swap cushion), relying on statistical non-coincidence of peak bursts across `openbot` (`6 GiB`), `openbot_dind` (`3 GiB`), and `windmill_worker` (`3 GiB`), while `vm.swappiness=10` keeps normal steady-state workloads in RAM. Operators needing strict worst-case non-overcommit can tune down `OPENBOT_DIND_MEM_LIMIT` / `WINDMILL_WORKER_MEM_LIMIT` or set `OPENBOT_ENABLE_DIND=false`.
 
 ### 2.2 Complete `.env.example`
 
@@ -275,7 +282,7 @@ OPENBOT_SWAP_ADD=2g
 OPENBOT_CPUS=                           # Empty = uncapped CPU
 OPENBOT_EXPOSE_TRAEFIK=false            # Upstream OpenBot has no inbound HTTP UI (connects outbound via WebRTC to openbot.run/app)
 OPENBOT_DOMAIN=openbot.example.com
-OPENBOT_ENABLE_DIND=true                # true = isolated Docker-in-Docker sidecar (openbot-dind) on OpenBot's loop disk
+OPENBOT_ENABLE_DIND=true                # true = operational DinD sidecar (openbot-dind, privileged: true) for isolated nested containers; false = disable container creation
 OPENBOT_DIND_IMAGE=docker:29.10.2-dind  # Pinned multi-arch Docker-in-Docker image (never :latest or :dind)
 OPENBOT_DIND_MEM_LIMIT=2g               # RAM ceiling shared by openbot-dind + OpenBot's child containers
 OPENBOT_DIND_SWAP_ADD=1g                # Swap ceiling added on top of OPENBOT_DIND_MEM_LIMIT
@@ -424,6 +431,7 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
   * **Linux `/` Reserve (`LINUX_RESERVE_GB=45`):** Reserves `45 GB` on `/` for Debian 13, Docker images/layers, PostgreSQL + `pgvector`, Redis, Prometheus TSDB (`2 GB`), and `/tmp` backup staging.
   * **Host Swap (`/swapfile`):** `8 GB` allocated in `05_swap.sh` prior to disk layout.
   * **OpenBot Isolated Loop Image (`OPENBOT_DISK_GB=auto`):** When set to `auto` (default), dynamically allocates the remaining space on `/` after `LINUX_RESERVE_GB` (and the already-allocated `8 GB` `/swapfile`) — yielding `~47 GB` on a 100 GB volume (`~40–42 GB` on a ~93–95 GiB formatted VPS) — into `/var/lib/openbot-images/openbot.img` (`ext4`, mounted at `/srv/openbot/workspace`). Setting an explicit integer (e.g., `OPENBOT_DISK_GB=40`) overrides auto-calculation. If remaining free space is below `LINUX_RESERVE_GB`, aborts safely rather than starving `/`.
+  * **Interactive Reconfiguration:** Supports non-destructive ext4 growth (comparing exact image bytes to reject shrinking/equal sizes, verifying host free-space headroom, stopping `openbot` then `openbot-dind`, running `e2fsck -f -p` and `resize2fs`, and restarting containers in reverse order) or an explicit `REBUILD`-confirmed wipe & recreate.
 
 ### **7\. `07_ssh.sh` (Admin User \-\> SSH Keys \-\> Hardening \-\> Root Lock)**
 
@@ -441,7 +449,7 @@ The SSH block runs in the secure order **create login user \-\> add keys to that
 
 ### **9\. `09_fail2ban.sh`**
 
-* Evaluates `ENABLE_FAIL2BAN`. Installs `fail2ban`.  
+* Evaluates `ENABLE_FAIL2BAN`. Installs `fail2ban` and `python3-systemd` (for `backend = systemd` on Debian 13).  
 * Configures `/etc/fail2ban/jail.d/sshd.local`:
 
 ```
@@ -500,7 +508,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **2\. `02_redis.sh` (`/srv/data/redis`)**
 
-* Image: `redis:7-alpine`.  
+* Image: `redis:7.4.12-alpine` (`${REDIS_IMAGE}`).  
 * Network Isolation: Bound exclusively to `internal-net`. Zero published host ports.  
 * Memory Guards: Limits set to `mem_limit: 382m`, `memswap_limit: 510m`. Command sets runtime limits: `--maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "${REDIS_PASSWORD}"`.  
 * Storage: Persistent AOF volume mapped to `/srv/data/redis/data`.
@@ -509,7 +517,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 * IP Guard: Executes `tailscale ip -4` dynamically. Verifies the retrieved IP matches RFC 6598 CGNAT pattern `^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.`. If unverified or missing, halts with diagnostic error; never binds DNS to `0.0.0.0`.  
 * Port Binding: Binds strictly to `${TAILSCALE_IP}:53:53/tcp` and `${TAILSCALE_IP}:53:53/udp`.  
-* Edge Ingress: UI published via Traefik labels (`pihole` entrypoint `:8443` in Tailscale mode or `websecure` in custom mode) protected by `tailscale-only@file`, `sec-headers@file`, and `pihole-root-redirect@docker` (redirects `/` to `/admin/` so visiting the base URL never returns 404).  
+* Edge Ingress: Attached **only** to `traefik-net` (not `internal-net`); UI published via Traefik labels (`pihole` entrypoint `:8443` in Tailscale mode or `websecure` in custom mode) protected by `tailscale-only@file`, `sec-headers@file`, and `pihole-root-redirect@docker` (redirects `/` to `/admin/` so visiting the base URL never returns 404).  
 * Upstream DNS: Configures upstream resolvers to Cloudflare (`1.1.1.1`) and Quad9 (`9.9.9.9`).
 
 ### **4\. `04_prometheus_observability.sh` (`/srv/infra/prometheus`)**
@@ -521,7 +529,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
     * In interactive mode (`is_interactive`), prompts the user for the local PC receiver URL (and optional Basic Auth username/password) and persists them to `/srv/infra/.env` (`chmod 600`).
     * In `--non-interactive`, `--dry-run`, or if left blank, safely skips `remote_write` without failing or hanging stdin.
 * **Strict Security & Resource Constraints:**
-  * Exporters (`node_exporter`, `cadvisor` with `--housekeeping_interval=60s`, `postgres_exporter` using read-only `pg_monitor` role, `redis_exporter`) attach **only** to `internal-net` with zero `ports:` bindings and zero Traefik labels.
+  * Exporters (`node_exporter`, `cadvisor` with `--housekeeping_interval=60s` and narrowed `/var/run/docker.sock:/var/run/docker.sock:ro` mount instead of `/var/run`, `postgres_exporter` using read-only `pg_monitor` role, `redis_exporter`) attach **only** to `internal-net` with zero `ports:` bindings, zero Traefik labels, and `security_opt: [no-new-privileges:true]` across all 5 services.
   * Prometheus attaches to `internal-net`, optionally binds `${TAILSCALE_IP}:9090:9090` only when `PROMETHEUS_BIND_TAILSCALE_PORT=true` AND `TAILSCALE_IP` passes RFC 6598 `100.64.0.0/10` validation (aborts rather than binding `0.0.0.0:9090`), and when `PROMETHEUS_EXPOSE_TRAEFIK=true` (default) also joins `traefik-net` to expose the Prometheus UI on `${PROMETHEUS_TRAEFIK_ENTRYPOINT}` (`:8445` in Tailscale mode or `websecure` in custom mode) behind `tailscale-only@file,sec-headers@file`.
   * Every container defines explicit `mem_limit`, `memswap_limit` (`mem_limit + swap_add`), and `TZ=${VPS_TIMEZONE}`, with **no `cpus` cap**.
 
@@ -537,8 +545,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 * Downloads the official `nightly-labs/openbot` seccomp profile (`OPENBOT_SECCOMP_URL`) into `/srv/openbot/seccomp.json` and enforces `security_opt` (`seccomp=/srv/openbot/seccomp.json`, `no-new-privileges:true`), `shm_size: 1g`, and `stop_grace_period: 60s`. Upstream OpenBot has no inbound HTTP web UI (connects outbound via WebRTC to `openbot.run/app`), so `OPENBOT_EXPOSE_TRAEFIK` defaults to `false`.
 * Mounts `/srv/openbot/workspace/data:/data` (owned by `UID:GID 1000:1000` for the non-root container) and `/srv/openbot/workspace:/workspace`, so all OpenBot data and workspaces sit inside the dedicated Phase 1 `openbot.img` loop disk under a single hard disk ceiling. When Phase 6 Google Drive mount is active and `GDRIVE_BIND_OPENBOT=true`, also binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave` into the `openbot` service.  
-* **Isolated Docker-in-Docker Sidecar (`OPENBOT_ENABLE_DIND=true`):** Deploys a dedicated `openbot_dind` sidecar (`docker:29.10.2-dind`, `privileged: true`) on a private bridge network (`openbot-dind-net`) with mutual TLS (`DOCKER_TLS_VERIFY=1`, `DOCKER_HOST=tcp://openbot-dind:2376`, `DOCKER_CERT_PATH=/certs/client`), its daemon state stored under `/srv/openbot/workspace/.dind/docker` (mode `700`, inside the `openbot.img` loop disk), static Docker CLI + Compose plugins shared read-only into `openbot` (`/opt/docker-cli/docker` symlinked at `/data/.local/bin/docker`), and `host.docker.internal:host-gateway` for explicit host/Tailscale reachability. OpenBot **never** mounts the host `/var/run/docker.sock`, so host containers (`postgres`, `redis`, `traefik`, `windmill`, `pihole`, `prometheus`) remain invisible and untouchable.  
-* Server Import (`ENABLE_OPENBOT_IMPORT`, `OPENBOT_IMPORT_SOURCE`): Optionally stages and imports an existing OpenBot server archive/folder (local path, HTTP(S) URL, or `curl` command) into the container after startup.  
+* **Operational Docker-in-Docker Sidecar (`OPENBOT_ENABLE_DIND=true`):** Deploys a dedicated `openbot_dind` sidecar (`docker:29.10.2-dind`, `privileged: true`) on a private bridge network (`openbot-dind-net`) with mutual TLS (`DOCKER_TLS_VERIFY=1`, `DOCKER_HOST=tcp://openbot-dind:2376`, `DOCKER_CERT_PATH=/certs/client`), its daemon state stored under `/srv/openbot/workspace/.dind/docker` (mode `700`, inside the `openbot.img` loop disk), while mTLS certs and static Docker CLI + Compose plugins live outside `/workspace` under root-owned `/srv/openbot/dind/{certs,cli}` (mounted read-only into `openbot` at `/certs/client`, `/opt/docker-cli`, and `/usr/local/libexec/docker/cli-plugins`, with `/data/.local/bin/docker` symlinked) and `/workspace/.dind` shadowed inside `openbot` via a read-only `mode=0000` `tmpfs` mount. `host.docker.internal:host-gateway` provides explicit host/Tailscale reachability. OpenBot **never** mounts the host `/var/run/docker.sock`, keeping host containers (`postgres`, `redis`, `traefik`, `windmill`, `pihole`, `prometheus`) out of OpenBot's Docker namespace for operational isolation (note: because `openbot_dind` runs `privileged: true`, DinD provides operational namespace isolation rather than a kernel security boundary against an adversarial agent).  
+* Server Import (`ENABLE_OPENBOT_IMPORT`, `OPENBOT_IMPORT_SOURCE`): Optionally stages and imports an existing OpenBot server archive/folder (local path, HTTP(S) URL, or `curl` command) with strict tar/zip/directory path & symlink validation (`filter="data"`, `realpath` containment), `curl` `@file`/cookie-file rejection, and atomic `0600` pre-import backups of existing `/data`.  
 * Resource Governance:  
   * **`openbot`:** Capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
   * **`openbot_dind`:** Capped at `mem_limit: 2g` (`OPENBOT_DIND_MEM_LIMIT`) and `memswap_limit: 3g` (`OPENBOT_DIND_MEMSWAP_LIMIT`), uncapped CPU by default (`OPENBOT_DIND_CPUS` empty).
@@ -616,6 +624,9 @@ networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
+  traefik-net: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
+    external: true
+    name: ${TRAEFIK_NET_NAME}
 ```
 
 ## **5.2 Redis (`/srv/data/redis/docker-compose.yml`)**
@@ -650,6 +661,9 @@ networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
+  traefik-net: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
+    external: true
+    name: ${TRAEFIK_NET_NAME}
 ```
 
 ## **5.3 Pi-hole (`/srv/infra/pihole/docker-compose.yml`)**
@@ -668,35 +682,36 @@ services:
       FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
       FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
       FTLCONF_dns_listeningMode: ALL
+      # Optional (added when TRAEFIK_APEX_EXTERNAL_REDIRECT_URL is set on a custom BASE_DOMAIN):
+      # FTLCONF_dns_hosts: "${TAILSCALE_IP} ${PIHOLE_APEX_SPLIT_HOST}"
     volumes:
       - ./etc-pihole:/etc/pihole
       - ./etc-dnsmasq.d:/etc/dnsmasq.d
     networks:
       - traefik-net
-      - internal-net
     mem_limit: ${PIHOLE_MEM_LIMIT}
     memswap_limit: ${PIHOLE_MEMSWAP_LIMIT}
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.regex=^(https?://[^/]+)/?$"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.replacement=$${1}/admin/"
+      - "traefik.http.middlewares.pihole-root-redirect.redirectregex.permanent=false"
       - "traefik.http.routers.pihole.rule=Host(`${PIHOLE_DOMAIN}`)"
-      - "traefik.http.routers.pihole.entrypoints=websecure"
-      - "traefik.http.routers.pihole.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file"
+      - "traefik.http.routers.pihole.entrypoints=${PIHOLE_TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.pihole.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      - "traefik.http.routers.pihole.middlewares=tailscale-only@file,sec-headers@file,pihole-root-redirect@docker"
       - "traefik.http.services.pihole.loadbalancer.server.port=80"
 
 networks:
   traefik-net:
     external: true
     name: ${TRAEFIK_NET_NAME}
-  internal-net:
-    external: true
-    name: ${INTERNAL_NET_NAME}
 ```
 
 ## **5.4 Windmill (`/srv/windmill/docker-compose.yml`)**
 
-```
+```yaml
 services:
   windmill_server:
     image: ${WINDMILL_IMAGE}
@@ -705,6 +720,7 @@ services:
     environment:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable
+      BASE_URL: https://${WINDMILL_DOMAIN}
       WM_BASE_URL: https://${WINDMILL_DOMAIN}
       MODE: server
     networks:
@@ -712,19 +728,30 @@ services:
       - internal-net
     mem_limit: ${WINDMILL_SERVER_MEM_LIMIT}
     memswap_limit: ${WINDMILL_SERVER_MEMSWAP_LIMIT}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/version >/dev/null || wget -qO- http://127.0.0.1:8000/api/version >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${TRAEFIK_NET_NAME}"
       - "traefik.http.routers.windmill-admin.rule=Host(`${WINDMILL_DOMAIN}`)"
       - "traefik.http.routers.windmill-admin.entrypoints=websecure"
-      - "traefik.http.routers.windmill-admin.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.windmill-admin.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
       - "traefik.http.routers.windmill-admin.middlewares=tailscale-only@file,sec-headers@file"
       - "traefik.http.services.windmill.loadbalancer.server.port=8000"
+      # Optional (added when WINDMILL_PUBLIC_WEBHOOKS=true):
+      # - "traefik.http.routers.windmill-webhooks.rule=Host(`${WINDMILL_DOMAIN}`) && PathRegexp(`^/api/w/[^/]+/jobs/run/`)"
 
   windmill_worker:
     image: ${WINDMILL_IMAGE}
     container_name: windmill_worker
     restart: unless-stopped
+    depends_on:
+      windmill_server:
+        condition: service_healthy
     environment:
       TZ: ${VPS_TIMEZONE}
       DATABASE_URL: postgres://${WINDMILL_DB_USER}:${WINDMILL_DB_PASSWORD}@postgres:5432/${WINDMILL_DB_NAME}?sslmode=disable
@@ -738,16 +765,17 @@ services:
     mem_limit: ${WINDMILL_WORKER_MEM_LIMIT}
     memswap_limit: ${WINDMILL_WORKER_MEMSWAP_LIMIT}
 
-  windmill_lsp:
-    image: ${WINDMILL_LSP_IMAGE}
-    container_name: windmill_lsp
-    restart: unless-stopped
-    environment:
-      TZ: ${VPS_TIMEZONE}
-    networks:
-      - internal-net
-    mem_limit: ${WINDMILL_LSP_MEM_LIMIT}
-    memswap_limit: ${WINDMILL_LSP_MEMSWAP_LIMIT}
+  # Optional (included only when WINDMILL_ENABLE_LSP=true; false by default):
+  # windmill_lsp:
+  #   image: ${WINDMILL_LSP_IMAGE}
+  #   container_name: windmill_lsp
+  #   restart: unless-stopped
+  #   environment:
+  #     TZ: ${VPS_TIMEZONE}
+  #   networks:
+  #     - internal-net
+  #   mem_limit: ${WINDMILL_LSP_MEM_LIMIT}
+  #   memswap_limit: ${WINDMILL_LSP_MEMSWAP_LIMIT}
 
 networks:
   traefik-net:
@@ -777,20 +805,82 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
       GIT_AUTHOR_NAME: ${OPENBOT_GIT_NAME}
       GIT_AUTHOR_EMAIL: ${OPENBOT_GIT_EMAIL}
+      DOCKER_HOST: tcp://openbot-dind:2376
+      DOCKER_TLS_VERIFY: "1"
+      DOCKER_CERT_PATH: /certs/client
+    depends_on:
+      openbot_dind:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - /srv/openbot/workspace/data:/data
       - /srv/openbot/workspace:/workspace
+      - /srv/openbot/dind/certs/client:/certs/client:ro
+      - /srv/openbot/dind/cli/bin:/opt/docker-cli:ro
+      - /srv/openbot/dind/cli/cli-plugins:/usr/local/libexec/docker/cli-plugins:ro
       # Optional (added when Phase 6 GDrive mount is active and GDRIVE_BIND_OPENBOT=true):
       # - /srv/gdrive:/workspace/gdrive:rslave
+    tmpfs:
+      - /workspace/.dind:ro,size=1m,mode=0000
     networks:
       - internal-net
+      - openbot-dind-net
     mem_limit: ${OPENBOT_MEM_LIMIT}
     memswap_limit: ${OPENBOT_MEMSWAP_LIMIT}
+
+  openbot_dind:
+    image: ${OPENBOT_DIND_IMAGE}
+    container_name: openbot-dind
+    hostname: openbot-dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      TZ: ${VPS_TIMEZONE}
+      DOCKER_TLS_CERTDIR: /certs
+      DOCKER_TLS_SAN: DNS:openbot-dind,DNS:openbot_dind
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /dind-cli/bin /dind-cli/cli-plugins
+        cp -f /usr/local/bin/docker /dind-cli/bin/docker
+        if [ -d /usr/local/libexec/docker/cli-plugins ]; then
+          cp -f /usr/local/libexec/docker/cli-plugins/* /dind-cli/cli-plugins/ 2>/dev/null || true
+        fi
+        chmod -R a+rX /dind-cli
+        exec dockerd-entrypoint.sh "$$@"
+      - --
+    command:
+      - --log-driver=local
+      - --log-opt
+      - max-size=10m
+      - --log-opt
+      - max-file=3
+    volumes:
+      - /srv/openbot/workspace/.dind/docker:/var/lib/docker
+      - /srv/openbot/dind/certs:/certs
+      - /srv/openbot/dind/cli:/dind-cli
+      - /srv/openbot/workspace:/workspace
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /certs/client/cert.pem && test -x /dind-cli/bin/docker && DOCKER_HOST= docker info >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - openbot-dind-net
+    mem_limit: ${OPENBOT_DIND_MEM_LIMIT}
+    memswap_limit: ${OPENBOT_DIND_MEMSWAP_LIMIT}
 
 networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
+  openbot-dind-net:
+    driver: bridge
 ```
 
 ## **5.6 Prometheus \+ Exporters (`/srv/infra/prometheus/docker-compose.yml` & `prometheus.yml`)**
@@ -801,6 +891,8 @@ services:
     image: ${PROMETHEUS_IMAGE}
     container_name: prometheus
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -812,10 +904,21 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./data:/prometheus
+      # Optional (added when remote_write Basic Auth is configured):
+      # - ./remote_write_password:/etc/prometheus/remote_write_password:ro
     networks:
       - internal-net
+      - traefik-net # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
     mem_limit: ${PROMETHEUS_MEM_LIMIT}
     memswap_limit: ${PROMETHEUS_MEMSWAP_LIMIT}
+    labels: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
+      - "traefik.enable=true"
+      - "traefik.docker.network=${TRAEFIK_NET_NAME}"
+      - "traefik.http.routers.prometheus.rule=Host(`${PROMETHEUS_DOMAIN}`)"
+      - "traefik.http.routers.prometheus.entrypoints=${PROMETHEUS_TRAEFIK_ENTRYPOINT}"
+      - "traefik.http.routers.prometheus.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      - "traefik.http.routers.prometheus.middlewares=tailscale-only@file,sec-headers@file"
+      - "traefik.http.services.prometheus.loadbalancer.server.port=9090"
     # Optional (only when PROMETHEUS_BIND_TAILSCALE_PORT=true):
     # ports:
     #   - "${TAILSCALE_IP}:9090:9090"
@@ -824,6 +927,8 @@ services:
     image: ${NODE_EXPORTER_IMAGE}
     container_name: node_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -840,6 +945,8 @@ services:
     image: ${CADVISOR_IMAGE}
     container_name: cadvisor
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
     command:
@@ -848,7 +955,7 @@ services:
       - "--disable_metrics=percpu,sched,tcp,udp,disk,diskIO,hugetlb,referenced_memory,cpu_topology,resctrl"
     volumes:
       - /:/rootfs:ro
-      - /var/run:/var/run:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
     networks:
@@ -860,6 +967,8 @@ services:
     image: ${POSTGRES_EXPORTER_IMAGE}
     container_name: postgres_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
       DATA_SOURCE_URI: postgres:5432/postgres?sslmode=disable
@@ -874,6 +983,8 @@ services:
     image: ${REDIS_EXPORTER_IMAGE}
     container_name: redis_exporter
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       TZ: ${VPS_TIMEZONE}
       REDIS_ADDR: redis://redis:6379
@@ -887,6 +998,9 @@ networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
+  traefik-net: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
+    external: true
+    name: ${TRAEFIK_NET_NAME}
 ```
 
 `prometheus.yml` scrapes `prometheus` (`localhost:9090`), `node_exporter` (`node_exporter:9100`), `cadvisor` (`cadvisor:8080`), `postgres_exporter` (`postgres_exporter:9187`), `redis_exporter` (`redis_exporter:9121`), and `traefik` (`traefik:8082`) at `scrape_interval: 60s` (`scrape_timeout: 15s`), and includes `remote_write` with a lean `queue_config` (`capacity: 2500`, `max_shards: 4`, `min_shards: 1`, `max_samples_per_send: 500`, `batch_send_deadline: 30s`) when enabled.
@@ -904,7 +1018,7 @@ networks:
 
 ## **6.2 Backup Script Workflow (`/srv/infra/backup/run-backup.sh`)**
 
-1. During setup (`01_restic_setup.sh`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). At runtime, `run-backup.sh` imports `/srv/infra/.env` via `load_env_file` and verifies R2 credentials.  
+1. During setup (`01_restic_setup.sh`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). At runtime, `run-backup.sh` imports `/srv/infra/.env` via `load_env_file_safe` (no `source`/`eval`), acquires an exclusive `flock` lock (`$BACKUP_LOCK_FILE`), and verifies R2 credentials.  
 2. Exports AWS S3 API variables for Cloudflare R2 compatibility:  
    * `AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"`  
    * `AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"`  
@@ -918,7 +1032,7 @@ docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER}" --clean --if-exists >
 ```
 
 5. Executes encrypted, deduplicated restic backup tagged by GFS tier (`daily`, `weekly`, `monthly`) targeting state files:  
-   * Included: `/tmp/vps-backup-staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
+   * Included: `/tmp/vps-backup-staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/docker-compose.yml`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
    * Explicitly Excluded: `/srv/openbot` (ephemeral workspace code), `/srv/data/redis` (ephemeral caching), `/srv/infra/prometheus/data` (short-retention TSDB blocks), and `/var/lib/docker`.  
 6. Enforces GFS tier retention: keeps `BACKUP_KEEP_DAILY=6` daily snapshots and `BACKUP_KEEP_WEEKLY=3` weekly snapshots (promoting to weekly on `Fri 23:00` and monthly on `1st 01:00`).  
 7. Quota Cap Guard (`4 GiB → 3 GiB`): Queries current repository size via `restic stats --mode raw-data --json`. If repository size exceeds `R2_MAX_GB` (`4 GiB`), prunes oldest **monthly** snapshots one-by-one until size drops below `R2_PRUNE_TARGET_GB` (`3 GiB`) while preserving all daily and weekly snapshots, logging warnings/critical alerts to `/var/log/vps-backup.log`.
@@ -950,6 +1064,7 @@ restic restore latest --target /tmp/restore
 # 3. Restore secrets, configuration files, and certificates with strict permissions
 install -m 600 /tmp/restore/srv/infra/.env /srv/infra/.env
 install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.json
+cp -a /tmp/restore/srv/traefik/docker-compose.yml /srv/traefik/docker-compose.yml
 cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
 cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
 cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
@@ -993,7 +1108,7 @@ The automated containerized verification script executes inside a standard `debi
 
 ## **7.3 Phase 1 Host Hardening Verification**
 
-* **Test Case 3.1 (Admin User Provisioning):** Asserts creation of `ADMIN_USER` *before* any SSH key import (Suite C1), confirms presence in `/etc/sudoers.d/`, validates group memberships (`sudo`, `docker`), and that GitHub keys land in `/home/${ADMIN_USER}/.ssh/authorized_keys` (not `/root`).  
+* **Test Case 3.1 (Admin User Provisioning):** Asserts creation of `ADMIN_USER` *before* any SSH key import (Suite C1), confirms `0440` sudoers drop-in requiring a password by default (`ALL=(ALL:ALL) ALL`, no `NOPASSWD`), validates `sudo` group membership (and **absence** of the root-equivalent `docker` group by default), and verifies GitHub keys land in `/home/${ADMIN_USER}/.ssh/authorized_keys` (not `/root`).  
 * **Test Case 3.2 (SSH Root Lockdown Guard):** Simulates empty authorized keys; asserts the Phase 1 SSH block (`07_ssh.sh`, also reachable via `--only admin-user`) refuses to set `PermitRootLogin no`. Simulates valid key configuration; verifies `sshd -t` passes and root login is disabled.  
 * **Test Case 3.2b (System APT Update & Upgrade):** Validates `01_apt_upgrade.sh` runs `apt-get update` and `apt-get upgrade`, writes `$APT_UPGRADE_STAMP`, and skips idempotently (`[OK]`) on re-run when no packages are upgradable.  
 * **Test Case 3.3 (Debian 13 Unattended Upgrades):** Validates package installation and asserts `/etc/apt/apt.conf.d/52vps-onboard-security` matches Trixie distribution codename formats.  
@@ -1002,16 +1117,16 @@ The automated containerized verification script executes inside a standard `debi
 
 ## **7.4 Compose Topology & Resource Limit Verification**
 
-* **Test Case 4.1 (Compose Syntax & Schema):** Executes `docker compose config` across all modules (`/srv/data/postgres`, `/srv/data/redis`, `/srv/infra/pihole`, `/srv/windmill`, `/srv/openbot`). Asserts zero YAML schema errors.  
+* **Test Case 4.1 (Compose Syntax & Schema):** Parses and validates generated Compose YAML + `.env` (`chmod 600`) across all modules (`/srv/data/postgres`, `/srv/data/redis`, `/srv/infra/pihole`, `/srv/infra/prometheus`, `/srv/windmill`, `/srv/openbot`) in Python inside the `debian:13` container (alongside real `docker compose config -q` when Compose is present).  
 * **Test Case 4.2 (Zero Public DB Exposure & No CPU Caps):** Parses compiled configuration for `postgres` and `redis`. Asserts `ports:` definitions and Traefik labels do not exist, and confirms `cpus:` is unset on `postgres`.  
-* **Test Case 4.3 (Strict Pi-hole Binding):** Tests binding resolution with mock `TAILSCALE_IP=100.80.90.100`. Asserts port maps strictly to `100.80.90.100:53:53`. Runs secondary test with unset `TAILSCALE_IP` and verifies deployment aborts rather than binding `0.0.0.0:53`.  
+* **Test Case 4.3 (Strict Pi-hole Binding):** Tests binding resolution with mock `TAILSCALE_IP=100.80.90.100`. Asserts port maps strictly to `100.80.90.100:53:53` and `pihole` attaches only to `traefik-net` (not `internal-net`). Runs secondary test with unset `TAILSCALE_IP` and verifies deployment aborts rather than binding `0.0.0.0:53`.  
 * **Test Case 4.4 (Memory & Swap Ceiling Math):** Evaluates all compiled containers. Confirms exact formula equivalence: `memswap_limit == mem_limit + SWAP_ADD` across every service definition.  
-* **Test Case 4.5 (OpenBot Resource Caps):** Asserts that `openbot` enforces `mem_limit: 4g` (`4096 MiB`), `memswap_limit: 6g` (`6144 MiB`), and has no CPU limit assigned by default.  
-* **Test Case 4.6 (Traefik Middleware Isolation):** Confirms that all internal UIs (`traefik-dashboard` when `TRAEFIK_DASHBOARD_DOMAIN` is configured, `pihole`, `windmill-admin`) register the `tailscale-only@file` middleware label.
-* **Test Case 4.7 (Prometheus + Exporters Topology & Constraints):** Verifies `/srv/infra/prometheus/{docker-compose.yml,prometheus.yml,.env}` schema, `60s` scrape interval, `3d`/`2GB`/`--storage.tsdb.wal-compression` retention flags, `--housekeeping_interval=60s` on `cadvisor`, read-only `pg_monitor` role in `postgres/initdb/01-init-databases.sh`, zero `ports:` on exporters, no `cpus:` limits on Prometheus/exporters, and `memswap_limit == mem_limit + SWAP_ADD` across all 5 containers.
+* **Test Case 4.5 (OpenBot Resource Caps & DinD Isolation):** Asserts `openbot` enforces `mem_limit: 4g` (`4096 MiB`), `memswap_limit: 6g` (`6144 MiB`), `cpus` unset, `/srv/openbot/dind/{certs,cli}` read-only mounts, and `/workspace/.dind:ro,size=1m,mode=0000` `tmpfs` mask; verifies `openbot_dind` (`docker:29.10.2-dind`, `2048 MiB` RAM / `3072 MiB` ceiling, `openbot-dind-net` only, `.dind/docker` mode `0700`, zero host `docker.sock`); and tests `OPENBOT_ENABLE_DIND=false` opt-out.  
+* **Test Case 4.6 (Traefik Middleware Isolation):** Confirms that internal UIs (`traefik-dashboard`, `pihole` with `pihole-root-redirect`, `windmill-admin`, `prometheus`) register `tailscale-only@file` and `sec-headers@file`.
+* **Test Case 4.7 (Prometheus + Exporters Topology & Constraints):** Verifies `/srv/infra/prometheus/{docker-compose.yml,prometheus.yml,.env}` schema, `60s` scrape interval, `3d`/`2GB`/`--storage.tsdb.wal-compression` retention flags, `--housekeeping_interval=60s` and narrowed `/var/run/docker.sock:/var/run/docker.sock:ro` on `cadvisor` (never full `/var/run`), `no-new-privileges:true` across all 5 services, read-only `pg_monitor` role (`postgres_exporter`, avoiding reserved `pg_*` prefix) in `postgres/initdb/01-init-databases.sh`, zero `ports:` on exporters, `traefik-net` routing on `prometheus` only (plus `PROMETHEUS_EXPOSE_TRAEFIK=false` opt-out), no `cpus:` limits, and `memswap_limit == mem_limit + SWAP_ADD`.
 * **Test Case 4.8 (Strict Tailscale 9090 Binding Guard):** With `PROMETHEUS_BIND_TAILSCALE_PORT=true`, verifies deployment aborts non-zero if `TAILSCALE_IP` is unset/invalid and binds strictly to `${TAILSCALE_IP}:9090:9090` when valid.
 * **Test Case 4.9 (`remote_write` Missing `.env` Prompt Fallback):** Validates that `--non-interactive` with `PROMETHEUS_REMOTE_WRITE_ENABLED=yes` and empty `PROMETHEUS_REMOTE_WRITE_URL` safely skips `remote_write`; `--force-interactive` prompts for the local PC URL, persists it to `/srv/infra/.env` (`chmod 600`), and writes `remote_write:` to `prometheus.yml`; pre-configured Basic Auth writes a `chmod 600` `remote_write_password` file.
-* **Test Case 4.10 (DNS Auto-Sync & OpenBot Import):** Verifies Hostinger & Cloudflare Tailscale DNS A-record upsert (`04_dns_records.sh`) with idempotent `.dns-records-synced` skips, and OpenBot server import staging (`02_openbot.sh`, path/URL/curl).
+* **Test Case 4.10 (DNS Auto-Sync, Disk Resize & OpenBot Import Hardening):** Verifies Hostinger & Cloudflare Tailscale DNS A-record upsert (`04_dns_records.sh`) with idempotent `.dns-records-synced` skips; Suite C4 OpenBot loop-disk shrink/equal-size refusal, ordered `openbot`/`openbot-dind` stop/start around `umount`/`resize2fs`, and `REBUILD`; and Suite L (`L1–L6h`) OpenBot server import staging plus command-injection, Zip-Slip, relative/absolute Tar-Slip, FIFO tar entry, directory symlink, and `curl @file`/cookie-file rejection.
 
 ## **7.5 Phase 5 Backup, GFS Timers & Free-Tier Cap Verification**
 
@@ -1023,7 +1138,7 @@ The automated containerized verification script executes inside a standard `debi
 ## **7.6 Phase 6 Agents CLI, Google Drive Mount & Reconfiguration Verification**
 
 * **Test Case 6.1 (Pure Automated Skip):** Verifies that `--non-interactive` (default `ENABLE_AGENTS_CLI=ask`), `--skip-agents-cli` (even when `ENABLE_AGENTS_CLI=yes` and `INSTALL_CLI_*=yes`), and `ENABLE_AGENTS_CLI=no` all skip Phase 6 cleanly without invoking any CLI installer or hanging stdin.
-* **Test Case 6.2 (Interactive Per-Tool Select/Skip & Idempotency):** Using mocked `CLI_*_INSTALL_CMD` commands and `--force-interactive`, verifies opting into Phase 6 prompts individually for `Agy`, `Codex`, `ClaudeCode`, `herdr`, and `tokless`, installs only the selected tools, skips declined tools, and logs `[OK]` on idempotent re-run when a tool binary is already present.
-* **Test Case 6.3 (Google Drive FUSE Mount & OpenBot Bind):** Validates `02_gdrive_mount.sh` rclone configuration, systemd mount unit generation, and `/workspace/gdrive:rslave` bind integration in OpenBot.
+* **Test Case 6.2 (Interactive Per-Tool Select/Skip, PTY Recovery & Idempotency):** Using mocked `CLI_*_INSTALL_CMD` commands and `--force-interactive`, verifies opting into Phase 6 prompts individually for `Agy`, `Codex`, `ClaudeCode`, `herdr`, and `tokless`, installs only the selected tools, skips declined tools, recovers `tokless` when the binary installs before post-install setup fails (`su -P` PTY support), and logs `[OK]` on idempotent re-run when a tool binary is already present.
+* **Test Case 6.3 (Google Drive FUSE Mount & OpenBot Bind):** Validates `02_gdrive_mount.sh` rclone configuration (`chmod 600`, custom vs shared OAuth keys, raw/wrapped/base64 token paste, Option 2 SSH-tunnel `rclone config reconnect` without secret leaks), systemd unit (`--umask 007`, `--vfs-cache-mode full`), protected path checks, and `/workspace/gdrive:rslave` bind integration strictly on `openbot` (not `openbot_dind`).
 * **Test Case 6.4 (Interactive Reconfiguration & Safe Archive Cleanup):** Verifies `[OK]` → `[y/N]` reconfigure prompts across phases, archiving under `/srv/infra/.reconfig-archives/` (`VPS_RECONFIG_KEEP_ARCHIVES=3`), inline backup pruning, and zero data loss on persistent volumes.
 
