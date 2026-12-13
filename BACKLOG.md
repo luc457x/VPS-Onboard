@@ -67,7 +67,7 @@
   - Stop incrementing `COUNT_ERR` inside `pihole_apply` / `prometheus_apply` so successful interactive retries do not cause `install.sh` to exit `1`.
   - Replace plain `.bak` copies in `03_traefik_hardening.sh:305,358` and inline drop-in backups in `09_fail2ban.sh:43` with managed `archive_config_file` under `/srv/infra/.reconfig-archives/`.
 - [ ] **Review default memory budget caps & remaining doc/template sync** (`.env.example`, `install.sh`, `lib/common.sh`)
-  - Optionally tighten default `OPENBOT_DIND_MEM_LIMIT` / `WINDMILL_WORKER_MEM_LIMIT` if strict non-overcommit under 8 GB physical RAM is preferred (current `11,262 MiB` RAM + `6,208 MiB` swap budget math is documented in `SPEC.md` §2.1).
+  - Default stack (`OPENBOT_ENABLE_DIND` = false / opt-in) now fits within `16,384 MiB` total virtual memory (`9,214 MiB` RAM + `5,184 MiB` swap = `14,398 MiB`; enabling optional DinD reaches `17,470 MiB`, see `SPEC.md` §2.1). Review `WINDMILL_WORKER_MEM_LIMIT` / `OPENBOT_DIND_MEM_LIMIT` if strict non-overcommit is desired even when DinD is enabled.
   - Update `install.sh --list` Windmill description (`2 workers, optional LSP`) and `lib/common.sh:479-494` fallback `.env` template keys.
 
 ## Code Quality / Static Analysis

@@ -38,7 +38,7 @@ sudo ./install.sh --non-interactive --skip-agents-cli  # Unattended run using /s
 | **1** | APT upgrade, unattended-upgrades, hostname, timezone/NTP, swap, disk layout, SSH/sudo hardening, Tailscale, UFW, Fail2ban |
 | **2** | Docker Engine + `local` log driver + networks, Traefik v3 (non-root) + read-only socket proxy, middlewares/TLS, Hostinger/Cloudflare DNS records |
 | **3** | PostgreSQL 16 + `pgvector`, Redis 7, Pi-hole DNS (`${TAILSCALE_IP}:53`), Prometheus + exporters (`remote_write` over Tailscale) |
-| **4** | Windmill (server + 2 workers), OpenBot (+ operational DinD sidecar) |
+| **4** | Windmill (server + 2 workers), OpenBot (+ optional DinD sidecar) |
 | **5** | Encrypted Cloudflare R2 backups via `restic` + systemd daily/weekly/monthly GFS timers |
 | **6** | Optional interactive Agent CLIs (`agy`, `codex`, `claude`, `herdr`, `tokless`) and `rclone` Google Drive mount |
 
