@@ -177,25 +177,9 @@ should_run_module() {
   return 1
 }
 
-# Source shared helpers and phase runners
+# Source shared helpers first
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
-# shellcheck source=lib/cleanup.sh
-source "${SCRIPT_DIR}/lib/cleanup.sh"
-# shellcheck source=lib/compose.sh
-source "${SCRIPT_DIR}/lib/compose.sh"
-# shellcheck source=phases/phase1/run.sh
-source "${SCRIPT_DIR}/phases/phase1/run.sh"
-# shellcheck source=phases/phase2/run.sh
-source "${SCRIPT_DIR}/phases/phase2/run.sh"
-# shellcheck source=phases/phase3/run.sh
-source "${SCRIPT_DIR}/phases/phase3/run.sh"
-# shellcheck source=phases/phase4/run.sh
-source "${SCRIPT_DIR}/phases/phase4/run.sh"
-# shellcheck source=phases/phase5/run.sh
-source "${SCRIPT_DIR}/phases/phase5/run.sh"
-# shellcheck source=phases/phase6/run.sh
-source "${SCRIPT_DIR}/phases/phase6/run.sh"
 
 # Enforce root unless --dry-run
 if [[ "${EUID:-$(id -u)}" -ne 0 && "$DRY_RUN" != "1" ]]; then
@@ -217,7 +201,8 @@ else
   log_warn "/etc/os-release not found; cannot verify Debian 13."
 fi
 
-# Load / provision master .env safely
+# Load / provision master .env BEFORE sourcing cleanup/phase modules so .env values
+# are not shadowed by top-level `${VAR:-default}` declarations (caller env still wins).
 if [[ "$DRY_RUN" != "1" ]]; then
   ensure_env_file "$ENV_FILE"
   load_env_file "$ENV_FILE"
@@ -228,6 +213,24 @@ else
     load_env_file "$ENV_EXAMPLE_FILE"
   fi
 fi
+
+# Source remaining helpers and phase runners
+# shellcheck source=lib/cleanup.sh
+source "${SCRIPT_DIR}/lib/cleanup.sh"
+# shellcheck source=lib/compose.sh
+source "${SCRIPT_DIR}/lib/compose.sh"
+# shellcheck source=phases/phase1/run.sh
+source "${SCRIPT_DIR}/phases/phase1/run.sh"
+# shellcheck source=phases/phase2/run.sh
+source "${SCRIPT_DIR}/phases/phase2/run.sh"
+# shellcheck source=phases/phase3/run.sh
+source "${SCRIPT_DIR}/phases/phase3/run.sh"
+# shellcheck source=phases/phase4/run.sh
+source "${SCRIPT_DIR}/phases/phase4/run.sh"
+# shellcheck source=phases/phase5/run.sh
+source "${SCRIPT_DIR}/phases/phase5/run.sh"
+# shellcheck source=phases/phase6/run.sh
+source "${SCRIPT_DIR}/phases/phase6/run.sh"
 
 if should_run_phase "1" "phase1"; then
   run_phase1

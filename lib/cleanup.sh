@@ -3,10 +3,6 @@
 # Designed to be sourced after lib/common.sh under `set -uo pipefail`.
 # Never deletes persistent data directories, Let's Encrypt acme.json, or master .env.
 
-VPS_ARCHIVE_DIR="${VPS_ARCHIVE_DIR:-${SRV_ROOT:-/srv}/infra/.reconfig-archives}"
-VPS_RECONFIG_KEEP_ARCHIVES="${VPS_RECONFIG_KEEP_ARCHIVES:-3}"
-VPS_KEEP_INLINE_BACKUPS="${VPS_KEEP_INLINE_BACKUPS:-1}"
-
 COUNT_CLEANED="${COUNT_CLEANED:-0}"
 _VPS_RECONFIGURED_DOCKER="${_VPS_RECONFIGURED_DOCKER:-0}"
 _LAST_ARCHIVE_PATH=""
@@ -130,7 +126,7 @@ archive_config_file() {
 prune_old_archives() {
   local scope="${1:-}"
   local filename_prefix="${2:-}"
-  local keep="${3:-$VPS_RECONFIG_KEEP_ARCHIVES}"
+  local keep="${3:-${VPS_RECONFIG_KEEP_ARCHIVES:-3}}"
 
   [[ -n "$scope" ]] || return 0
   if [[ ! "$keep" =~ ^[0-9]+$ ]]; then
@@ -178,7 +174,7 @@ prune_old_archives() {
 # Retains the newest <keep_count> inline <target_file>.bak.* backups and safely removes older ones.
 prune_inline_backups() {
   local target_file="${1:-}"
-  local keep="${2:-$VPS_KEEP_INLINE_BACKUPS}"
+  local keep="${2:-${VPS_KEEP_INLINE_BACKUPS:-1}}"
 
   [[ -n "$target_file" ]] || return 0
   if [[ ! "$keep" =~ ^[0-9]+$ ]]; then
