@@ -572,7 +572,15 @@ _openbot_apply_staged_transfer_in_container() {
 }
 
 _openbot_dind_enabled() {
-  case "${OPENBOT_ENABLE_DIND:-true}" in
+  local val="${OPENBOT_ENABLE_DIND:-}"
+  if [[ -z "$val" || "${val,,}" == "ask" ]]; then
+    local dir=""
+    dir="$(openbot_dir)"
+    if [[ -f "${dir}/.env" ]]; then
+      val="$(load_env_var "OPENBOT_ENABLE_DIND" "${dir}/.env" 2>/dev/null || true)"
+    fi
+  fi
+  case "${val:-false}" in
     true|TRUE|yes|YES|1) return 0 ;;
     *) return 1 ;;
   esac
@@ -791,7 +799,7 @@ openbot_apply() {
   OPENBOT_MEMSWAP_LIMIT="$(calc_memswap_limit "$OPENBOT_MEM_LIMIT" "$OPENBOT_SWAP_ADD")" || return 1
   export OPENBOT_CPUS="${OPENBOT_CPUS:-}"
   export OPENBOT_EXPOSE_TRAEFIK="${OPENBOT_EXPOSE_TRAEFIK:-false}"
-  export OPENBOT_ENABLE_DIND="${OPENBOT_ENABLE_DIND:-true}"
+  export OPENBOT_ENABLE_DIND="${OPENBOT_ENABLE_DIND:-ask}"
   export OPENBOT_DIND_IMAGE="${OPENBOT_DIND_IMAGE:-docker:29.10.2-dind}"
   export OPENBOT_DIND_MEM_LIMIT="${OPENBOT_DIND_MEM_LIMIT:-2g}"
   export OPENBOT_DIND_SWAP_ADD="${OPENBOT_DIND_SWAP_ADD:-1g}"
@@ -813,6 +821,28 @@ openbot_apply() {
       export OPENBOT_ENABLE_DIND="false"
     fi
     [[ -f "${ENV_FILE:-}" ]] && set_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "$ENV_FILE" || true
+  else
+    case "${OPENBOT_ENABLE_DIND,,}" in
+      true|yes|y|1)
+        export OPENBOT_ENABLE_DIND="true"
+        ;;
+      false|no|n|0)
+        export OPENBOT_ENABLE_DIND="false"
+        ;;
+      *)
+        if prompt_yn_or_env \
+          "OPENBOT_ENABLE_DIND" \
+          "Enable optional Docker-in-Docker sidecar (openbot-dind, privileged: true) so OpenBot can run nested containers?" \
+          "Skip (default) to run OpenBot without DinD container creation."; then
+          export OPENBOT_ENABLE_DIND="true"
+        else
+          export OPENBOT_ENABLE_DIND="false"
+        fi
+        if [[ "$DRY_RUN" != "1" && -f "${ENV_FILE:-}" ]]; then
+          set_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "$ENV_FILE" || true
+        fi
+        ;;
+    esac
   fi
 
   if _openbot_dind_enabled; then

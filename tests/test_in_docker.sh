@@ -1617,6 +1617,7 @@ PROMETHEUS_BIND_TAILSCALE_PORT=false \
 ENABLE_WINDMILL=yes \
 WINDMILL_PUBLIC_WEBHOOKS=true \
 ENABLE_OPENBOT=yes \
+OPENBOT_ENABLE_DIND=yes \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 3,4 --non-interactive >/tmp/out_h_p34.log 2>&1
 assert_ok "Phase 3 & 4 blueprint generation exits 0" test "$?" -eq 0
@@ -1881,6 +1882,36 @@ assert_not_grep "OPENBOT_ENABLE_DIND=false omits DOCKER_HOST" 'DOCKER_HOST:' /tm
 assert_ok "OPENBOT_ENABLE_DIND=false removes /opt/docker-cli/docker symlink" test ! -L /tmp/test_srv/openbot/workspace/data/.local/bin/docker
 assert_not_grep "PROMETHEUS_EXPOSE_TRAEFIK=false omits traefik.enable=true" 'traefik\.enable=true' /tmp/test_srv/infra/prometheus/docker-compose.yml
 assert_not_grep "PROMETHEUS_EXPOSE_TRAEFIK=false omits traefik-net" 'traefik-net' /tmp/test_srv/infra/prometheus/docker-compose.yml
+
+# 4.5c Default OPENBOT_ENABLE_DIND=ask (false by default on Enter or --non-interactive; opt-in on y)
+rm -rf /tmp/test_ob_dind_default /tmp/test_ob_dind_enter /tmp/test_ob_dind_yes
+SRV_ROOT=/tmp/test_ob_dind_default \
+ENV_FILE=/tmp/test_ob_dind_default/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  /work/vps/install.sh --phase 4 --only openbot --non-interactive >/tmp/out_h_ob_dind_nonint.log 2>&1
+assert_ok "4.5c: OpenBot --non-interactive with default OPENBOT_ENABLE_DIND=ask exits 0" test "$?" -eq 0
+assert_not_grep "4.5c: --non-interactive default omits openbot_dind" '^[[:space:]]*openbot_dind:' /tmp/test_ob_dind_default/openbot/docker-compose.yml
+assert_not_grep "4.5c: --non-interactive default omits DOCKER_HOST" 'DOCKER_HOST:' /tmp/test_ob_dind_default/openbot/docker-compose.yml
+assert_grep "4.5c: --non-interactive default persists OPENBOT_ENABLE_DIND=false" '^OPENBOT_ENABLE_DIND=false$' /tmp/test_ob_dind_default/openbot/.env
+
+SRV_ROOT=/tmp/test_ob_dind_enter \
+ENV_FILE=/tmp/test_ob_dind_enter/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  bash -c 'printf "n\n\n" | /work/vps/install.sh --phase 4 --only openbot --force-interactive' >/tmp/out_h_ob_dind_enter.log 2>&1
+assert_ok "4.5c: Interactive Enter on DinD prompt exits 0" test "$?" -eq 0
+assert_not_grep "4.5c: Interactive Enter (default N) omits openbot_dind" '^[[:space:]]*openbot_dind:' /tmp/test_ob_dind_enter/openbot/docker-compose.yml
+assert_grep "4.5c: Interactive Enter persists OPENBOT_ENABLE_DIND=false in master .env" '^OPENBOT_ENABLE_DIND=false$' /tmp/test_ob_dind_enter/infra/.env
+
+SRV_ROOT=/tmp/test_ob_dind_yes \
+ENV_FILE=/tmp/test_ob_dind_yes/infra/.env \
+ENABLE_OPENBOT=yes \
+OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
+  bash -c 'printf "n\ny\n" | /work/vps/install.sh --phase 4 --only openbot --force-interactive' >/tmp/out_h_ob_dind_yes.log 2>&1
+assert_ok "4.5c: Interactive y on DinD prompt exits 0" test "$?" -eq 0
+assert_grep "4.5c: Interactive y enables openbot_dind service" '^[[:space:]]*openbot_dind:' /tmp/test_ob_dind_yes/openbot/docker-compose.yml
+assert_grep "4.5c: Interactive y persists OPENBOT_ENABLE_DIND=true in master .env" '^OPENBOT_ENABLE_DIND=true$' /tmp/test_ob_dind_yes/infra/.env
 
 # Test Case 4.5b: Legacy OPENBOT_IMAGE=openbot:latest migrates to pinned ghcr.io/nightly-labs/openbot:0.88.0
 rm -rf /tmp/test_openbot_migrate
@@ -2548,7 +2579,7 @@ SRV_ROOT=/tmp/test_ob_l1 \
 ENV_FILE=/tmp/test_ob_l1/infra/.env \
 ENABLE_OPENBOT=yes \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
-  bash -c 'printf "y\n/tmp/test_ob_imports/my-server.zip\n" | /work/vps/install.sh --phase 4 --only openbot --force-interactive' >"$OUT_L1" 2>&1
+  bash -c 'printf "y\n/tmp/test_ob_imports/my-server.zip\nn\n" | /work/vps/install.sh --phase 4 --only openbot --force-interactive' >"$OUT_L1" 2>&1
 assert_ok "L1: Interactive local .zip OpenBot import exits 0" test "$?" -eq 0
 assert_ok "L1: Staged my-server.zip under workspace/imports" test -f /tmp/test_ob_l1/openbot/workspace/imports/my-server.zip
 assert_ok "L1: Staged zip owned by 1000:1000" test "$(stat -c '%u:%g' /tmp/test_ob_l1/openbot/workspace/imports/my-server.zip)" = "1000:1000"
@@ -2755,6 +2786,7 @@ chmod +x /tmp/mock_gdrive_bin/rclone /tmp/mock_gdrive_bin/fusermount3 /tmp/mock_
 SRV_ROOT=/tmp/test_gdrive_m1 \
 ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
 ENABLE_OPENBOT=yes \
+OPENBOT_ENABLE_DIND=true \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 4 --only openbot --non-interactive >/dev/null 2>&1
 
@@ -2849,6 +2881,7 @@ ENV_FILE=/tmp/test_gdrive_m1/infra/.env \
 SYSTEMD_UNIT_DIR=/tmp/test_gdrive_m1/systemd \
 GDRIVE_MOUNT_PATH=/tmp/test_gdrive_m1/gdrive \
 ENABLE_OPENBOT=yes \
+OPENBOT_ENABLE_DIND=true \
 OPENBOT_SECCOMP_URL=file:///tmp/mock_openbot_seccomp.json \
   /work/vps/install.sh --phase 4 --only openbot --non-interactive >/dev/null 2>&1
 assert_grep "M3: OpenBot re-run preserves /workspace/gdrive:rslave bind" '/tmp/test_gdrive_m1/gdrive:/workspace/gdrive:rslave' /tmp/test_gdrive_m1/openbot/docker-compose.yml
