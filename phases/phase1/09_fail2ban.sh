@@ -9,9 +9,17 @@ FAIL2BAN_JAIL_FILE="${FAIL2BAN_JAIL_FILE:-/etc/fail2ban/jail.d/sshd.local}"
 fail2ban_check() {
   cmd_exists fail2ban-client || return 1
   [[ -f "$FAIL2BAN_JAIL_FILE" ]] || return 1
+  local ssh_port="${SSH_PORT:-22}"
+  if [[ "$ssh_port" =~ ^[0-9]+$ ]]; then
+    grep -Eq "^[[:space:]]*port[[:space:]]*=[[:space:]]*${ssh_port}([[:space:]]|$)" "$FAIL2BAN_JAIL_FILE" || return 1
+  fi
   grep -Eq '^[[:space:]]*backend[[:space:]]*=[[:space:]]*systemd' "$FAIL2BAN_JAIL_FILE" || return 1
   grep -Fq '100.64.0.0/10' "$FAIL2BAN_JAIL_FILE" || return 1
-  fail2ban-client -t >/dev/null 2>&1
+  fail2ban-client -t >/dev/null 2>&1 || return 1
+  if has_systemd; then
+    systemctl is-active --quiet fail2ban || return 1
+  fi
+  return 0
 }
 
 fail2ban_status() {
@@ -87,7 +95,8 @@ EOF
   fi
 
   if has_systemd; then
-    systemctl enable --now fail2ban || systemctl restart fail2ban || log_warn "Could not start fail2ban service."
+    systemctl enable fail2ban >/dev/null 2>&1 || true
+    service_reload_or_restart fail2ban || log_warn "Could not reload/restart fail2ban service."
   fi
   prune_inline_backups "$FAIL2BAN_JAIL_FILE" || true
   return 0

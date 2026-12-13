@@ -269,6 +269,10 @@ ssh_check() {
 
   printf '%s\n' "$effective_cfg" | grep -qx 'passwordauthentication no' || return 1
   printf '%s\n' "$effective_cfg" | grep -qx 'pubkeyauthentication yes' || return 1
+  local target_port="${SSH_PORT:-22}"
+  if [[ "$target_port" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$effective_cfg" | grep -qx "port ${target_port}" || return 1
+  fi
   return 0
 }
 
@@ -349,6 +353,7 @@ ssh_apply() {
       printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
       cat "$SSH_MAIN_CONF"
     } > "$tmp_main"
+    chmod 644 "$tmp_main"
     mv "$tmp_main" "$SSH_MAIN_CONF"
   fi
 
@@ -358,6 +363,7 @@ ssh_apply() {
     backup_file="$_LAST_ARCHIVE_PATH"
   fi
 
+  local ssh_port="${SSH_PORT:-22}"
   cat > "$SSH_HARDENING_CONF" <<'EOF'
 # Managed by Debian 13 VPS bootstrap script
 PubkeyAuthentication yes
@@ -365,8 +371,8 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 EOF
-  if [[ -n "${SSH_PORT:-}" && "${SSH_PORT}" != "22" && "${SSH_PORT}" =~ ^[0-9]+$ ]]; then
-    printf 'Port %s\n' "${SSH_PORT}" >> "$SSH_HARDENING_CONF"
+  if [[ -n "$ssh_port" && "$ssh_port" != "22" && "$ssh_port" =~ ^[0-9]+$ ]]; then
+    printf 'Port %s\n' "$ssh_port" >> "$SSH_HARDENING_CONF"
   fi
   chmod 644 "$SSH_HARDENING_CONF"
 
@@ -380,6 +386,18 @@ EOF
     return 1
   fi
 
+  # Proactively allow the configured SSH port in active UFW before reloading sshd
+  if [[ "$ssh_port" =~ ^[0-9]+$ ]] && cmd_exists ufw; then
+    local ufw_out=""
+    ufw_out="$(ufw status 2>/dev/null || true)"
+    if printf '%s\n' "$ufw_out" | grep -q '^Status: active'; then
+      if ! printf '%s\n' "$ufw_out" | grep -Eq "^${ssh_port}(/tcp)?([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]|$)"; then
+        log_info "Allowing SSH port ${ssh_port}/tcp in active UFW before reloading sshd..."
+        ufw allow "${ssh_port}/tcp" comment 'SSH' || return 1
+      fi
+    fi
+  fi
+
   service_reload_or_restart ssh || service_reload_or_restart sshd || return 1
 
   # Post-reload verification
@@ -387,6 +405,9 @@ EOF
   effective_cfg="$(sshd -T 2>/dev/null)" || return 1
   printf '%s\n' "$effective_cfg" | grep -qx 'passwordauthentication no' || return 1
   printf '%s\n' "$effective_cfg" | grep -qx 'pubkeyauthentication yes' || return 1
+  if [[ "$ssh_port" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$effective_cfg" | grep -qx "port ${ssh_port}" || return 1
+  fi
   prune_inline_backups "$SSH_HARDENING_CONF" || true
   prune_inline_backups "$SSH_MAIN_CONF" || true
   return 0
@@ -399,7 +420,8 @@ EOF
 #   1C. Key-only SSH hardening (PasswordAuthentication no)
 #   1D. Guarded root SSH lockdown (PermitRootLogin no)
 # ---------------------------------------------------------------------------
-SSH_ROOT_LOCK_CONF="${SSH_ROOT_LOCK_CONF:-/etc/ssh/sshd_config.d/99-vps-onboard-root.conf}"
+SSH_ROOT_LOCK_CONF="${SSH_ROOT_LOCK_CONF:-/etc/ssh/sshd_config.d/01-vps-onboard-root.conf}"
+SSH_LEGACY_ROOT_LOCK_CONF="${SSH_LEGACY_ROOT_LOCK_CONF:-/etc/ssh/sshd_config.d/99-vps-onboard-root.conf}"
 SUDOERS_DIR="${SUDOERS_DIR:-/etc/sudoers.d}"
 
 _SSH_TARGET_USER="${SUDO_USER:-root}"
@@ -440,9 +462,22 @@ _admin_sudoers_matches_policy() {
   fi
 }
 
+_admin_user_has_sudo_grant() {
+  local user="$1"
+  local sudoers_file="${SUDOERS_DIR}/90-vps-onboard-${user}"
+  if id -nG "$user" 2>/dev/null | grep -qw 'sudo'; then
+    return 0
+  fi
+  if [[ -f "$sudoers_file" ]] && grep -Eq "^${user}[[:space:]]+ALL=\(ALL(:ALL)?\)[[:space:]]+(NOPASSWD:)?ALL$" "$sudoers_file"; then
+    return 0
+  fi
+  return 1
+}
+
 _admin_user_can_sudo() {
   local user="$1"
   local sudoers_file="${SUDOERS_DIR}/90-vps-onboard-${user}"
+  _admin_user_has_sudo_grant "$user" || return 1
   if [[ -f "$sudoers_file" ]] && grep -Eq "^${user}[[:space:]]+ALL=\(ALL(:ALL)?\)[[:space:]]+NOPASSWD:ALL$" "$sudoers_file"; then
     return 0
   fi
@@ -621,6 +656,9 @@ admin_user_apply() {
 
 root_ssh_lock_check() {
   [[ -f "$SSH_ROOT_LOCK_CONF" ]] || return 1
+  if [[ "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" && -f "$SSH_LEGACY_ROOT_LOCK_CONF" ]]; then
+    return 1
+  fi
   cmd_exists sshd || return 1
   sshd -t >/dev/null 2>&1 || return 1
   local cfg=""
@@ -670,6 +708,11 @@ root_ssh_lock_apply() {
     return 1
   fi
 
+  if ! _admin_user_has_sudo_grant "$user"; then
+    log_err "Refusing to lock root SSH: admin user '${user}' does not have sudo privileges (anti-lockout guard)."
+    return 1
+  fi
+
   if ! _admin_user_can_sudo "$user"; then
     log_err "Refusing to lock root SSH: admin user '${user}' requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet (anti-lockout guard). Run 'passwd ${user}' first or set ADMIN_SUDO_NOPASSWD=true."
     return 1
@@ -697,13 +740,19 @@ root_ssh_lock_apply() {
       printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
       cat "$SSH_MAIN_CONF"
     } > "$tmp_main"
+    chmod 644 "$tmp_main"
     mv "$tmp_main" "$SSH_MAIN_CONF"
   fi
 
-  local backup_file=""
+  local backup_file="" legacy_backup=""
   if [[ -f "$SSH_ROOT_LOCK_CONF" ]]; then
     archive_config_file "$SSH_ROOT_LOCK_CONF" "ssh" inline || return 1
     backup_file="$_LAST_ARCHIVE_PATH"
+  fi
+  if [[ "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" && -f "$SSH_LEGACY_ROOT_LOCK_CONF" ]]; then
+    archive_config_file "$SSH_LEGACY_ROOT_LOCK_CONF" "ssh" inline || return 1
+    legacy_backup="$_LAST_ARCHIVE_PATH"
+    rm -f "$SSH_LEGACY_ROOT_LOCK_CONF" || return 1
   fi
 
   cat > "$SSH_ROOT_LOCK_CONF" <<'EOF'
@@ -712,37 +761,70 @@ PermitRootLogin no
 EOF
   chmod 644 "$SSH_ROOT_LOCK_CONF"
 
-  if ! sshd -t; then
-    log_err "sshd -t failed! Reverting ${SSH_ROOT_LOCK_CONF}."
+  _revert_root_lock_files() {
     if [[ -n "$backup_file" && -f "$backup_file" ]]; then
       mv "$backup_file" "$SSH_ROOT_LOCK_CONF"
     else
       rm -f "$SSH_ROOT_LOCK_CONF"
     fi
+    if [[ -n "$legacy_backup" && -f "$legacy_backup" && "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" ]]; then
+      mv "$legacy_backup" "$SSH_LEGACY_ROOT_LOCK_CONF"
+    fi
+  }
+
+  if ! sshd -t; then
+    log_err "sshd -t failed! Reverting ${SSH_ROOT_LOCK_CONF}."
+    _revert_root_lock_files
     return 1
   fi
 
-  service_reload_or_restart ssh || service_reload_or_restart sshd || return 1
+  service_reload_or_restart ssh || service_reload_or_restart sshd || {
+    _revert_root_lock_files
+    return 1
+  }
 
   local post_cfg=""
-  post_cfg="$(sshd -T 2>/dev/null)" || return 1
-  printf '%s\n' "$post_cfg" | grep -qx 'permitrootlogin no' || return 1
+  post_cfg="$(sshd -T 2>/dev/null || true)"
+  if ! printf '%s\n' "$post_cfg" | grep -qx 'permitrootlogin no'; then
+    log_err "Post-reload verification failed: 'sshd -T' does not report 'permitrootlogin no' (earlier drop-in may override ${SSH_ROOT_LOCK_CONF}). Reverting."
+    _revert_root_lock_files
+    service_reload_or_restart ssh || service_reload_or_restart sshd || true
+    return 1
+  fi
   prune_inline_backups "$SSH_ROOT_LOCK_CONF" || true
+  if [[ "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" ]]; then
+    prune_inline_backups "$SSH_LEGACY_ROOT_LOCK_CONF" 0 || true
+  fi
   return 0
 }
 
 root_ssh_unlock_apply() {
-  if [[ ! -f "$SSH_ROOT_LOCK_CONF" ]]; then
+  local has_lock=0 has_legacy=0
+  [[ -f "$SSH_ROOT_LOCK_CONF" ]] && has_lock=1
+  [[ "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" && -f "$SSH_LEGACY_ROOT_LOCK_CONF" ]] && has_legacy=1
+  if [[ "$has_lock" -eq 0 && "$has_legacy" -eq 0 ]]; then
     return 0
   fi
-  archive_config_file "$SSH_ROOT_LOCK_CONF" "ssh" || return 1
-  local backup_file="$_LAST_ARCHIVE_PATH"
-  rm -f "$SSH_ROOT_LOCK_CONF" || return 1
+
+  local backup_file="" legacy_backup=""
+  if [[ "$has_lock" -eq 1 ]]; then
+    archive_config_file "$SSH_ROOT_LOCK_CONF" "ssh" || return 1
+    backup_file="$_LAST_ARCHIVE_PATH"
+    rm -f "$SSH_ROOT_LOCK_CONF" || return 1
+  fi
+  if [[ "$has_legacy" -eq 1 ]]; then
+    archive_config_file "$SSH_LEGACY_ROOT_LOCK_CONF" "ssh" || return 1
+    legacy_backup="$_LAST_ARCHIVE_PATH"
+    rm -f "$SSH_LEGACY_ROOT_LOCK_CONF" || return 1
+  fi
 
   if ! sshd -t; then
-    log_err "sshd -t failed after removing ${SSH_ROOT_LOCK_CONF}! Reverting."
+    log_err "sshd -t failed after removing root SSH lock drop-in! Reverting."
     if [[ -n "$backup_file" && -f "$backup_file" ]]; then
       cp -a "$backup_file" "$SSH_ROOT_LOCK_CONF"
+    fi
+    if [[ -n "$legacy_backup" && -f "$legacy_backup" ]]; then
+      cp -a "$legacy_backup" "$SSH_LEGACY_ROOT_LOCK_CONF"
     fi
     return 1
   fi
@@ -753,6 +835,10 @@ root_ssh_unlock_apply() {
   fi
   prune_old_archives "ssh" "$(basename "$SSH_ROOT_LOCK_CONF")" || true
   prune_inline_backups "$SSH_ROOT_LOCK_CONF" 0 || true
+  if [[ "$SSH_LEGACY_ROOT_LOCK_CONF" != "$SSH_ROOT_LOCK_CONF" ]]; then
+    prune_old_archives "ssh" "$(basename "$SSH_LEGACY_ROOT_LOCK_CONF")" || true
+    prune_inline_backups "$SSH_LEGACY_ROOT_LOCK_CONF" 0 || true
+  fi
   log_ok "Re-enabled root SSH login (removed ${SSH_ROOT_LOCK_CONF})."
   return 0
 }

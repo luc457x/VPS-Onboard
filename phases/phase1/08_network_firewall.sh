@@ -178,7 +178,12 @@ ufw_check() {
   cmd_exists ufw || return 1
   local out=""
   out="$(ufw status 2>/dev/null)" || return 1
-  printf '%s\n' "$out" | grep -q '^Status: active'
+  printf '%s\n' "$out" | grep -q '^Status: active' || return 1
+  local p=""
+  for p in $(detect_ssh_ports); do
+    printf '%s\n' "$out" | grep -Eq "^${p}(/tcp)?([[:space:]]+\(v6\))?[[:space:]]+ALLOW([[:space:]]|$)" || return 1
+  done
+  return 0
 }
 
 ufw_show_status() {
