@@ -29,29 +29,25 @@
 
 ## High-Priority Bug Fixes (Phases 1–5)
 
-- [ ] **Fix `.env` load ordering vs top-level module defaults** (`install.sh`, `lib/cleanup.sh`, `phases/phase2/02_traefik.sh`)
-  - `install.sh` currently sources `lib/cleanup.sh` and `phases/phase*/run.sh` before calling `load_env_file "$ENV_FILE"`, causing top-level `${VAR:-default}` assignments (`TRAEFIK_DIR`, `TRAEFIK_ENV_FILE`, `VPS_RECONFIG_KEEP_ARCHIVES`, `VPS_KEEP_INLINE_BACKUPS`) to permanently shadow `/srv/infra/.env`.
-  - Load `/srv/infra/.env` immediately after `lib/common.sh` (or resolve defaults dynamically inside functions) and add regression tests in `tests/test_in_docker.sh`.
-- [ ] **Fix timezone subshell export & symlink alias idempotency** (`phases/phase1/04_timezone_ntp.sh`)
-  - `resolved_tz="$(resolve_vps_timezone "$ENV_FILE")"` runs in a subshell, dropping `export VPS_TIMEZONE="$tz"` so empty `VPS_TIMEZONE` falls back to `UTC` in `timezone_ntp_check` / `timezone_ntp_apply`.
-  - Fix `readlink -f /etc/localtime` check so timezone symlink aliases (e.g., `UTC` -> `Etc/UTC`) pass idempotency cleanly.
-- [ ] **Fix OpenSSH drop-in precedence, rollback, and sudo-group guard** (`phases/phase1/07_ssh.sh`)
-  - Rename `99-vps-onboard-root.conf` to sort before provider drop-ins such as `50-cloud-init.conf` (e.g., `01-vps-onboard-root.conf`, since OpenSSH is first-match-wins), with migration cleanup of any existing `99-vps-onboard-root.conf` and rollback if post-reload `sshd -T` fails.
-  - Ensure `_admin_user_can_sudo` verifies `sudo` group or sudoers rule membership in addition to password presence.
-- [ ] **Sync `SSH_PORT` changes across UFW & Fail2ban and fix Fail2ban reload** (`phases/phase1/07_ssh.sh`, `phases/phase1/08_network_firewall.sh`, `phases/phase1/09_fail2ban.sh`)
-  - Have `ufw_check` verify the configured `SSH_PORT` is allowed and `fail2ban_check` verify `port = ${SSH_PORT}` to prevent lockout when reconfiguring `SSH_PORT`.
-  - Replace `systemctl enable --now fail2ban || systemctl restart fail2ban` at `09_fail2ban.sh:90` with `service_reload_or_restart fail2ban` so reconfigured jail limits actually reload.
+- [x] **Fix `.env` load ordering vs top-level module defaults** (`install.sh`, `lib/cleanup.sh`, `phases/phase2/02_traefik.sh`)
+  - `install.sh` now loads `/srv/infra/.env` immediately after `lib/common.sh` (before `lib/cleanup.sh` and `phases/*`), and `lib/cleanup.sh` resolves archive retention defaults lazily inside functions so `.env` overrides take effect while caller env still wins.
+- [x] **Fix timezone subshell export & symlink alias idempotency** (`phases/phase1/04_timezone_ntp.sh`)
+  - `run_block_timezone_ntp` now exports `VPS_TIMEZONE="$resolved_tz"` in the parent shell, `timezone_ntp_check` compares canonical `readlink -f` zoneinfo targets (fixing `UTC` <-> `Etc/UTC` aliases), and `timezone_ntp_apply` rejects `..` path traversal.
+- [x] **Fix OpenSSH drop-in precedence, rollback, and sudo-group guard** (`phases/phase1/07_ssh.sh`)
+  - Renamed lock drop-in to `01-vps-onboard-root.conf` (with legacy `99-vps-onboard-root.conf` migration & rollback on `sshd -T` failure), `chmod 644` before `sshd_config` move, and updated `_admin_user_can_sudo` to require explicit `sudo` group / sudoers grant alongside password presence.
+- [x] **Sync `SSH_PORT` changes across UFW & Fail2ban and fix Fail2ban reload** (`phases/phase1/07_ssh.sh`, `phases/phase1/08_network_firewall.sh`, `phases/phase1/09_fail2ban.sh`)
+  - `ssh_apply` checks/allows the configured `SSH_PORT/tcp` in active UFW before reloading `sshd`, `ufw_check` verifies all `detect_ssh_ports` entries are allowed, `fail2ban_check` validates `port = ${SSH_PORT}`, and `fail2ban_apply` uses `service_reload_or_restart fail2ban`.
 - [ ] **Fix `.env` quote-escaping and Docker Compose `$` interpolation** (`lib/common.sh`, `lib/compose.sh`)
   - Properly escape/unescape quotes in `set_env_var` and `_parse_env_value` so JSON values with spaces (e.g., `GDRIVE_RCLONE_TOKEN`) round-trip without truncation.
   - Escape literal `$` -> `$$` (or single-quote values) in `render_env_file` so passwords containing `$` are not mangled by Docker Compose interpolation.
 
 ## Security & Backup Hardening (Follow-Up)
 
-- [ ] **Harden `run-backup.sh` `/tmp` paths and align `restore-runbook.sh`** (`phases/phase5/01_restic_setup.sh`, `SECURITY_REPORT.md` #19)
-  - Move `BACKUP_LOCK_FILE` from `/tmp/vps-backup.lock` to `/run/vps-backup.lock` (avoids Debian 13 `fs.protected_regular=2` silent lock bypass) and replace fixed `/tmp/vps-backup-staging` with `mktemp -d` under `/run/` or `/srv/infra/backup/` (`umask 077`).
-  - Fix `restore-runbook.sh`: restore `etc-pihole` (not only `etc-dnsmasq.d`), `mkdir -p` destination dirs before `install`/`cp`, `chown 65534:65534 /srv/infra/prometheus/data`, honor custom `POSTGRES_SUPERUSER`, and either include service `docker-compose.yml`/`.env` files in `run-backup.sh` or document running `install.sh` prior to restore.
-- [ ] **Restrict Traefik `tailscaled.sock` access via non-root UID + `TS_PERMIT_CERT_UID`** (`phases/phase2/02_traefik.sh`, `SECURITY_REPORT.md` #18)
-  - Avoid running internet-facing Traefik as UID 0 against host `tailscaled.sock` (`SO_PEERCRED` root LocalAPI trust); run as a dedicated non-root UID with `TS_PERMIT_CERT_UID` (and `CAP_NET_BIND_SERVICE` / unprivileged entrypoints).
+- [x] **Harden `run-backup.sh` `/tmp` paths and align `restore-runbook.sh`** (`phases/phase5/01_restic_setup.sh`, `SECURITY_REPORT.md` #19)
+  - Moved `BACKUP_LOCK_FILE` to `/run/vps-backup.lock` (failing loudly on lock open failure) and staging to `umask 077` root-only `/srv/infra/backup/.staging` (`BACKUP_DIR` `chmod 700`).
+  - Updated `restore-runbook.sh` with bare-VPS prerequisite notes, private `mktemp -d /srv/infra/backup/.restore.XXXXXX`, `mkdir -p` for destinations, `etc-pihole` + `/srv/traefik/.env` + Postgres `postgresql.conf`/`initdb` restore, `chown 65534:65534 /srv/infra/prometheus/data`, and custom `POSTGRES_SUPERUSER` support.
+- [x] **Restrict Traefik `tailscaled.sock` access via non-root UID + `TS_PERMIT_CERT_UID`** (`phases/phase2/02_traefik.sh`, `phases/phase2/03_traefik_hardening.sh`, `.env.example`, `SECURITY_REPORT.md` #18)
+  - Traefik now runs as `TRAEFIK_UID=65532` / `TRAEFIK_GID=65532` with `cap_drop: [ALL]` and `net.ipv4.ip_unprivileged_port_start=80`, owns `acme/` & `acme.json` (`0600`), and configures `tailscaled.service.d/10-vps-onboard-cert-uid.conf` (`TS_PERMIT_CERT_UID=65532`) in Tailscale mode.
 - [ ] **Long-term OpenBot DinD security boundary hardening** (`phases/phase4/02_openbot.sh`, `SECURITY_REPORT.md` #16)
   - Evaluate migrating `openbot_dind` to rootless DinD (`docker:29.10.2-dind-rootless`) or fronting DinD with a filtering API proxy that blocks `--privileged`, `--pid=host`, `--net=host`, and host `--device` mounts.
 - [ ] **Eliminate secret-file creation TOCTOU windows & harden `install-keys.sh`** (`phases/phase2/02_traefik.sh`, `phases/phase3/04_prometheus_observability.sh`, `phases/phase6/02_gdrive_mount.sh`, `install-keys.sh`, `SECURITY_REPORT.md` #20)
@@ -69,19 +65,19 @@
 - [ ] **Clean up minor check/counter/backup hygiene issues** (`phases/phase3/01_postgres_pgvector.sh`, `phases/phase3/03_pihole.sh`, `phases/phase3/04_prometheus_observability.sh`, `phases/phase2/03_traefik_hardening.sh`, `phases/phase1/09_fail2ban.sh`)
   - Remove archive/cleanup side effects from read-only `postgres_check()` (`01_postgres_pgvector.sh:22-25`).
   - Stop incrementing `COUNT_ERR` inside `pihole_apply` / `prometheus_apply` so successful interactive retries do not cause `install.sh` to exit `1`.
-  - Replace plain `.bak` copies in `03_traefik_hardening.sh:291,328` and inline drop-in backups in `09_fail2ban.sh:35` with managed `archive_config_file` under `/srv/infra/.reconfig-archives/`.
-- [ ] **Review 8 GB RAM budget caps & fix documentation drift** (`.env.example`, `install.sh`, `README.md`, `lib/common.sh`)
-  - Re-verify aggregate container `mem_limit` ceilings (~11.1 GB sum with DinD + 2 Windmill workers on an 8 GB RAM target) and document expected swap headroom clearly.
-  - Update `install.sh --list` Windmill description (`2 workers, optional LSP`), sync `README.md` file tree (`lib/cleanup.sh`, `04_dns_records.sh`, `install-keys.sh`), and update `lib/common.sh:479-494` fallback `.env` template keys.
+  - Replace plain `.bak` copies in `03_traefik_hardening.sh:305,358` and inline drop-in backups in `09_fail2ban.sh:43` with managed `archive_config_file` under `/srv/infra/.reconfig-archives/`.
+- [ ] **Review default memory budget caps & remaining doc/template sync** (`.env.example`, `install.sh`, `lib/common.sh`)
+  - Optionally tighten default `OPENBOT_DIND_MEM_LIMIT` / `WINDMILL_WORKER_MEM_LIMIT` if strict non-overcommit under 8 GB physical RAM is preferred (current `11,262 MiB` RAM + `6,208 MiB` swap budget math is documented in `SPEC.md` §2.1).
+  - Update `install.sh --list` Windmill description (`2 workers, optional LSP`) and `lib/common.sh:479-494` fallback `.env` template keys.
 
 ## Code Quality / Static Analysis
 
 - [ ] **Clean up ShellCheck warnings and add CI workflow** (`.github/workflows/`, `lib/common.sh`, `phases/phase2/01_docker.sh`, `phases/phase2/02_traefik.sh`, `phases/phase4/02_openbot.sh`)
-  - Fix SC2155 (`02_traefik.sh:353`, `02_openbot.sh:511`) by declaring and assigning separately.
+  - Fix SC2155 (`02_traefik.sh:439`, `02_openbot.sh:546`) by declaring and assigning separately.
   - Review SC2163 (`common.sh:388,560,673`; `02_traefik.sh:29`): `export "$var"` should be `export "${var?}"` or use `declare -gx`.
   - Remove or export unused `DOCKER_SHARED_NETWORKS` (SC2034, `01_docker.sh:8`).
-  - Annotate the intentional SC2088 at `02_openbot.sh:220` with `# shellcheck disable=SC2088`.
+  - Annotate the intentional SC2088 at `02_openbot.sh:226` with `# shellcheck disable=SC2088`.
   - Add `.shellcheckrc` (`external-sources=true`) to silence the 29 SC1091 notices, and add a GitHub Actions workflow running `shellcheck -S warning` + `./tests/test_in_docker.sh`.
 - [ ] **Modularize oversized scripts & document strict-mode policy** (`install.sh`, `lib/common.sh`, `phases/phase1/07_ssh.sh`, `phases/phase2/02_traefik.sh`, `phases/phase4/02_openbot.sh`)
   - Document why `install.sh` uses `set -uo pipefail` without `-e` and audit critical commands for explicit error handling.
-  - Consider splitting `lib/common.sh` (~1,052 LOC) into focused libraries (`log.sh`, `prompt.sh`, `env.sh`, `net.sh`) and extracting OpenBot import helpers from `02_openbot.sh` (~1,048 LOC).
+  - Consider splitting `lib/common.sh` (~1,052 LOC) into focused libraries (`log.sh`, `prompt.sh`, `env.sh`, `net.sh`) and extracting OpenBot import helpers from `02_openbot.sh` (~1,100 LOC) or splitting `07_ssh.sh` (~1,155 LOC) / `02_traefik.sh` (~1,046 LOC).

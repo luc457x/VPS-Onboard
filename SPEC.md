@@ -13,7 +13,7 @@ VPS-Onboard/
 ├── README.md                               # Quick-start guide and CLI usage reference
 ├── SECURITY_REPORT.md                      # Static security review findings & controls
 ├── install-keys.sh                         # Standalone GitHub SSH authorized_keys installer helper
-├── install.sh                              # Extended entrypoint: loads .env, supports --phase 1|2|3|4|5|6, --only, --skip-agents-cli
+├── install.sh                              # Extended entrypoint: loads .env before module defaults, supports --phase 1|2|3|4|5|6, --only, --skip-agents-cli
 ├── lib/
 │   ├── common.sh                           # Safe .env parser, prompts, tz resolver, swap math, multi-file secret fallback
 │   ├── cleanup.sh                          # Interactive reconfiguration archiving & safe cleanup helpers
@@ -66,10 +66,10 @@ VPS-Onboard/
 * `/srv/infra/.reconfig-archives/` (`chmod 700`): Timestamped backups of modified config files created during interactive reconfiguration (retaining `VPS_RECONFIG_KEEP_ARCHIVES=3` per component).
 * `/srv/infra/pihole/`: Contains Pi-hole Compose blueprint, service `.env` (`chmod 600`), `etc-pihole/`, and `etc-dnsmasq.d/`.
 * `/srv/infra/prometheus/`: Contains Prometheus + exporters Compose blueprint, `prometheus.yml`, service `.env` (`chmod 600`), optional `remote_write_password` (`chmod 600`), and `data/` TSDB blocks (3d / 2 GB local retention, excluded from Phase 5 offsite backups).
-* `/srv/infra/backup/`: Houses `run-backup.sh`, `restore-runbook.sh`, `excludes.txt`, and runtime log `/var/log/vps-backup.log`.
+* `/srv/infra/backup/` (`chmod 700`): Root-only backup directory housing `run-backup.sh`, `restore-runbook.sh`, `excludes.txt`, ephemeral private staging/restore dirs (`.staging/`, `.restore.*`), lock file `/run/vps-backup.lock`, and runtime log `/var/log/vps-backup.log`.
 * `/srv/data/postgres/`: Contains Compose definition, service `.env` (`chmod 600`), `initdb/` (roles, databases, and `pgvector` extension), `conf/postgresql.conf`, and `pgdata/`.
 * `/srv/data/redis/`: Contains Redis Compose definition, service `.env` (`chmod 600`), and persistent `data/` volume.
-* `/srv/traefik/`: Houses Compose blueprint, `.env` (`chmod 600`), `conf/traefik.yml`, `dynamic/` (`middlewares.yml`, optional `postgres-tcp.yml`, optional `apex-redirect.yml`), `.dns-records-synced`, and `acme/acme.json` (`chmod 600`).
+* `/srv/traefik/`: Houses Compose blueprint, `.env` (`chmod 600`), `conf/traefik.yml`, `dynamic/` (`middlewares.yml`, optional `postgres-tcp.yml`, optional `apex-redirect.yml`), `.dns-records-synced`, and `acme/` + `acme/acme.json` (`chmod 600`, owned by `TRAEFIK_UID:TRAEFIK_GID`, default `65532:65532`).
 * `/srv/windmill/`: Contains Windmill stack Compose, service `.env` (`chmod 600`), and `worker_logs/`.
 * `/srv/openbot/`: Contains OpenBot Compose blueprint, service `.env` (`chmod 600`), `seccomp.json`, root-owned `dind/{certs,cli}/` DinD mTLS/CLI staging, and isolated ext4 loopback mount point `/srv/openbot/workspace` (default `OPENBOT_DISK_GB=auto` = remaining disk after `45 GB` Linux `/` reserve and `8 GB` `/swapfile`, ~`42–47 GB` on a 100 GB VPS; excluded from Phase 5 offsite backups).
 * `/srv/gdrive/` *(optional, Phase 6)*: rclone FUSE3 mountpoint for Google Drive `.agents` subfolder, optionally bind-mounted into OpenBot at `/workspace/gdrive:rslave`.
@@ -162,6 +162,8 @@ INTERNAL_NET_NAME=internal-net
 ENABLE_TRAEFIK_HARDENING=ask            # yes | no | ask
 TRAEFIK_DIR=/srv/traefik
 TRAEFIK_IMAGE=traefik:v3.6.25
+TRAEFIK_UID=65532
+TRAEFIK_GID=65532
 TRAEFIK_MEM_LIMIT=256m
 TRAEFIK_SWAP_ADD=256m
 TRAEFIK_SOCKET_PROXY_IMAGE=tecnativa/docker-socket-proxy:v0.5.0
@@ -340,7 +342,7 @@ To prevent injection attacks and syntax failures, environment files must never b
 
 * Parse line-by-line using Bash regex matching `^[A-Za-z_][A-Za-z0-9_]*=`.  
 * Strip leading/trailing whitespace, inline `#` comments, and enclosing single or double quotes.  
-* Export key-value pairs into the shell environment only if the variable is not already defined in the caller shell.  
+* Export key-value pairs into the shell environment only if the variable is not already defined in the caller shell. `install.sh` invokes `ensure_env_file` and `load_env_file` immediately after sourcing `lib/common.sh` (before sourcing `lib/cleanup.sh`, `lib/compose.sh`, and `phases/*`), and `lib/cleanup.sh` resolves archive/inline retention defaults lazily inside functions — enforcing strict precedence: **caller env > `/srv/infra/.env` > module defaults**.
 * Auto-provisioning logic: On initial execution, if `/srv/infra/.env` does not exist, copy `.env.example` to `/srv/infra/.env` (`chmod 600`), dynamically replacing every `CHANGE_ME_*` string with high-entropy cryptographic strings generated via `openssl rand -hex 24`. On subsequent executions, scan for keys present in `.env.example` that are missing from `/srv/infra/.env` and append them idempotently without overwriting configured secrets.
 * Multi-file secret fallback (`resolve_existing_or_generate_secret <var> <env1> [env2 ...]`): Resolves shared secrets in strict priority order — caller/master env → producer service `.env` (e.g., `/srv/data/postgres/.env`, `/srv/data/redis/.env`) → consumer service `.env` → fresh 48-hex secret — and each service syncs its resolved passwords into its scoped `.env` via `set_env_var` to prevent cross-service credential drift.
 
@@ -357,9 +359,9 @@ To prevent injection attacks and syntax failures, environment files must never b
 ## **3.3 Timezone Resolver (`resolve_vps_timezone`)**
 
 * Read `VPS_TIMEZONE` from `/srv/infra/.env`.  
-* If empty, detect system state using `timedatectl show -p Timezone --value 2>/dev/null` or verify `/etc/timezone`.  
+* If empty, detect system state using `timedatectl show -p Timezone --value 2>/dev/null` or verify `/etc/timezone` / `/etc/localtime`.  
 * If detection fails entirely, fall back safely to `UTC`.  
-* Export the resulting identifier and persist it back to `/srv/infra/.env`.
+* Export the resulting identifier, persist it back to `/srv/infra/.env`, and propagate `export VPS_TIMEZONE="$resolved_tz"` into the caller shell of `run_block_timezone_ntp` (rather than losing it in a command-substitution subshell).
 
 ## **3.4 Memory & Swap Math Helper (`calc_memswap_limit`)**
 
@@ -420,15 +422,15 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 
 ### **4\. `04_timezone_ntp.sh`**
 
-* Invokes `resolve_vps_timezone`. Executes `timedatectl set-timezone "${VPS_TIMEZONE}"`.  
-* Fallback handling: If `timedatectl` is blocked (e.g., containerized execution), creates symlink `ln -snf /usr/share/zoneinfo/${VPS_TIMEZONE} /etc/localtime` and updates `/etc/timezone`.  
-* Ensures NTP synchronization via `systemctl enable --now systemd-timesyncd`.
+* Invokes `resolve_vps_timezone` and exports `VPS_TIMEZONE` into the module shell; validates timezone identifiers via `_timezone_is_valid_name` (rejecting leading `/` and `..` path traversal).  
+* `timezone_ntp_check` canonicalizes both active zone / `/etc/localtime` and `/usr/share/zoneinfo/${VPS_TIMEZONE}` via `readlink -f`, handling symlink aliases (e.g., `UTC` ↔ `Etc/UTC`) idempotently.  
+* Executes `timedatectl set-timezone "${VPS_TIMEZONE}"`, falling back to `ln -snf /usr/share/zoneinfo/${VPS_TIMEZONE} /etc/localtime` and `/etc/timezone` inside non-systemd containers, and ensures NTP synchronization via `systemctl enable --now systemd-timesyncd`.
 
 ### **5\. `05_swap.sh` & 6\. `06_disk_layout.sh` (Swap & Disk Allocation)**
 
 * **Swap (`05_swap.sh`, `SWAP_MODE`):** Supports `full` (`1× RAM` = `8,192 MiB` / `8 GB` on an 8 GB VPS, **recommended default**), `half` (`4 GB`), `quarter` (`2 GB`), `skip`, or `ask`. Configures `/swapfile` (`chmod 600`, persistent `/etc/fstab`) and `vm.swappiness=10`.
 * **100 GB Disk Budget (`06_disk_layout.sh`, `LINUX_RESERVE_GB` & `OPENBOT_DISK_GB`):**
-  * **Linux `/` Reserve (`LINUX_RESERVE_GB=45`):** Reserves `45 GB` on `/` for Debian 13, Docker images/layers, PostgreSQL + `pgvector`, Redis, Prometheus TSDB (`2 GB`), and `/tmp` backup staging.
+  * **Linux `/` Reserve (`LINUX_RESERVE_GB=45`):** Reserves `45 GB` on `/` for Debian 13, Docker images/layers, PostgreSQL + `pgvector`, Redis, Prometheus TSDB (`2 GB`), and root-only backup staging (`/srv/infra/backup/.staging`).
   * **Host Swap (`/swapfile`):** `8 GB` allocated in `05_swap.sh` prior to disk layout.
   * **OpenBot Isolated Loop Image (`OPENBOT_DISK_GB=auto`):** When set to `auto` (default), dynamically allocates the remaining space on `/` after `LINUX_RESERVE_GB` (and the already-allocated `8 GB` `/swapfile`) — yielding `~47 GB` on a 100 GB volume (`~40–42 GB` on a ~93–95 GiB formatted VPS) — into `/var/lib/openbot-images/openbot.img` (`ext4`, mounted at `/srv/openbot/workspace`). Setting an explicit integer (e.g., `OPENBOT_DISK_GB=40`) overrides auto-calculation. If remaining free space is below `LINUX_RESERVE_GB`, aborts safely rather than starving `/`.
   * **Interactive Reconfiguration:** Supports non-destructive ext4 growth (comparing exact image bytes to reject shrinking/equal sizes, verifying host free-space headroom, stopping `openbot` then `openbot-dind`, running `e2fsck -f -p` and `resize2fs`, and restarting containers in reverse order) or an explicit `REBUILD`-confirmed wipe & recreate.
@@ -439,13 +441,13 @@ The SSH block runs in the secure order **create login user \-\> add keys to that
 
 * **7A. Admin user (`ENABLE_ADMIN_USER`, `ADMIN_USER`, default `deploy`):** Creates the non-root user in the `sudo` group, writes `/etc/sudoers.d/90-vps-onboard-${ADMIN_USER}` (`0440`, `visudo -cf` validated), and sets up `/home/${ADMIN_USER}/.ssh` (`0700`) with `authorized_keys` (`0600`, `chown -R`). By default, sudo requires a password (`ADMIN_SUDO_NOPASSWD=false`; prompted interactively or applied via `ADMIN_PASSWORD_HASH`) and the user is **not** added to the `docker` group (`ADMIN_DOCKER_GROUP=false`; use `sudo docker`, since `docker` group membership is root-equivalent on the host). Keys already present in `/root/.ssh/authorized_keys` (e.g., cloud-init) are carried over. In interactive mode the username is prompted (default `deploy`). Declining falls back to `${SUDO_USER:-root}` as the key target.  
 * **7B. SSH key import:** Imports GitHub public keys (`GITHUB_USER`, or interactive prompt) **directly into the selected target user's `authorized_keys`** (no second "which local user" question once the admin user is selected). Existing keys can optionally be overwritten (with timestamped backup).  
-* **7C. Key-only hardening (`ENABLE_SSH_HARDENING`):** Writes `00-bootstrap-hardening.conf` (`PasswordAuthentication no`, `PubkeyAuthentication yes`), only if at least one valid key exists (anti-lockout guard), validated with `sshd -t` before reload.  
-* **7D. Guarded root lock (`LOCK_ROOT_SSH`):** Only if a non-root user has at least one valid key (`ssh-rsa`, `ssh-ed25519`, `ecdsa-`...) **and** usable sudo access (a password set when `ADMIN_SUDO_NOPASSWD=false`, or opt-in `NOPASSWD:ALL`). Writes `/etc/ssh/sshd_config.d/99-vps-onboard-root.conf` (`PermitRootLogin no`), runs `sshd -t`, and only on exit code `0` reloads sshd (reverting immediately on failure). Without a verified non-root key or usable sudo access it refuses (`LOCK_ROOT_SSH=yes`) or skips/warns.  
+* **7C. Key-only hardening (`ENABLE_SSH_HARDENING`, `SSH_PORT`):** Writes `00-bootstrap-hardening.conf` (`PasswordAuthentication no`, `PubkeyAuthentication yes`, and `Port ${SSH_PORT}` when non-22) with `chmod 644` (including on `$SSH_MAIN_CONF` when inserting `Include`), only if at least one valid key exists (anti-lockout guard); proactively opens `${SSH_PORT}/tcp` in active UFW before reloading `sshd`, validates with `sshd -t`, and verifies `sshd -T` reports key-only auth + target `port`.  
+* **7D. Guarded root lock (`LOCK_ROOT_SSH`):** Only if a non-root user has at least one valid key (`ssh-rsa`, `ssh-ed25519`, `ecdsa-`...) **and** usable sudo access (`sudo` group or sudoers entry, plus a password set when `ADMIN_SUDO_NOPASSWD=false` or opt-in `NOPASSWD:ALL`). Writes `/etc/ssh/sshd_config.d/01-vps-onboard-root.conf` (`PermitRootLogin no`, sorting before provider drop-ins such as `50-cloud-init.conf`, migrating any legacy `99-vps-onboard-root.conf`), runs `sshd -t`, reloads sshd, and verifies `sshd -T` reports `permitrootlogin no` (reverting on failure). Also proactively opens any active `SSH_PORT/tcp` in UFW on SSH reconfiguration before reloading `sshd`. Without a verified non-root key or usable sudo access it refuses (`LOCK_ROOT_SSH=yes`) or skips/warns.
 * Standalone: `--only admin-user` runs 7A \+ 7D only.
 
 ### **8\. `08_network_firewall.sh`**
 
-* Installs Tailscale from its official signed Debian APT repository (`/usr/share/keyrings/tailscale-archive-keyring.gpg` + DEB822 `/etc/apt/sources.list.d/tailscale.sources` with `Signed-By`, no `curl | sh`), connects Tailscale (using the hostname already configured in `03_hostname.sh`), optionally enables Tailscale DNS, and configures UFW allow-list rules (using `SSH_PORT` finalized in `07_ssh.sh`).
+* Installs Tailscale from its official signed Debian APT repository (`/usr/share/keyrings/tailscale-archive-keyring.gpg` + DEB822 `/etc/apt/sources.list.d/tailscale.sources` with `Signed-By`, no `curl | sh`), connects Tailscale (using the hostname already configured in `03_hostname.sh`), optionally enables Tailscale DNS, and configures/verifies UFW allow-list rules across all detected `SSH_PORT` values.
 
 ### **9\. `09_fail2ban.sh`**
 
@@ -464,7 +466,7 @@ bantime = 1h
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 ```
 
-* Verifies syntax via `fail2ban-client -t` before restarting and enabling service via `systemctl enable --now fail2ban`.
+* Verifies syntax via `fail2ban-client -t` and active `SSH_PORT` parity in `fail2ban_check`, then enables and reloads/restarts cleanly via `service_reload_or_restart fail2ban`.
 
 ## **Phase 2 Refinements (`phases/phase2/03_traefik_hardening.sh` & `04_dns_records.sh`)**
 
@@ -480,7 +482,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 * Split-Horizon Apex Redirect (`TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`): When configured alongside a custom `BASE_DOMAIN`, generates `/srv/traefik/dynamic/apex-redirect.yml` with `apex-vpn` (priority `200`, `ClientIP` `100.64.0.0/10`) redirecting `https://<BASE_DOMAIN>` to `https://<TRAEFIK_DASHBOARD_DOMAIN>/dashboard/#/http/services` (`noop@internal`) and `apex-public` (priority `100`) redirecting external visitors to `TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`, paired with Pi-hole `FTLCONF_dns_hosts` so Tailscale clients resolve apex `BASE_DOMAIN` to `${TAILSCALE_IP}`.  
 * Tailscale-Only PostgreSQL TCP Routing (`TRAEFIK_EXPOSE_POSTGRES_TCP=true`): Adds Traefik TCP entrypoint `postgres` (`:5432` bound strictly to `${TAILSCALE_IP}:5432:5432`, never `0.0.0.0:5432`) and `/srv/traefik/dynamic/postgres-tcp.yml` forwarding `HostSNI(\`*\`)` -> `postgres:5432` behind `tailscale-only-tcp@file`, while keeping the `postgres` container strictly on `internal-net` with zero published ports.  
 * Automatic Tailscale DNS A Records (`04_dns_records.sh`, `--only dns-records` / `ENABLE_DNS_AUTO_RECORDS`): Idempotently upserts Tailscale CGNAT `A` records (`traefik`, `pihole`, `windmill`, `prometheus`, `postgres`) via the Hostinger or Cloudflare API and tracks state via `.dns-records-synced`.  
-* Read-Only Docker Socket Proxy (`traefik-socket-proxy`): Managed `/srv/traefik/docker-compose.yml` isolates `/var/run/docker.sock:ro` behind `tecnativa/docker-socket-proxy:v0.5.0` (`read_only: true`, `no-new-privileges:true`, `POST=0`, `EXEC=0`, `SECRETS=0`, allowing only read-only `CONTAINERS`, `NETWORKS`, `EVENTS`, `INFO`, `PING`, `VERSION`) on a dedicated `internal: true` network (`socket-proxy-net`). Traefik never mounts `docker.sock` and connects via `providers.docker.endpoint: "tcp://traefik-socket-proxy:2375"`. Running `--only traefik-hardening` automatically migrates existing VPS-Onboard-managed Traefik stacks to the socket proxy.
+* Non-Root Traefik Execution & Scoped `tailscaled.sock` Access: Managed `/srv/traefik/docker-compose.yml` runs `traefik` under `user: "${TRAEFIK_UID}:${TRAEFIK_GID}"` (default `65532:65532`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and `sysctls: [net.ipv4.ip_unprivileged_port_start=80]`, with `acme/` and `acme.json` (`chmod 600`) owned by `65532:65532`. In `tailscale` mode, configures `/etc/systemd/system/tailscaled.service.d/10-vps-onboard-cert-uid.conf` (`TS_PERMIT_CERT_UID=65532`) so `tailscaled.sock` permits TLS certificate retrieval only rather than UID-0 LocalAPI access.
+* Read-Only Docker Socket Proxy (`traefik-socket-proxy`): Managed `/srv/traefik/docker-compose.yml` isolates `/var/run/docker.sock:ro` behind `tecnativa/docker-socket-proxy:v0.5.0` (`read_only: true`, `no-new-privileges:true`, `POST=0`, `EXEC=0`, `SECRETS=0`, allowing only read-only `CONTAINERS`, `NETWORKS`, `EVENTS`, `INFO`, `PING`, `VERSION`) on a dedicated `internal: true` network (`socket-proxy-net`). Traefik never mounts `docker.sock` and connects via `providers.docker.endpoint: "tcp://traefik-socket-proxy:2375"`. Running `--only traefik-hardening` automatically migrates existing VPS-Onboard-managed Traefik stacks to the socket proxy, non-root `65532:65532`, and `TS_PERMIT_CERT_UID`.
 * Internal Metrics Entrypoint: New Traefik scaffolds expose `metrics.prometheus` on internal entrypoint `:8082` (with `addEntryPointsLabels: true`, `addRoutersLabels: true`, `addServicesLabels: true`) and attach to `internal-net` (zero public port `8082` exposure) for scraping by Prometheus.
 * Tailscale-Gated Routing & Entrypoints: When `TRAEFIK_DASHBOARD_DOMAIN` is non-empty, `/srv/traefik/docker-compose.yml` registers `traefik-dashboard` (`Host(\`${TRAEFIK_DASHBOARD_DOMAIN}\`)` -> `api@internal`) protected by `tailscale-only@file,sec-headers@file`. In `tailscale` MagicDNS mode (single `*.ts.net` hostname), Traefik serves Windmill on `:443` (`websecure`), Pi-hole on `${TAILSCALE_IP}:8443` (`pihole`), Traefik Dashboard on `${TAILSCALE_IP}:8444` (`traefik-ui`), and Prometheus on `${TAILSCALE_IP}:8445` (`prometheus`), each with valid native Tailscale HTTPS certificates.
 
@@ -1018,21 +1021,21 @@ networks:
 
 ## **6.2 Backup Script Workflow (`/srv/infra/backup/run-backup.sh`)**
 
-1. During setup (`01_restic_setup.sh`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). At runtime, `run-backup.sh` imports `/srv/infra/.env` via `load_env_file_safe` (no `source`/`eval`), acquires an exclusive `flock` lock (`$BACKUP_LOCK_FILE`), and verifies R2 credentials.  
+1. During setup (`01_restic_setup.sh`), creates `/srv/infra/backup` (`chmod 700`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). At runtime (`umask 077`), `run-backup.sh` imports `/srv/infra/.env` via `load_env_file_safe` (no `source`/`eval`), opens and acquires an exclusive `flock` lock (`/run/vps-backup.lock`, failing loudly if the lock cannot be opened), and verifies R2 credentials.  
 2. Exports AWS S3 API variables for Cloudflare R2 compatibility:  
    * `AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"`  
    * `AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"`  
    * `RESTIC_REPOSITORY="s3:https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}"`  
    * `RESTIC_PASSWORD="${RESTIC_PASSWORD}"`  
-3. Initializes temporary staging mount `/tmp/vps-backup-staging` (`chmod 700`, trapped for automatic cleanup on script exit).  
-4. Dumps entire database cluster via streaming command:
+3. Initializes private root-only staging directory `/srv/infra/backup/.staging` (`chmod 700`, trapped for automatic cleanup on script exit).  
+4. Dumps entire database cluster via streaming command (logging a warning if `postgres` is not running):
 
 ```
-docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER}" --clean --if-exists > /tmp/vps-backup-staging/pg_dumpall.sql
+docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER:-postgres}" --clean --if-exists > /srv/infra/backup/.staging/pg_dumpall.sql
 ```
 
 5. Executes encrypted, deduplicated restic backup tagged by GFS tier (`daily`, `weekly`, `monthly`) targeting state files:  
-   * Included: `/tmp/vps-backup-staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/docker-compose.yml`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
+   * Included: `/srv/infra/backup/.staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/docker-compose.yml`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/data/postgres/conf/postgresql.conf`, `/srv/data/postgres/initdb`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
    * Explicitly Excluded: `/srv/openbot` (ephemeral workspace code), `/srv/data/redis` (ephemeral caching), `/srv/infra/prometheus/data` (short-retention TSDB blocks), and `/var/lib/docker`.  
 6. Enforces GFS tier retention: keeps `BACKUP_KEEP_DAILY=6` daily snapshots and `BACKUP_KEEP_WEEKLY=3` weekly snapshots (promoting to weekly on `Fri 23:00` and monthly on `1st 01:00`).  
 7. Quota Cap Guard (`4 GiB → 3 GiB`): Queries current repository size via `restic stats --mode raw-data --json`. If repository size exceeds `R2_MAX_GB` (`4 GiB`), prunes oldest **monthly** snapshots one-by-one until size drops below `R2_PRUNE_TARGET_GB` (`3 GiB`) while preserving all daily and weekly snapshots, logging warnings/critical alerts to `/var/log/vps-backup.log`.
@@ -1050,6 +1053,11 @@ Deploys three paired oneshot services and timers (`Nice=19`, `IOSchedulingClass=
 ```
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
+
+# Prerequisite on a bare VPS:
+# Run `install.sh` (Phases 1-4) first so Docker networks, Compose files, and
+# directory layouts exist before running this disaster-recovery restore.
 
 # 1. Export Cloudflare R2 & Restic environment
 export RESTIC_REPOSITORY="s3:https://<R2_ACCOUNT_ID>.r2.cloudflarestorage.com/<R2_BUCKET>"
@@ -1057,26 +1065,73 @@ export AWS_ACCESS_KEY_ID="<R2_ACCESS_KEY_ID>"
 export AWS_SECRET_ACCESS_KEY="<R2_SECRET_ACCESS_KEY>"
 export RESTIC_PASSWORD="<RESTIC_PASSWORD>"
 
-# 2. Restore latest snapshot to temporary staging area
-mkdir -p /tmp/restore
-restic restore latest --target /tmp/restore
+# 2. Restore latest snapshot to a private root-only staging area
+mkdir -p /srv/infra/backup
+chmod 700 /srv/infra/backup
+RESTORE_DIR="$(mktemp -d /srv/infra/backup/.restore.XXXXXX)"
+cleanup() {
+  if [[ -n "${RESTORE_DIR:-}" && "${RESTORE_DIR}" != "/" && ! -L "${RESTORE_DIR}" ]]; then
+    rm -rf "$RESTORE_DIR"
+  fi
+}
+trap cleanup EXIT
+
+restic restore latest --target "$RESTORE_DIR"
 
 # 3. Restore secrets, configuration files, and certificates with strict permissions
-install -m 600 /tmp/restore/srv/infra/.env /srv/infra/.env
-install -m 600 /tmp/restore/srv/traefik/acme/acme.json /srv/traefik/acme/acme.json
-cp -a /tmp/restore/srv/traefik/docker-compose.yml /srv/traefik/docker-compose.yml
-cp -a /tmp/restore/srv/traefik/conf/. /srv/traefik/conf/
-cp -a /tmp/restore/srv/traefik/dynamic/. /srv/traefik/dynamic/
-cp -a /tmp/restore/srv/infra/pihole/etc-dnsmasq.d/. /srv/infra/pihole/etc-dnsmasq.d/
-mkdir -p /srv/infra/prometheus/data
-cp -a /tmp/restore/srv/infra/prometheus/prometheus.yml /srv/infra/prometheus/prometheus.yml
-cp -a /tmp/restore/srv/infra/prometheus/docker-compose.yml /srv/infra/prometheus/docker-compose.yml
+mkdir -p \
+  /srv/infra \
+  /srv/traefik/acme \
+  /srv/traefik/conf \
+  /srv/traefik/dynamic \
+  /srv/data/postgres/conf \
+  /srv/data/postgres/initdb \
+  /srv/infra/pihole/etc-pihole \
+  /srv/infra/pihole/etc-dnsmasq.d \
+  /srv/infra/prometheus/data
+
+install -m 600 "${RESTORE_DIR}/srv/infra/.env" /srv/infra/.env
+if [[ -f "${RESTORE_DIR}/srv/traefik/.env" ]]; then
+  install -m 600 "${RESTORE_DIR}/srv/traefik/.env" /srv/traefik/.env
+fi
+install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
+chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+
+cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
+cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
+cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+if [[ -f "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" ]]; then
+  cp -a "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" /srv/data/postgres/conf/postgresql.conf
+fi
+if [[ -d "${RESTORE_DIR}/srv/data/postgres/initdb" ]]; then
+  cp -a "${RESTORE_DIR}/srv/data/postgres/initdb/." /srv/data/postgres/initdb/
+fi
+if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-pihole" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-pihole/." /srv/infra/pihole/etc-pihole/
+fi
+cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
+cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
+cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+chown 65534:65534 /srv/infra/prometheus/data
+
+POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-$(awk -F= '/^[[:space:]]*POSTGRES_SUPERUSER=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, ""); print; exit}' /srv/infra/.env 2>/dev/null || true)}"
+POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-postgres}"
+
+PG_DUMP_FILE="${RESTORE_DIR}/srv/infra/backup/.staging/pg_dumpall.sql"
+if [[ ! -f "$PG_DUMP_FILE" && -f "${RESTORE_DIR}/tmp/vps-backup-staging/pg_dumpall.sql" ]]; then
+  PG_DUMP_FILE="${RESTORE_DIR}/tmp/vps-backup-staging/pg_dumpall.sql"
+fi
 
 # 4. Bring up core data layer & ingest database dump
 docker compose -f /srv/data/postgres/docker-compose.yml up -d
 echo "Waiting for postgres to become healthy..."
-docker compose -f /srv/data/postgres/docker-compose.yml exec -T postgres sh -c 'until pg_isready -U postgres; do sleep 2; done'
-cat /tmp/restore/tmp/vps-backup-staging/pg_dumpall.sql | docker exec -i postgres psql -U postgres
+docker compose -f /srv/data/postgres/docker-compose.yml exec -T postgres \
+  sh -c 'until pg_isready -U "$1"; do sleep 2; done' _ "$POSTGRES_SUPERUSER"
+if [[ -f "$PG_DUMP_FILE" ]]; then
+  docker exec -i postgres psql -U "$POSTGRES_SUPERUSER" < "$PG_DUMP_FILE"
+else
+  echo "Warning: pg_dumpall.sql not found in snapshot; skipping SQL import." >&2
+fi
 
 # 5. Bring up remaining infrastructure and application stacks
 docker compose -f /srv/traefik/docker-compose.yml up -d --force-recreate
@@ -1086,8 +1141,6 @@ docker compose -f /srv/data/redis/docker-compose.yml up -d
 docker compose -f /srv/windmill/docker-compose.yml up -d
 docker compose -f /srv/openbot/docker-compose.yml up -d
 
-# 6. Cleanup
-rm -rf /tmp/restore
 echo "Disaster recovery restore completed successfully."
 ```
 
@@ -1100,19 +1153,20 @@ The automated containerized verification script executes inside a standard `debi
 * **Test Case 1.1 (Parser Security):** Feeds malformed configurations, trailing inline comments, and syntax variants to `load_env_file`. Asserts that no variable content executes as shell code and variable names strictly match `^[A-Za-z_][A-Za-z0-9_]*$`.  
 * **Test Case 1.2 (Prompt Overrides & Swap/Disk Defaults):** Validates that in `--non-interactive` mode, unset prompt variables fall back to safe defaults, while explicit declarations (`ENABLE_ADMIN_USER=yes`, `SWAP_MODE=full`) bypass prompts without hanging standard input; verifies `05_swap.sh` supports `full` (`8192 MiB`), `half` (`4096 MiB`), and `quarter` (`2048 MiB`), and `06_disk_layout.sh` computes `OPENBOT_DISK_GB=auto` cleanly after reserving `LINUX_RESERVE_GB=45`.
 * **Test Case 1.3 (Interactive Retry-on-Failure):** Validates that `run_with_retry` prompts to retry on failure in interactive mode (including recovering from a misspelled GitHub username during SSH key import on the second attempt), while `--non-interactive` exits gracefully after a single failed attempt without prompting or hanging.
+* **Test Case 1.4 (`.env` Load Ordering & Lazy Cleanup Defaults):** Verifies `install.sh` loads `/srv/infra/.env` before module defaults (so `.env` overrides `TRAEFIK_DIR`, `VPS_RECONFIG_KEEP_ARCHIVES`, and `VPS_KEEP_INLINE_BACKUPS`) while explicit caller env still overrides `.env`, and confirms `lib/cleanup.sh` resolves retention limits lazily after sourcing.
 
 ## **7.2 Timezone & OS Fallback Verification**
 
 * **Test Case 2.1 (Explicit Timezone):** Validates that `VPS_TIMEZONE=America/Sao_Paulo` configures the host time correctly.  
-* **Test Case 2.2 (Fallback Logic):** Unsets `VPS_TIMEZONE`, executes `resolve_vps_timezone`, and verifies that `/etc/timezone` or system defaults are read accurately without defaulting to UTC unless completely undefined.
+* **Test Case 2.2 (Subshell Export, Fallback Logic & Alias Idempotency):** Unsets `VPS_TIMEZONE`, executes `resolve_vps_timezone`, and verifies `/etc/timezone` detection without defaulting to UTC unless completely undefined; re-runs `--only timezone --non-interactive` with empty `VPS_TIMEZONE=` in `.env` to confirm parent-shell export preserves `America/Sao_Paulo` (`[OK]`); verifies `VPS_TIMEZONE=UTC` re-run reports `[OK]` idempotently via canonical `readlink -f` (`Etc/UTC`); and confirms `../../etc/passwd` traversal input fails cleanly.
 
 ## **7.3 Phase 1 Host Hardening Verification**
 
 * **Test Case 3.1 (Admin User Provisioning):** Asserts creation of `ADMIN_USER` *before* any SSH key import (Suite C1), confirms `0440` sudoers drop-in requiring a password by default (`ALL=(ALL:ALL) ALL`, no `NOPASSWD`), validates `sudo` group membership (and **absence** of the root-equivalent `docker` group by default), and verifies GitHub keys land in `/home/${ADMIN_USER}/.ssh/authorized_keys` (not `/root`).  
-* **Test Case 3.2 (SSH Root Lockdown Guard):** Simulates empty authorized keys; asserts the Phase 1 SSH block (`07_ssh.sh`, also reachable via `--only admin-user`) refuses to set `PermitRootLogin no`. Simulates valid key configuration; verifies `sshd -t` passes and root login is disabled.  
+* **Test Case 3.2 (SSH Root Lockdown Guard, Precedence & UFW `SSH_PORT` Sync):** Simulates empty authorized keys, missing sudo password, and passworded non-sudo user (`_admin_user_can_sudo`) to assert `07_ssh.sh` (`--only admin-user`) refuses `PermitRootLogin no`. With valid keys and sudo access, verifies `sshd -t`, `01-vps-onboard-root.conf` overriding `50-cloud-init.conf`, migration/removal of legacy `99-vps-onboard-root.conf`, and Suite C2 `ufw_check` / `ufw_apply` sync for custom `SSH_PORT=2222`.  
 * **Test Case 3.2b (System APT Update & Upgrade):** Validates `01_apt_upgrade.sh` runs `apt-get update` and `apt-get upgrade`, writes `$APT_UPGRADE_STAMP`, and skips idempotently (`[OK]`) on re-run when no packages are upgradable.  
 * **Test Case 3.3 (Debian 13 Unattended Upgrades):** Validates package installation and asserts `/etc/apt/apt.conf.d/52vps-onboard-security` matches Trixie distribution codename formats.  
-* **Test Case 3.4 (Fail2ban Configuration):** Validates that `/etc/fail2ban/jail.d/sshd.local` uses `backend = systemd` and `fail2ban-client -t` passes cleanly, confirming `100.64.0.0/10` is whitelisted.
+* **Test Case 3.4 (Fail2ban Configuration & Port Sync):** Validates that `/etc/fail2ban/jail.d/sshd.local` uses `backend = systemd`, `100.64.0.0/10` is whitelisted, `fail2ban-client -t` passes cleanly, `fail2ban_check` detects `SSH_PORT=2222` drift, and `fail2ban_apply` updates `port = 2222` and invokes `service_reload_or_restart` on an active service.
 * **Test Case 3.5 (Hostname & `/etc/hosts` Sync):** Validates RFC 1123 hostname validation with interactive retry on invalid input, updates `/etc/hostname` and `127.0.1.1` in `/etc/hosts` without duplicates, persists `VPS_HOSTNAME` to `.env` (`chmod 600`), and skips idempotently (`[OK]`) on re-run.
 
 ## **7.4 Compose Topology & Resource Limit Verification**
@@ -1122,7 +1176,7 @@ The automated containerized verification script executes inside a standard `debi
 * **Test Case 4.3 (Strict Pi-hole Binding):** Tests binding resolution with mock `TAILSCALE_IP=100.80.90.100`. Asserts port maps strictly to `100.80.90.100:53:53` and `pihole` attaches only to `traefik-net` (not `internal-net`). Runs secondary test with unset `TAILSCALE_IP` and verifies deployment aborts rather than binding `0.0.0.0:53`.  
 * **Test Case 4.4 (Memory & Swap Ceiling Math):** Evaluates all compiled containers. Confirms exact formula equivalence: `memswap_limit == mem_limit + SWAP_ADD` across every service definition.  
 * **Test Case 4.5 (OpenBot Resource Caps & DinD Isolation):** Asserts `openbot` enforces `mem_limit: 4g` (`4096 MiB`), `memswap_limit: 6g` (`6144 MiB`), `cpus` unset, `/srv/openbot/dind/{certs,cli}` read-only mounts, and `/workspace/.dind:ro,size=1m,mode=0000` `tmpfs` mask; verifies `openbot_dind` (`docker:29.10.2-dind`, `2048 MiB` RAM / `3072 MiB` ceiling, `openbot-dind-net` only, `.dind/docker` mode `0700`, zero host `docker.sock`); and tests `OPENBOT_ENABLE_DIND=false` opt-out.  
-* **Test Case 4.6 (Traefik Middleware Isolation):** Confirms that internal UIs (`traefik-dashboard`, `pihole` with `pihole-root-redirect`, `windmill-admin`, `prometheus`) register `tailscale-only@file` and `sec-headers@file`.
+* **Test Case 4.6 (Traefik Middleware Isolation, Non-Root Execution & `TS_PERMIT_CERT_UID`):** Confirms that internal UIs (`traefik-dashboard`, `pihole` with `pihole-root-redirect`, `windmill-admin`, `prometheus`) register `tailscale-only@file` and `sec-headers@file`; asserts Traefik Compose enforces `user: "65532:65532"`, `cap_drop: [ALL]`, and `net.ipv4.ip_unprivileged_port_start=80`, owns `acme/acme.json` (`600`, `65532:65532`), deploys `TS_PERMIT_CERT_UID=65532` in Tailscale mode, and migrates legacy root Traefik stacks during `traefik-hardening`.
 * **Test Case 4.7 (Prometheus + Exporters Topology & Constraints):** Verifies `/srv/infra/prometheus/{docker-compose.yml,prometheus.yml,.env}` schema, `60s` scrape interval, `3d`/`2GB`/`--storage.tsdb.wal-compression` retention flags, `--housekeeping_interval=60s` and narrowed `/var/run/docker.sock:/var/run/docker.sock:ro` on `cadvisor` (never full `/var/run`), `no-new-privileges:true` across all 5 services, read-only `pg_monitor` role (`postgres_exporter`, avoiding reserved `pg_*` prefix) in `postgres/initdb/01-init-databases.sh`, zero `ports:` on exporters, `traefik-net` routing on `prometheus` only (plus `PROMETHEUS_EXPOSE_TRAEFIK=false` opt-out), no `cpus:` limits, and `memswap_limit == mem_limit + SWAP_ADD`.
 * **Test Case 4.8 (Strict Tailscale 9090 Binding Guard):** With `PROMETHEUS_BIND_TAILSCALE_PORT=true`, verifies deployment aborts non-zero if `TAILSCALE_IP` is unset/invalid and binds strictly to `${TAILSCALE_IP}:9090:9090` when valid.
 * **Test Case 4.9 (`remote_write` Missing `.env` Prompt Fallback):** Validates that `--non-interactive` with `PROMETHEUS_REMOTE_WRITE_ENABLED=yes` and empty `PROMETHEUS_REMOTE_WRITE_URL` safely skips `remote_write`; `--force-interactive` prompts for the local PC URL, persists it to `/srv/infra/.env` (`chmod 600`), and writes `remote_write:` to `prometheus.yml`; pre-configured Basic Auth writes a `chmod 600` `remote_write_password` file.
@@ -1130,7 +1184,7 @@ The automated containerized verification script executes inside a standard `debi
 
 ## **7.5 Phase 5 Backup, GFS Timers & Free-Tier Cap Verification**
 
-* **Test Case 5.1 (Mock Snapshot Execution & Interactive R2 Auth):** Mounts mock S3 storage endpoint; validates interactive R2 credential prompting & persistence (`chmod 600`), GFS `vps-backup-{daily,weekly,monthly}.{service,timer}` deployment, and `run-backup.sh` generating and encrypting `pg_dumpall.sql`.  
+* **Test Case 5.1 (Mock Snapshot Execution, Path Hardening & R2 Auth):** Mounts mock S3 storage endpoint; validates interactive R2 credential prompting & persistence (`chmod 600`), `BACKUP_DIR` `chmod 700`, GFS `vps-backup-{daily,weekly,monthly}.{service,timer}` deployment, `run-backup.sh` avoiding `/tmp` in favor of `/run/vps-backup.lock` (failing loudly on unopenable lock) and `/srv/infra/backup/.staging/pg_dumpall.sql`, and `restore-runbook.sh` (`bash -n`, `/srv/infra/backup/.restore.*`, `etc-pihole`, `65534:65534` Prometheus dir, and `POSTGRES_SUPERUSER`).
 * **Test Case 5.2 (Exclusion Policy):** Confirms `/srv/openbot`, `/srv/data/redis`, and `/srv/infra/prometheus/data` are omitted from the snapshot index.  
 * **Test Case 5.3 (4 GiB → 3 GiB Monthly Cap Guard):** Feeds a mock `restic stats` response exceeding `R2_MAX_GB=4` GiB. Asserts that `run-backup.sh` prunes oldest monthly snapshots down to `R2_PRUNE_TARGET_GB=3` GiB while preserving daily/weekly snapshots and logging alerts.
 * **Test Case 5.4 (Prometheus Config Backup Inclusion):** Confirms `/srv/infra/.env`, `/srv/infra/prometheus/prometheus.yml`, and `/srv/infra/prometheus/docker-compose.yml` are included in the snapshot index while `/srv/infra/prometheus/data` TSDB blocks are excluded.

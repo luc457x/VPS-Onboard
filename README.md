@@ -36,7 +36,7 @@ sudo ./install.sh --non-interactive --skip-agents-cli  # Unattended run using /s
 | Phase | Scope |
 | :--- | :--- |
 | **1** | APT upgrade, unattended-upgrades, hostname, timezone/NTP, swap, disk layout, SSH/sudo hardening, Tailscale, UFW, Fail2ban |
-| **2** | Docker Engine + `local` log driver + networks, Traefik v3 + read-only socket proxy, middlewares/TLS, Hostinger/Cloudflare DNS records |
+| **2** | Docker Engine + `local` log driver + networks, Traefik v3 (non-root) + read-only socket proxy, middlewares/TLS, Hostinger/Cloudflare DNS records |
 | **3** | PostgreSQL 16 + `pgvector`, Redis 7, Pi-hole DNS (`${TAILSCALE_IP}:53`), Prometheus + exporters (`remote_write` over Tailscale) |
 | **4** | Windmill (server + 2 workers), OpenBot (+ operational DinD sidecar) |
 | **5** | Encrypted Cloudflare R2 backups via `restic` + systemd daily/weekly/monthly GFS timers |
@@ -44,7 +44,7 @@ sudo ./install.sh --non-interactive --skip-agents-cli  # Unattended run using /s
 
 ## Configuration & Re-running
 
-- **Config & Secrets:** First run copies [.env.example](.env.example) to `/srv/infra/.env` (`chmod 600`) and replaces `CHANGE_ME_*` placeholders with random secrets; subsequent runs append new keys without overwriting existing values.
+- **Config & Secrets:** First run copies [.env.example](.env.example) to `/srv/infra/.env` (`chmod 600`) and replaces `CHANGE_ME_*` placeholders with random secrets; subsequent runs append new keys without overwriting existing values. Precedence: caller env > `/srv/infra/.env` > defaults.
 - **Safe Reconfiguration:** Re-running `install.sh` interactively prompts `[y/N]` on already-configured modules (default `N`), archiving previous configs under `/srv/infra/.reconfig-archives/` (`chmod 700`) while preserving persistent data.
 - **Deep Dive:** Full module specs, `.env` schema, resource budgets, and post-run checks live in [SPEC.md](SPEC.md).
 
