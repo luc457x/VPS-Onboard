@@ -2,6 +2,9 @@
 # Phase 3 Block 3: Pi-hole DNS (/srv/infra/pihole)
 # - Strict Tailscale IP Guard: validates TAILSCALE_IP against RFC 6598 CGNAT (100.64.0.0/10)
 #   and aborts with error if missing/invalid — never binds DNS port 53 to 0.0.0.0.
+# - Preconfigures Pi-hole v6 DNS hardening (DNSSEC, domainNeeded, bogusPriv, rate limits)
+#   and Tailscale MagicDNS reverse-lookup forwarding (100.64.0.0/10 -> 100.100.100.100) so
+#   tailnet clients appear by hostname for per-device Groups/rules.
 # - Publishes Web UI exclusively via Traefik with tailscale-only@file & sec-headers@file.
 
 pihole_dir() {
@@ -34,11 +37,38 @@ _pihole_apex_split_dns_host() {
   printf '%s\n' "${BASE_DOMAIN%.}"
 }
 
+_pihole_expected_rev_servers() {
+  local raw="${PIHOLE_REV_SERVERS:-}"
+  if [[ "${raw,,}" == "none" ]]; then
+    return 0
+  fi
+  if [[ -n "$raw" ]]; then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+
+  local ts_fqdn="" ts_tailnet=""
+  ts_fqdn="$(resolve_tailscale_dns_name 2>/dev/null || true)"
+  if [[ -n "$ts_fqdn" && "$ts_fqdn" == *.*.*.* ]]; then
+    ts_tailnet="${ts_fqdn#*.}"
+    if is_tailscale_dns_domain "$ts_tailnet"; then
+      printf 'true,100.64.0.0/10,100.100.100.100,%s\n' "$ts_tailnet"
+      return 0
+    fi
+  fi
+  printf 'true,100.64.0.0/10,100.100.100.100\n'
+}
+
 pihole_check() {
   local dir
   dir="$(pihole_dir)"
   [[ -f "${dir}/docker-compose.yml" ]] || return 1
   grep -Fq 'FTLCONF_dns_listeningMode' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'FTLCONF_dns_dnssec' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'FTLCONF_dns_domainNeeded' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'FTLCONF_dns_bogusPriv' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'FTLCONF_dns_rateLimit_count' "${dir}/docker-compose.yml" || return 1
+  grep -Fq 'FTLCONF_dns_rateLimit_interval' "${dir}/docker-compose.yml" || return 1
   grep -Fq 'pihole-root-redirect' "${dir}/docker-compose.yml" || return 1
   ! grep -Eq '^[[:space:]]*-[[:space:]]*internal-net' "${dir}/docker-compose.yml" || return 1
   [[ -f "${dir}/.env" ]] || return 1
@@ -62,6 +92,16 @@ pihole_check() {
   [[ "$cur_split" == "$exp_split" ]] || return 1
   if [[ -n "$exp_split" ]]; then
     grep -Fq 'FTLCONF_dns_hosts:' "${dir}/docker-compose.yml" || return 1
+  fi
+
+  local exp_rev="" cur_rev=""
+  exp_rev="$(_pihole_expected_rev_servers 2>/dev/null || true)"
+  cur_rev="$(load_env_var "PIHOLE_REV_SERVERS" "${dir}/.env" 2>/dev/null || true)"
+  [[ "$cur_rev" == "$exp_rev" ]] || return 1
+  if [[ -n "$exp_rev" ]]; then
+    grep -Fq 'FTLCONF_dns_revServers:' "${dir}/docker-compose.yml" || return 1
+  else
+    ! grep -Fq 'FTLCONF_dns_revServers:' "${dir}/docker-compose.yml" || return 1
   fi
 
   if cmd_exists docker && docker info >/dev/null 2>&1; then
@@ -115,6 +155,13 @@ pihole_apply() {
   resolve_existing_or_generate_secret "PIHOLE_WEBPASSWORD" "${dir}/.env"
   export PIHOLE_UPSTREAM_DNS_1="${PIHOLE_UPSTREAM_DNS_1:-1.1.1.1}"
   export PIHOLE_UPSTREAM_DNS_2="${PIHOLE_UPSTREAM_DNS_2:-9.9.9.9}"
+  export PIHOLE_DNSSEC="${PIHOLE_DNSSEC:-true}"
+  export PIHOLE_DOMAIN_NEEDED="${PIHOLE_DOMAIN_NEEDED:-true}"
+  export PIHOLE_BOGUS_PRIV="${PIHOLE_BOGUS_PRIV:-true}"
+  export PIHOLE_RATE_LIMIT_COUNT="${PIHOLE_RATE_LIMIT_COUNT:-2000}"
+  export PIHOLE_RATE_LIMIT_INTERVAL="${PIHOLE_RATE_LIMIT_INTERVAL:-60}"
+  local resolved_rev_servers=""
+  resolved_rev_servers="$(_pihole_expected_rev_servers 2>/dev/null || true)"
   export PIHOLE_APEX_SPLIT_HOST=""
   PIHOLE_APEX_SPLIT_HOST="$(_pihole_apex_split_dns_host 2>/dev/null || true)"
 
@@ -142,12 +189,15 @@ pihole_apply() {
     PIHOLE_IMAGE PIHOLE_MEM_LIMIT PIHOLE_MEMSWAP_LIMIT \
     PIHOLE_DOMAIN TRAEFIK_CERT_RESOLVER PIHOLE_TRAEFIK_ENTRYPOINT \
     PIHOLE_WEBPASSWORD PIHOLE_UPSTREAM_DNS_1 PIHOLE_UPSTREAM_DNS_2 \
+    PIHOLE_DNSSEC PIHOLE_DOMAIN_NEEDED PIHOLE_BOGUS_PRIV \
+    PIHOLE_RATE_LIMIT_COUNT PIHOLE_RATE_LIMIT_INTERVAL \
     PIHOLE_APEX_SPLIT_HOST || return 1
 
   set_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
   set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
   set_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
   set_env_var "PIHOLE_WEBPASSWORD" "$PIHOLE_WEBPASSWORD" "${dir}/.env" || return 1
+  set_env_var "PIHOLE_REV_SERVERS" "$resolved_rev_servers" "${dir}/.env" || return 1
   set_env_var "PIHOLE_APEX_SPLIT_HOST" "$PIHOLE_APEX_SPLIT_HOST" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
@@ -164,7 +214,15 @@ services:
       FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
       FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
       FTLCONF_dns_listeningMode: ALL
+      FTLCONF_dns_dnssec: "${PIHOLE_DNSSEC}"
+      FTLCONF_dns_domainNeeded: "${PIHOLE_DOMAIN_NEEDED}"
+      FTLCONF_dns_bogusPriv: "${PIHOLE_BOGUS_PRIV}"
+      FTLCONF_dns_rateLimit_count: "${PIHOLE_RATE_LIMIT_COUNT}"
+      FTLCONF_dns_rateLimit_interval: "${PIHOLE_RATE_LIMIT_INTERVAL}"
 EOF
+  if [[ -n "$resolved_rev_servers" ]]; then
+    printf '      FTLCONF_dns_revServers: "${PIHOLE_REV_SERVERS}"\n' >> "${dir}/docker-compose.yml"
+  fi
   if [[ -n "$PIHOLE_APEX_SPLIT_HOST" ]]; then
     printf '      FTLCONF_dns_hosts: "${TAILSCALE_IP} ${PIHOLE_APEX_SPLIT_HOST}"\n' >> "${dir}/docker-compose.yml"
   fi

@@ -1587,6 +1587,7 @@ TAILSCALE_IP=100.80.90.100 ENABLE_PIHOLE=yes \
 assert_ok "Pi-hole re-run after domain upgrade exits 0" test "$?" -eq 0
 assert_grep "Pi-hole .env synced from stale example.com to MagicDNS" '^PIHOLE_DOMAIN=hostinger-7f\.tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/pihole/.env
 assert_grep "Pi-hole .env synced certResolver to tailscale" '^TRAEFIK_CERT_RESOLVER=tailscale$' /tmp/test_upgrade_srv/infra/pihole/.env
+assert_grep "Pi-hole .env synced Tailscale revServers with tailnet domain" '^PIHOLE_REV_SERVERS=true,100\.64\.0\.0/10,100\.100\.100\.100,tail12345\.ts\.net$' /tmp/test_upgrade_srv/infra/pihole/.env
 
 PATH="/tmp/mock_ts_dns_bin:${PATH}" \
 SRV_ROOT=/tmp/test_upgrade_srv \
@@ -1701,6 +1702,12 @@ pi_ports = pi_svc["ports"]
 assert "100.80.90.100:53:53/tcp" in pi_ports and "100.80.90.100:53:53/udp" in pi_ports, f"Bad pihole ports: {pi_ports}"
 pi_env = pi_svc["environment"]
 assert pi_env.get("FTLCONF_dns_listeningMode") == "ALL", f"Expected Pi-hole v6 FTLCONF_dns_listeningMode=ALL, got {pi_env}"
+assert str(pi_env.get("FTLCONF_dns_dnssec")).lower() == "true", f"Expected FTLCONF_dns_dnssec=true, got {pi_env}"
+assert str(pi_env.get("FTLCONF_dns_domainNeeded")).lower() == "true", f"Expected FTLCONF_dns_domainNeeded=true, got {pi_env}"
+assert str(pi_env.get("FTLCONF_dns_bogusPriv")).lower() == "true", f"Expected FTLCONF_dns_bogusPriv=true, got {pi_env}"
+assert str(pi_env.get("FTLCONF_dns_rateLimit_count")) == "2000", f"Expected FTLCONF_dns_rateLimit_count=2000, got {pi_env}"
+assert str(pi_env.get("FTLCONF_dns_rateLimit_interval")) == "60", f"Expected FTLCONF_dns_rateLimit_interval=60, got {pi_env}"
+assert pi_env.get("FTLCONF_dns_revServers") == "true,100.64.0.0/10,100.100.100.100", f"Expected Tailscale FTLCONF_dns_revServers, got {pi_env}"
 assert "FTLCONF_webserver_api_password" in pi_env and pi_env["FTLCONF_webserver_api_password"], "Missing Pi-hole v6 FTLCONF_webserver_api_password"
 assert pi_env.get("FTLCONF_dns_upstreams") == "1.1.1.1;9.9.9.9", f"Unexpected FTLCONF_dns_upstreams: {pi_env.get('FTLCONF_dns_upstreams')}"
 for legacy_k in ("WEBPASSWORD", "PIHOLE_DNS_", "DNSMASQ_LISTENING"):

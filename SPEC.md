@@ -220,6 +220,12 @@ PIHOLE_DOMAIN=pihole.example.com
 PIHOLE_WEBPASSWORD=CHANGE_ME_STRONG_PIHOLE_PASS
 PIHOLE_UPSTREAM_DNS_1=1.1.1.1
 PIHOLE_UPSTREAM_DNS_2=9.9.9.9
+PIHOLE_DNSSEC=true                      # Validate DNSSEC replies (1.1.1.1 & 9.9.9.9 support DNSSEC)
+PIHOLE_DOMAIN_NEEDED=true               # Never forward non-FQDN A/AAAA queries upstream
+PIHOLE_BOGUS_PRIV=true                  # Never forward reverse lookups for RFC 1918 private ranges
+PIHOLE_RATE_LIMIT_COUNT=2000            # Max queries per client per interval (0 = disable)
+PIHOLE_RATE_LIMIT_INTERVAL=60           # Rate-limit window in seconds (0 = disable)
+PIHOLE_REV_SERVERS=                     # Auto-derived for Tailscale MagicDNS (100.64.0.0/10 -> 100.100.100.100); set 'none' to disable
 
 # Phase 3 Observability: Prometheus + Exporters + Tailscale remote_write (No Grafana on VPS)
 ENABLE_PROMETHEUS=ask                   # yes | no | ask
@@ -521,7 +527,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 * IP Guard: Executes `tailscale ip -4` dynamically. Verifies the retrieved IP matches RFC 6598 CGNAT pattern `^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.`. If unverified or missing, halts with diagnostic error; never binds DNS to `0.0.0.0`.  
 * Port Binding: Binds strictly to `${TAILSCALE_IP}:53:53/tcp` and `${TAILSCALE_IP}:53:53/udp`.  
 * Edge Ingress: Attached **only** to `traefik-net` (not `internal-net`); UI published via Traefik labels (`pihole` entrypoint `:8443` in Tailscale mode or `websecure` in custom mode) protected by `tailscale-only@file`, `sec-headers@file`, and `pihole-root-redirect@docker` (redirects `/` to `/admin/` so visiting the base URL never returns 404).  
-* Upstream DNS: Configures upstream resolvers to Cloudflare (`1.1.1.1`) and Quad9 (`9.9.9.9`).
+* Upstream DNS & Hardening: Configures upstream resolvers to Cloudflare (`1.1.1.1`) and Quad9 (`9.9.9.9`) with Pi-hole v6 defaults (`FTLCONF_dns_listeningMode=ALL`, `FTLCONF_dns_dnssec=true`, `FTLCONF_dns_domainNeeded=true`, `FTLCONF_dns_bogusPriv=true`, `FTLCONF_dns_rateLimit_count=2000`, `FTLCONF_dns_rateLimit_interval=60`) plus automatic Tailscale MagicDNS reverse forwarding (`FTLCONF_dns_revServers=true,100.64.0.0/10,100.100.100.100[,<tailnet>.ts.net]`) so remote tailnet clients resolve by hostname for per-device Groups.
 
 ### **4\. `04_prometheus_observability.sh` (`/srv/infra/prometheus`)**
 
@@ -685,6 +691,13 @@ services:
       FTLCONF_webserver_api_password: ${PIHOLE_WEBPASSWORD}
       FTLCONF_dns_upstreams: "${PIHOLE_UPSTREAM_DNS_1};${PIHOLE_UPSTREAM_DNS_2}"
       FTLCONF_dns_listeningMode: ALL
+      FTLCONF_dns_dnssec: "${PIHOLE_DNSSEC}"
+      FTLCONF_dns_domainNeeded: "${PIHOLE_DOMAIN_NEEDED}"
+      FTLCONF_dns_bogusPriv: "${PIHOLE_BOGUS_PRIV}"
+      FTLCONF_dns_rateLimit_count: "${PIHOLE_RATE_LIMIT_COUNT}"
+      FTLCONF_dns_rateLimit_interval: "${PIHOLE_RATE_LIMIT_INTERVAL}"
+      # Auto-derived Tailscale MagicDNS reverse forwarding (omitted if PIHOLE_REV_SERVERS=none):
+      FTLCONF_dns_revServers: "${PIHOLE_REV_SERVERS}"
       # Optional (added when TRAEFIK_APEX_EXTERNAL_REDIRECT_URL is set on a custom BASE_DOMAIN):
       # FTLCONF_dns_hosts: "${TAILSCALE_IP} ${PIHOLE_APEX_SPLIT_HOST}"
     volumes:
