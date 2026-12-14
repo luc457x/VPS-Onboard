@@ -8,6 +8,7 @@
 BACKUP_DIR="${BACKUP_DIR:-${SRV_ROOT:-/srv}/infra/backup}"
 BACKUP_LOG_FILE="${BACKUP_LOG_FILE:-/var/log/vps-backup.log}"
 _RESTIC_AUTH_RETRY=0
+_RESTIC_REPO_AUTO=0
 
 restic_setup_check() {
   cmd_exists restic || return 1
@@ -148,12 +149,32 @@ _parse_env_value() {
   raw="${raw#"${raw%%[![:space:]]*}"}"
   [[ -z "$raw" ]] && { printf ''; return 0; }
   local first_char="${raw:0:1}"
-  if [[ "$first_char" == '"' || "$first_char" == "'" ]]; then
+  if [[ "$first_char" == '"' ]]; then
+    local rest="${raw:1}"
+    local val="" i=0 len="${#rest}" ch="" next=""
+    while (( i < len )); do
+      ch="${rest:$i:1}"
+      if [[ "$ch" == '\' && $((i + 1)) -lt $len ]]; then
+        next="${rest:$((i + 1)):1}"
+        if [[ "$next" == '"' || "$next" == '\' ]]; then
+          val+="$next"
+          i=$((i + 2))
+          continue
+        fi
+      elif [[ "$ch" == '"' ]]; then
+        break
+      fi
+      val+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$val"
+    return 0
+  elif [[ "$first_char" == "'" ]]; then
     local rest="${raw:1}"
     local val="" i=0 len="${#rest}" ch=""
     while (( i < len )); do
       ch="${rest:$i:1}"
-      [[ "$ch" == "$first_char" ]] && break
+      [[ "$ch" == "'" ]] && break
       val+="$ch"
       i=$((i + 1))
     done
@@ -387,7 +408,7 @@ run_daily() {
   fi
 
   restic backup --tag daily --exclude-file "$EXCLUDES_FILE" "${targets[@]}"
-  restic forget --tag daily --keep-last "${BACKUP_KEEP_DAILY:-6}" --prune
+  restic forget --group-by '' --tag daily --keep-last "${BACKUP_KEEP_DAILY:-6}" --prune
   enforce_repo_size_cap
 }
 
@@ -400,7 +421,7 @@ run_weekly() {
   fi
 
   restic tag --add weekly --remove daily "$oldest_daily"
-  restic forget --tag weekly --keep-last "${BACKUP_KEEP_WEEKLY:-3}" --prune
+  restic forget --group-by '' --tag weekly --keep-last "${BACKUP_KEEP_WEEKLY:-3}" --prune
   enforce_repo_size_cap
 }
 
@@ -468,12 +489,20 @@ install -m 600 "${RESTORE_DIR}/srv/infra/.env" /srv/infra/.env
 if [[ -f "${RESTORE_DIR}/srv/traefik/.env" ]]; then
   install -m 600 "${RESTORE_DIR}/srv/traefik/.env" /srv/traefik/.env
 fi
-install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
-chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+if [[ -f "${RESTORE_DIR}/srv/traefik/acme/acme.json" ]]; then
+  install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
+  chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+fi
 
-cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
-cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
-cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+if [[ -f "${RESTORE_DIR}/srv/traefik/docker-compose.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
+fi
+if [[ -d "${RESTORE_DIR}/srv/traefik/conf" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
+fi
+if [[ -d "${RESTORE_DIR}/srv/traefik/dynamic" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+fi
 if [[ -f "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" ]]; then
   cp -a "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" /srv/data/postgres/conf/postgresql.conf
 fi
@@ -483,9 +512,15 @@ fi
 if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-pihole" ]]; then
   cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-pihole/." /srv/infra/pihole/etc-pihole/
 fi
-cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
-cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
-cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
+fi
+if [[ -f "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
+fi
+if [[ -f "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+fi
 chown 65534:65534 /srv/infra/prometheus/data
 
 POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-$(awk -F= '/^[[:space:]]*POSTGRES_SUPERUSER=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, ""); print; exit}' /srv/infra/.env 2>/dev/null || true)}"
@@ -524,7 +559,10 @@ EOF
   if [[ -n "${R2_ACCOUNT_ID:-}" && -n "${R2_BUCKET:-}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" && -n "${RESTIC_PASSWORD:-}" ]]; then
     export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
     export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
-    export RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-s3:https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}}"
+    if [[ -z "${RESTIC_REPOSITORY:-}" || "${_RESTIC_REPO_AUTO:-0}" == "1" ]]; then
+      _RESTIC_REPO_AUTO=1
+      export RESTIC_REPOSITORY="s3:https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}"
+    fi
     export RESTIC_PASSWORD
     if ! restic snapshots >/dev/null 2>&1; then
       if ! restic init; then
@@ -536,6 +574,7 @@ EOF
       log_ok "Initialized encrypted Restic repository at ${RESTIC_REPOSITORY}."
     else
       log_ok "Restic repository already initialized at ${RESTIC_REPOSITORY}."
+      _restic_handle_existing_backups || return 1
     fi
   else
     log_warn "R2 credentials not yet populated in ${ENV_FILE}; skipping 'restic init' (scripts deployed)."
@@ -548,6 +587,184 @@ EOF
     fi
   fi
 
+  return 0
+}
+
+_restic_get_snapshot_summary() {
+  local json_out=""
+  json_out="$(restic snapshots --json 2>/dev/null || true)"
+  if [[ -n "$json_out" ]] && cmd_exists python3; then
+    local parsed=""
+    parsed="$(python3 - "$json_out" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(data, list):
+    sys.exit(1)
+count = len(data)
+latest = "none"
+if count > 0:
+    times = sorted(str(item.get("time", "")) for item in data if isinstance(item, dict) and item.get("time"))
+    if times:
+        t = times[-1].replace("T", " ")
+        if "." in t:
+            head, tail = t.split(".", 1)
+            tz = ""
+            for marker in ("Z", "+", "-"):
+                idx = tail.find(marker)
+                if idx != -1:
+                    tz = tail[idx:]
+                    break
+            t = head + tz
+        latest = t
+print(f"{count}|{latest}")
+PY
+)"
+    if [[ "$parsed" =~ ^[0-9]+\| ]]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+
+  local compact_out="" count=0 latest="none"
+  compact_out="$(restic snapshots --compact 2>/dev/null || true)"
+  if [[ -n "$compact_out" ]]; then
+    local line=""
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^[0-9a-f]{8}[[:space:]]+([0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}) ]]; then
+        count=$((count + 1))
+        latest="${BASH_REMATCH[1]}"
+      fi
+    done <<< "$compact_out"
+  fi
+  printf '%s|%s\n' "$count" "$latest"
+}
+
+_restic_get_all_snapshot_ids() {
+  local json_out=""
+  json_out="$(restic snapshots --json 2>/dev/null || true)"
+  if [[ -n "$json_out" ]] && cmd_exists python3; then
+    local parsed=""
+    parsed="$(python3 - "$json_out" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if not isinstance(data, list):
+    sys.exit(1)
+for item in data:
+    if isinstance(item, dict):
+        sid = item.get("short_id") or item.get("id") or ""
+        if sid:
+            print(sid)
+PY
+)"
+    if [[ -n "$parsed" ]]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+
+  local compact_out="" line=""
+  compact_out="$(restic snapshots --compact 2>/dev/null || true)"
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^([0-9a-f]{8})[[:space:]]+[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]]+ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+  done <<< "$compact_out"
+}
+
+_restic_handle_existing_backups() {
+  local summary="" snap_count="0" latest_time="none"
+  summary="$(_restic_get_snapshot_summary)"
+  snap_count="${summary%%|*}"
+  latest_time="${summary#*|}"
+  [[ "$snap_count" =~ ^[0-9]+$ ]] || snap_count=0
+
+  if [[ "$snap_count" -eq 0 ]]; then
+    log_info "Repository currently contains 0 snapshots."
+    return 0
+  fi
+
+  log_info "Found ${snap_count} existing backup snapshot(s) in R2 (latest: ${latest_time})."
+  if ! is_interactive || [[ "$DRY_RUN" == "1" ]]; then
+    return 0
+  fi
+
+  local choice="1"
+  if declare -F tui_is_supported >/dev/null 2>&1 && tui_is_supported && declare -F tui_select_menu >/dev/null 2>&1; then
+    if tui_select_menu \
+      "Existing R2 Backups Detected" \
+      "Found ${snap_count} snapshot(s) in bucket '${R2_BUCKET}' (latest: ${latest_time})." \
+      0 \
+      "Keep existing backups|Leave all ${snap_count} snapshot(s) untouched (recommended)" \
+      "Forget & prune ALL snapshots|Wipe all ${snap_count} snapshot(s) from R2 (keeps initialized repo)" \
+      "Keep only latest snapshot|Remove $((snap_count - 1)) older snapshot(s) and prune"; then
+      choice="$((_TUI_SELECTED_INDEX + 1))"
+    else
+      choice="1"
+    fi
+  else
+    local menu_hdr=""
+    menu_hdr="$(cat <<EOF
+Existing R2 backup snapshots detected (${snap_count} total, latest: ${latest_time}):
+  1) Keep existing backups (default)
+  2) Forget & prune ALL existing snapshots (keeps initialized repo)
+  3) Keep only the latest snapshot and prune older ones
+EOF
+)"
+    choice="$(prompt_choice "$menu_hdr" "Choose action [1/2/3] (default: 1)" "Default keeps all existing R2 snapshots untouched.")"
+  fi
+
+  choice="${choice#"${choice%%[![:space:]]*}"}"
+  choice="${choice%"${choice##*[![:space:]]}"}"
+
+  case "$choice" in
+    2)
+      log_warn "This will permanently delete ALL ${snap_count} snapshot(s) in bucket '${R2_BUCKET}'."
+      local confirm_word=""
+      printf 'Type DELETE to permanently wipe all %s snapshot(s) (anything else cancels): ' "$snap_count"
+      if ! IFS= read -r confirm_word; then
+        printf '\n'
+        log_skip "Backup wipe cancelled — existing snapshots kept."
+        return 0
+      fi
+      if [[ "$confirm_word" == "DELETE" ]]; then
+        log_run "Forgetting and pruning all existing snapshots from ${RESTIC_REPOSITORY}..."
+        local snap_ids=() sid=""
+        while IFS= read -r sid; do
+          [[ -n "$sid" ]] && snap_ids+=("$sid")
+        done < <(_restic_get_all_snapshot_ids)
+        if [[ "${#snap_ids[@]}" -eq 0 ]]; then
+          log_ok "No snapshots remain in ${RESTIC_REPOSITORY}."
+        else
+          restic forget --prune "${snap_ids[@]}" || return 1
+          log_ok "Cleaned all existing R2 snapshots (initialized repository kept ready)."
+        fi
+      else
+        log_skip "Backup wipe cancelled — existing snapshots kept."
+      fi
+      ;;
+    3)
+      if (( snap_count <= 1 )); then
+        log_ok "Only 1 snapshot exists — nothing older to prune."
+      elif prompt_yes_no \
+        "Remove $((snap_count - 1)) older snapshot(s) and keep only the latest (${latest_time})?" \
+        "Skip (default) to keep all snapshots."; then
+        log_run "Pruning older snapshots (keeping latest 1)..."
+        restic forget --group-by '' --keep-last 1 --prune || return 1
+        log_ok "Pruned older snapshots (kept latest snapshot)."
+      else
+        log_skip "Kept all ${snap_count} existing R2 backup snapshots."
+      fi
+      ;;
+    1|""|skip|*)
+      log_ok "Keeping ${snap_count} existing R2 backup snapshot(s)."
+      ;;
+  esac
   return 0
 }
 
