@@ -15,6 +15,11 @@ _DNS_LAST_STATUS=""
 _DNS_AUTH_FAILED=0
 _DNS_SYNC_DECLINED_THIS_RUN=0
 
+dns_reset_run_state() {
+  _DNS_AUTH_FAILED=0
+  _DNS_SYNC_DECLINED_THIS_RUN=0
+}
+
 dns_records_state_file() {
   printf '%s/.dns-records-synced\n' "${TRAEFIK_DIR:-/srv/traefik}"
 }
@@ -48,7 +53,11 @@ dns_collect_target_subdomains() {
   if [[ "${PROMETHEUS_EXPOSE_TRAEFIK:-true}" == "true" ]]; then
     candidates+=("$(resolve_service_domain "${PROMETHEUS_DOMAIN:-}" "prometheus")")
   fi
-  if [[ "${TRAEFIK_EXPOSE_POSTGRES_TCP:-true}" == "true" ]]; then
+  if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1; then
+    if traefik_postgres_tcp_enabled; then
+      candidates+=("$(resolve_service_domain "${POSTGRES_DOMAIN:-}" "postgres")")
+    fi
+  elif [[ "${TRAEFIK_EXPOSE_POSTGRES_TCP:-true}" =~ ^([Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|1)$ ]]; then
     candidates+=("$(resolve_service_domain "${POSTGRES_DOMAIN:-}" "postgres")")
   fi
   if [[ "${OPENBOT_EXPOSE_TRAEFIK:-false}" == "true" ]]; then
@@ -452,12 +461,15 @@ dns_records_apply() {
   local provider=""
   provider="$(traefik_effective_dns_provider)"
   local base="${BASE_DOMAIN%.}"
-  local token=""
+  local token="" _load_fn="load_env_var"
+  if declare -F load_compose_env_var >/dev/null 2>&1; then
+    _load_fn="load_compose_env_var"
+  fi
 
   if [[ "$provider" == "hostinger" ]]; then
     token="${HOSTINGER_API_TOKEN:-}"
     if [[ -z "$token" && -f "${TRAEFIK_ENV_FILE:-}" ]]; then
-      token="$(load_env_var "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+      token="$("$_load_fn" "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
     fi
     if [[ -z "$token" || "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
       local prev_tok="$token"
@@ -466,7 +478,11 @@ dns_records_apply() {
       if [[ -n "$token" ]]; then
         _traefik_persist_master_var "HOSTINGER_API_TOKEN" "$token"
         if [[ -f "${TRAEFIK_ENV_FILE:-}" ]]; then
-          set_env_var "HOSTINGER_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          if declare -F set_compose_env_var >/dev/null 2>&1; then
+            set_compose_env_var "HOSTINGER_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          else
+            set_env_var "HOSTINGER_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          fi
         fi
       fi
     fi
@@ -477,7 +493,7 @@ dns_records_apply() {
   else
     token="${CF_DNS_API_TOKEN:-}"
     if [[ -z "$token" && -f "${TRAEFIK_ENV_FILE:-}" ]]; then
-      token="$(load_env_var "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+      token="$("$_load_fn" "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
     fi
     if [[ -z "$token" || "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
       local prev_tok="$token"
@@ -486,7 +502,11 @@ dns_records_apply() {
       if [[ -n "$token" ]]; then
         _traefik_persist_master_var "CF_DNS_API_TOKEN" "$token"
         if [[ -f "${TRAEFIK_ENV_FILE:-}" ]]; then
-          set_env_var "CF_DNS_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          if declare -F set_compose_env_var >/dev/null 2>&1; then
+            set_compose_env_var "CF_DNS_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          else
+            set_env_var "CF_DNS_API_TOKEN" "$token" "$TRAEFIK_ENV_FILE" || true
+          fi
         fi
       fi
     fi
@@ -577,7 +597,7 @@ traefik_maybe_sync_dns_records() {
   if run_with_retry "${provider_label} DNS A record sync" dns_records_apply; then
     log_ok "Tailscale DNS A records synced via ${provider_label}."
   else
-    log_warn "${provider_label} DNS A record sync did not complete — you can retry later with: sudo ./install.sh --only dns-records"
+    log_warn "${provider_label} DNS A record sync did not complete — you can retry later with: sudo config --only dns-records"
   fi
   return 0
 }

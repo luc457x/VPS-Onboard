@@ -14,6 +14,10 @@ TRAEFIK_SKIP_DEFAULT_PATHS="${TRAEFIK_SKIP_DEFAULT_PATHS:-0}"
 TRAEFIK_DETECTED_REASON=""
 _TRAEFIK_DOMAIN_CONFIGURED_THIS_RUN=0
 
+traefik_reset_run_state() {
+  _TRAEFIK_DOMAIN_CONFIGURED_THIS_RUN=0
+}
+
 if ! declare -F traefik_maybe_sync_dns_records >/dev/null 2>&1; then
   _TRAEFIK_MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   if [[ -f "${_TRAEFIK_MODULE_DIR}/04_dns_records.sh" ]]; then
@@ -26,7 +30,7 @@ _traefik_persist_master_var() {
   local key="$1"
   local value="$2"
   printf -v "$key" '%s' "$value"
-  export "$key"
+  export "${key?}"
   if [[ "$DRY_RUN" != "1" && -f "${ENV_FILE:-}" ]]; then
     set_env_var "$key" "$value" "$ENV_FILE" || true
   fi
@@ -436,7 +440,8 @@ traefik_configure_domain_and_tls() {
       ;;
 
     skip|*)
-      export TRAEFIK_CERT_RESOLVER="$(resolve_traefik_cert_resolver "${BASE_DOMAIN:-}")"
+      TRAEFIK_CERT_RESOLVER="$(resolve_traefik_cert_resolver "${BASE_DOMAIN:-}")"
+      export TRAEFIK_CERT_RESOLVER
       ;;
   esac
 
@@ -472,29 +477,50 @@ ensure_traefik_env_file() {
     ts_ip="$(resolve_tailscale_ip 2>/dev/null || true)"
   fi
 
+  local _set_fn="set_env_var"
+  if declare -F set_compose_env_var >/dev/null 2>&1; then
+    _set_fn="set_compose_env_var"
+  fi
+
   if [[ ! -f "$target" ]]; then
-    cat > "$target" <<EOF
-# Traefik environment variables (keep permissions at 600).
-# Set ACME_EMAIL before requesting Let's Encrypt certificates (not needed in tailscale mode).
-ACME_EMAIL=${acme_email}
-TRAEFIK_DASHBOARD_DOMAIN=${dashboard_domain}
-TRAEFIK_CERT_RESOLVER=${cert_resolver}
-TRAEFIK_DASHBOARD_ENTRYPOINT=${dashboard_ep}
-EOF
+    local tmp_env=""
+    tmp_env="$(mktemp "${parent_dir}/.env.tmp.XXXXXX")" || return 1
+    chmod 600 "$tmp_env" || { rm -f "$tmp_env"; return 1; }
+    local fmt_fn=""
+    if declare -F _format_compose_env_value >/dev/null 2>&1; then
+      fmt_fn="_format_compose_env_value"
+    fi
+    _write_traefik_kv() {
+      local k="$1" v="$2"
+      if [[ -n "$fmt_fn" ]]; then
+        v="$("$fmt_fn" "$v")"
+      fi
+      printf '%s=%s\n' "$k" "$v" >> "$tmp_env"
+    }
+    {
+      printf '# Traefik environment variables (keep permissions at 600).\n'
+      printf '# Set ACME_EMAIL before requesting Let'\''s Encrypt certificates (not needed in tailscale mode).\n'
+    } > "$tmp_env" || { rm -f "$tmp_env"; return 1; }
+    _write_traefik_kv "ACME_EMAIL" "$acme_email"
+    _write_traefik_kv "TRAEFIK_DASHBOARD_DOMAIN" "$dashboard_domain"
+    _write_traefik_kv "TRAEFIK_CERT_RESOLVER" "$cert_resolver"
+    _write_traefik_kv "TRAEFIK_DASHBOARD_ENTRYPOINT" "$dashboard_ep"
     if [[ "$acme_mode" == "dns01" ]]; then
       local dns_prov=""
       dns_prov="$(traefik_effective_dns_provider)"
       [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
-      printf 'TRAEFIK_DNS_PROVIDER=%s\n' "$dns_prov" >> "$target"
+      _write_traefik_kv "TRAEFIK_DNS_PROVIDER" "$dns_prov"
       if [[ "$dns_prov" == "hostinger" ]]; then
-        printf 'HOSTINGER_API_TOKEN=%s\n' "${HOSTINGER_API_TOKEN:-}" >> "$target"
+        _write_traefik_kv "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN:-}"
       else
-        printf 'CF_DNS_API_TOKEN=%s\n' "${CF_DNS_API_TOKEN:-}" >> "$target"
+        _write_traefik_kv "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN:-}"
       fi
     fi
     if [[ -n "$ts_ip" ]]; then
-      printf 'TAILSCALE_IP=%s\n' "$ts_ip" >> "$target"
+      _write_traefik_kv "TAILSCALE_IP" "$ts_ip"
     fi
+    unset -f _write_traefik_kv
+    mv "$tmp_env" "$target" || { rm -f "$tmp_env"; return 1; }
     chmod 600 "$target" || return 1
     log_ok "Created Traefik env file at $target (chmod 600)."
     return 0
@@ -507,32 +533,32 @@ EOF
   fi
 
   if [[ -n "$acme_email" ]]; then
-    set_env_var "ACME_EMAIL" "$acme_email" "$target" || return 1
+    "$_set_fn" "ACME_EMAIL" "$acme_email" "$target" || return 1
   fi
   if [[ -n "$dashboard_domain" ]]; then
-    set_env_var "TRAEFIK_DASHBOARD_DOMAIN" "$dashboard_domain" "$target" || return 1
+    "$_set_fn" "TRAEFIK_DASHBOARD_DOMAIN" "$dashboard_domain" "$target" || return 1
   fi
-  set_env_var "TRAEFIK_CERT_RESOLVER" "$cert_resolver" "$target" || return 1
-  set_env_var "TRAEFIK_DASHBOARD_ENTRYPOINT" "$dashboard_ep" "$target" || return 1
+  "$_set_fn" "TRAEFIK_CERT_RESOLVER" "$cert_resolver" "$target" || return 1
+  "$_set_fn" "TRAEFIK_DASHBOARD_ENTRYPOINT" "$dashboard_ep" "$target" || return 1
 
   if [[ "$acme_mode" == "dns01" ]]; then
     local dns_prov=""
     dns_prov="$(traefik_effective_dns_provider)"
     [[ "$dns_prov" == "hostinger" ]] || dns_prov="cloudflare"
-    set_env_var "TRAEFIK_DNS_PROVIDER" "$dns_prov" "$target" || return 1
+    "$_set_fn" "TRAEFIK_DNS_PROVIDER" "$dns_prov" "$target" || return 1
     if [[ "$dns_prov" == "hostinger" ]]; then
       remove_env_var "CF_DNS_API_TOKEN" "$target" || true
       if [[ -n "${HOSTINGER_API_TOKEN:-}" ]]; then
-        set_env_var "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$target" || return 1
+        "$_set_fn" "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$target" || return 1
       elif ! grep -Eq '^[[:space:]]*HOSTINGER_API_TOKEN=' "$target"; then
-        set_env_var "HOSTINGER_API_TOKEN" "" "$target" || return 1
+        "$_set_fn" "HOSTINGER_API_TOKEN" "" "$target" || return 1
       fi
     else
       remove_env_var "HOSTINGER_API_TOKEN" "$target" || true
       if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
-        set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$target" || return 1
+        "$_set_fn" "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$target" || return 1
       elif ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$target"; then
-        set_env_var "CF_DNS_API_TOKEN" "" "$target" || return 1
+        "$_set_fn" "CF_DNS_API_TOKEN" "" "$target" || return 1
       fi
     fi
   else
@@ -541,7 +567,7 @@ EOF
     remove_env_var "TRAEFIK_DNS_PROVIDER" "$target" || true
   fi
   if [[ -n "$ts_ip" ]]; then
-    set_env_var "TAILSCALE_IP" "$ts_ip" "$target" || return 1
+    "$_set_fn" "TAILSCALE_IP" "$ts_ip" "$target" || return 1
   elif ! traefik_is_tailscale_mode && ! traefik_postgres_tcp_enabled; then
     remove_env_var "TAILSCALE_IP" "$target" || true
   fi

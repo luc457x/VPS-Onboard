@@ -5,7 +5,6 @@
 #   and prompts before restarting docker.service
 # - Checks & creates shared external networks (`traefik-net`, `internal-net`) individually
 
-DOCKER_SHARED_NETWORKS=("traefik-net" "internal-net")
 _CURRENT_DOCKER_NET=""
 
 # ---------------------------------------------------------------------------
@@ -254,7 +253,14 @@ EOF
     if prompt_yes_no \
       "Restart docker.service now to apply $DOCKER_DAEMON_JSON?" \
       "Skip to avoid interrupting running containers; restart Docker manually during a maintenance window."; then
-      service_reload_or_restart docker || return 1
+      if has_systemd; then
+        systemctl restart docker || return 1
+      elif cmd_exists service; then
+        service docker restart || return 1
+      else
+        log_warn "Neither systemd nor service manager available; restart dockerd manually."
+        return 1
+      fi
       log_ok "docker.service restarted."
     else
       log_skip "Docker service restart deferred (daemon.json updated)."

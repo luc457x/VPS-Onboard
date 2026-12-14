@@ -4,7 +4,7 @@
 # - On VPS-Onboard-managed Traefik stacks:
 #   * Allows interactive configuration/upgrade of domain (custom vs. Tailscale MagicDNS)
 #     and valid HTTPS certificate mode (Cloudflare DNS-01, HTTP-01, or native Tailscale TLS)
-#   * Backs up traefik.yml (and managed docker-compose.yml) to .bak before updating
+#   * Archives traefik.yml and managed docker-compose.yml under /srv/infra/.reconfig-archives/traefik/ prior to updates
 #   * Reloads the running Traefik container so static config & .env changes take effect
 # - Leaves externally managed traefik.yml and docker-compose.yml untouched.
 
@@ -35,6 +35,7 @@ traefik_hardening_check() {
   [[ -f "$mw_file" ]] || return 1
   grep -Fq 'tailscale-only:' "$mw_file" || return 1
   grep -Fq '100.64.0.0/10' "$mw_file" || return 1
+  grep -Fq 'fd7a:115c:a1e0::/48' "$mw_file" || return 1
   grep -Fq 'sec-headers:' "$mw_file" || return 1
   grep -Fq 'tailscale-only-tcp:' "$mw_file" || return 1
 
@@ -73,6 +74,9 @@ traefik_hardening_check() {
       if declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1; then
         if traefik_postgres_tcp_enabled; then
           grep -Fq ':5432:5432' "$compose_file" || return 1
+          if resolve_tailscale_ip >/dev/null 2>&1 && grep -Fq '127.0.0.1:5432:5432' "$compose_file"; then
+            return 1
+          fi
         else
           ! grep -Fq ':5432:5432' "$compose_file" || return 1
         fi
@@ -87,18 +91,21 @@ traefik_hardening_check() {
       grep -Fq 'dnsChallenge:' "$static_cfg" || return 1
       grep -Fq "provider: ${dns_prov}" "$static_cfg" || return 1
       if is_interactive && [[ -f "$TRAEFIK_ENV_FILE" ]]; then
-        local cur_tok=""
+        local cur_tok="" _load_fn="load_env_var"
+        if declare -F load_compose_env_var >/dev/null 2>&1; then
+          _load_fn="load_compose_env_var"
+        fi
         if [[ "$dns_prov" == "hostinger" ]]; then
-          cur_tok="$(load_env_var "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+          cur_tok="$("$_load_fn" "HOSTINGER_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
           [[ -n "$cur_tok" || -n "${HOSTINGER_API_TOKEN:-}" ]] || return 1
         else
-          cur_tok="$(load_env_var "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
+          cur_tok="$("$_load_fn" "CF_DNS_API_TOKEN" "$TRAEFIK_ENV_FILE" 2>/dev/null || true)"
           [[ -n "$cur_tok" || -n "${CF_DNS_API_TOKEN:-}" ]] || return 1
         fi
       fi
     elif [[ "$acme_mode" == "tailscale" ]]; then
       grep -Fq 'tailscale: {}' "$static_cfg" || return 1
-      grep -Eq '^[[:space:]]*prometheus:' "$static_cfg" || return 1
+      grep -Fq ':8445"' "$static_cfg" || return 1
       ! grep -Eq '^[[:space:]]*openbot:' "$static_cfg" || return 1
       if _traefik_is_managed_compose "$compose_file"; then
         grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file" || return 1
@@ -155,7 +162,9 @@ http:
       ipAllowList:
         sourceRange:
           - "100.64.0.0/10"
+          - "fd7a:115c:a1e0::/48"
           - "127.0.0.1/32"
+          - "::1/128"
 
     sec-headers:
       headers:
@@ -173,7 +182,9 @@ tcp:
       ipAllowList:
         sourceRange:
           - "100.64.0.0/10"
+          - "fd7a:115c:a1e0::/48"
           - "127.0.0.1/32"
+          - "::1/128"
 EOF
   chmod 644 "$mw_file"
 
@@ -238,7 +249,7 @@ http:
 
   routers:
     apex-vpn:
-      rule: "Host(\`${apex_domain}\`) && ClientIP(\`100.64.0.0/10\`, \`127.0.0.1/32\`)"
+      rule: "Host(\`${apex_domain}\`) && ClientIP(\`100.64.0.0/10\`, \`fd7a:115c:a1e0::/48\`, \`127.0.0.1/32\`, \`::1/128\`)"
       entryPoints:
         - websecure
       priority: 200
@@ -293,7 +304,7 @@ EOF
       needs_static_rewrite=1
     elif [[ "$acme_mode" == "dns01" ]] && (! grep -Fq 'dnsChallenge:' "$static_cfg" || ! grep -Fq "provider: ${dns_prov}" "$static_cfg"); then
       needs_static_rewrite=1
-    elif [[ "$acme_mode" == "tailscale" ]] && (! grep -Fq 'tailscale: {}' "$static_cfg" || ! grep -Eq '^[[:space:]]*prometheus:' "$static_cfg" || grep -Eq '^[[:space:]]*openbot:' "$static_cfg"); then
+    elif [[ "$acme_mode" == "tailscale" ]] && (! grep -Fq 'tailscale: {}' "$static_cfg" || ! grep -Fq ':8445"' "$static_cfg" || grep -Eq '^[[:space:]]*openbot:' "$static_cfg"); then
       needs_static_rewrite=1
     elif [[ "$acme_mode" == "http01" ]] && ! grep -Fq 'httpChallenge:' "$static_cfg"; then
       needs_static_rewrite=1
@@ -302,8 +313,7 @@ EOF
     fi
 
     if [[ "$needs_static_rewrite" -eq 1 ]]; then
-      cp -a "$static_cfg" "${static_cfg}.bak" || return 1
-      [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && archive_config_file "$static_cfg" "traefik" || true
+      archive_config_file "$static_cfg" "traefik" || return 1
       traefik_write_static_config "$static_cfg" || return 1
       updated_traefik=1
     fi
@@ -346,7 +356,7 @@ EOF
         needs_compose_rewrite=1
       elif ! traefik_is_tailscale_mode && grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
         needs_compose_rewrite=1
-      elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled && ! grep -Fq ':5432:5432' "$compose_file"; then
+      elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && traefik_postgres_tcp_enabled && (! grep -Fq ':5432:5432' "$compose_file" || (resolve_tailscale_ip >/dev/null 2>&1 && grep -Fq '127.0.0.1:5432:5432' "$compose_file")); then
         needs_compose_rewrite=1
       elif declare -F traefik_postgres_tcp_enabled >/dev/null 2>&1 && ! traefik_postgres_tcp_enabled && grep -Fq ':5432:5432' "$compose_file"; then
         needs_compose_rewrite=1
@@ -355,12 +365,13 @@ EOF
       fi
 
       if [[ "$needs_compose_rewrite" -eq 1 ]]; then
-        cp -a "$compose_file" "${compose_file}.bak" || return 1
-        [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && archive_config_file "$compose_file" "traefik" || true
+        archive_config_file "$compose_file" "traefik" || return 1
         traefik_write_compose_file "$compose_file" || return 1
         updated_traefik=1
       fi
     fi
+
+    prune_old_archives "traefik" || true
 
     if [[ "$updated_traefik" -eq 1 ]] && cmd_exists docker && docker info >/dev/null 2>&1; then
       if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'traefik'; then
@@ -378,19 +389,23 @@ EOF
       log_warn "External/custom ${static_cfg} detected — leaving static config untouched for ${acme_mode}."
     fi
     if [[ "$acme_mode" == "dns01" ]]; then
+      local _set_fn="set_env_var"
+      if declare -F set_compose_env_var >/dev/null 2>&1; then
+        _set_fn="set_compose_env_var"
+      fi
       local dns_prov=""
       dns_prov="$(traefik_effective_dns_provider)"
       if [[ "$dns_prov" == "hostinger" ]]; then
         if [[ -n "${HOSTINGER_API_TOKEN:-}" ]]; then
-          set_env_var "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
+          "$_set_fn" "HOSTINGER_API_TOKEN" "${HOSTINGER_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
         elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*HOSTINGER_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
-          set_env_var "HOSTINGER_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+          "$_set_fn" "HOSTINGER_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
         fi
       else
         if [[ -n "${CF_DNS_API_TOKEN:-}" ]]; then
-          set_env_var "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
+          "$_set_fn" "CF_DNS_API_TOKEN" "${CF_DNS_API_TOKEN}" "$TRAEFIK_ENV_FILE" || return 1
         elif [[ -f "$TRAEFIK_ENV_FILE" ]] && ! grep -Eq '^[[:space:]]*CF_DNS_API_TOKEN=' "$TRAEFIK_ENV_FILE"; then
-          set_env_var "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
+          "$_set_fn" "CF_DNS_API_TOKEN" "" "$TRAEFIK_ENV_FILE" || return 1
         fi
       fi
     fi
