@@ -3,6 +3,11 @@
 # Coordinates modular phases under phases/phase1/, phase2/, phase3/, phase4/, phase5/, phase6/.
 # Safe to re-run repeatedly on both clean and partially configured systems.
 
+# Strict-mode policy: intentionally uses `set -uo pipefail` WITHOUT `-e`.
+# Check-first predicates (*_check, grep, docker inspect, systemctl is-active)
+# return non-zero normally; interactive steps use `run_with_retry`; and per-block
+# failures increment COUNT_WARN/COUNT_ERR without aborting downstream phases.
+# Mutating commands inside *_apply handle failures explicitly (`|| return 1`).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,12 +20,18 @@ ENV_FILE="${ENV_FILE:-/srv/infra/.env}"
 ONLY_PHASES=""
 ONLY_MODULES=""
 LIST_ONLY=0
+FORCE_MENU=0
+NO_MENU=0
+DO_INSTALL_CLI=0
+DO_UPDATE_CLI=0
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [OPTIONS]
+Usage: config [OPTIONS]   (alias: vps-onboard, or ./install.sh)
 
 Idempotent, interactive Debian 13 VPS installer and reconfiguration tool.
+Running `config` with no arguments on an interactive TTY opens the menu
+(with Full Installation pre-selected). Passing mode flags runs directly.
 In interactive mode, already-configured parts prompt [y/N] to reconfigure and
 safely archive/clean older config files without touching persistent data.
 
@@ -31,8 +42,12 @@ Options:
                           Phase 2:   5|docker (docker-engine, log-driver, networks), 6|traefik, traefik-hardening, dns-records
                           Phase 3:   postgres, redis, pihole, prometheus
                           Phase 4:   windmill, openbot
-                          Phase 5:   backup (restic, backup-timer)
+                          Phase 5:   restic (backup-setup), backup-timer (timer), or backup (both)
                           Phase 6:   agents-cli (cli, agents), gdrive (rclone, drive)
+  --menu                Open the interactive TUI menu.
+  --no-menu             Skip the TUI menu and run full installation directly.
+  --install-cli         Install/refresh `/usr/local/bin/config` (and `/usr/local/lib/vps-onboard/`) and exit.
+  --update              Download and install the latest VPS-Onboard version into `/usr/local/bin/config` and exit.
   --dry-run             Inspect current state and show what would be prompted, without modifying anything.
   --non-interactive     Do not prompt; automatically skip any unconfigured/optional changes (safe default; skips Phase 6).
   --force-interactive   Prompt even if stdin is not a TTY (useful for automated interactive testing).
@@ -63,17 +78,18 @@ Available Phases & Modules:
     - 6, traefik              Traefik v3 detection ("do not touch") & optional /srv/traefik scaffold
     - traefik-hardening       Dynamic middlewares (tailscale-only@file, sec-headers@file) & Hostinger/Cloudflare/Tailscale TLS
     - dns-records (dns-sync)  Automatic Tailscale DNS A records via Hostinger or Cloudflare API
-  phase3 (3) — Core Data & DNS Infrastructure
+  phase3 (3) — Core Data, DNS & Observability
     - postgres (pgvector, pg) PostgreSQL 16 + pgvector on internal-net (8 GB tuned)
     - redis                   Redis 7 with password auth & maxmemory guard on internal-net
     - pihole (dns)            Pi-hole DNS bound strictly to ${TAILSCALE_IP}:53
     - prometheus (metrics)    Prometheus + exporters (3d/2GB local + Tailscale remote_write)
   phase4 (4) — Application & AI Stack
-    - windmill                Windmill server + 1 worker + LSP (tailscale-only UI)
+    - windmill                Windmill server + 2 workers, optional LSP (tailscale-only UI)
     - openbot (bot)           OpenBot container (4 GB max RAM + 2 GB max swap)
   phase5 (5) — Automated Encrypted Cloudflare R2 Backups
-    - backup (restic)         Install restic, deploy backup/restore scripts & init R2 repo
+    - restic (backup-setup)   Install restic, deploy backup/restore scripts & init/clean R2 repo
     - backup-timer (timer)    systemd daily/weekly/monthly timers + 4 GB->3 GB monthly cap guard
+                              (alias `backup` runs both blocks)
   phase6 (6) — Optional Interactive Agents CLI & Developer Tools
     - agents-cli (cli)        Per-tool interactive install/skip: Agy, Codex, Claude Code, herdr, tokless
     - gdrive (rclone, drive)  rclone Google Drive FUSE mount (.agents folder) + OpenBot /workspace/gdrive bind
@@ -121,6 +137,22 @@ while [[ $# -gt 0 ]]; do
       fi
       ENV_FILE="$2"
       shift 2
+      ;;
+    --menu)
+      FORCE_MENU=1
+      shift
+      ;;
+    --no-menu)
+      NO_MENU=1
+      shift
+      ;;
+    --install-cli)
+      DO_INSTALL_CLI=1
+      shift
+      ;;
+    --update)
+      DO_UPDATE_CLI=1
+      shift
       ;;
     --list)
       LIST_ONLY=1
@@ -180,11 +212,25 @@ should_run_module() {
 # Source shared helpers first
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=lib/self_install.sh
+source "${SCRIPT_DIR}/lib/self_install.sh"
+# shellcheck source=lib/tui.sh
+source "${SCRIPT_DIR}/lib/tui.sh"
 
 # Enforce root unless --dry-run
 if [[ "${EUID:-$(id -u)}" -ne 0 && "$DRY_RUN" != "1" ]]; then
   log_err "install.sh must be run as root (or pass --dry-run to inspect)."
   exit 1
+fi
+
+if [[ "$DO_INSTALL_CLI" == "1" ]]; then
+  self_install_cli "$SCRIPT_DIR"
+  exit $?
+fi
+
+if [[ "$DO_UPDATE_CLI" == "1" ]]; then
+  self_update_cli
+  exit $?
 fi
 
 # OS check (warn only, never hard-fail on minor derivatives)
@@ -203,6 +249,8 @@ fi
 
 # Load / provision master .env BEFORE sourcing cleanup/phase modules so .env values
 # are not shadowed by top-level `${VAR:-default}` declarations (caller env still wins).
+_VPS_LOADED_EXAMPLE_ENV=0
+_VPS_EXAMPLE_LOADED_KEYS=()
 if [[ "$DRY_RUN" != "1" ]]; then
   ensure_env_file "$ENV_FILE"
   load_env_file "$ENV_FILE"
@@ -210,9 +258,22 @@ else
   if [[ -f "$ENV_FILE" ]]; then
     load_env_file "$ENV_FILE"
   elif [[ -f "$ENV_EXAMPLE_FILE" ]]; then
+    while IFS= read -r _ex_line || [[ -n "$_ex_line" ]]; do
+      _ex_line="${_ex_line%$'\r'}"
+      _ex_line="${_ex_line#"${_ex_line%%[![:space:]]*}"}"
+      if [[ "$_ex_line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+        _ex_key="${BASH_REMATCH[1]}"
+        if [[ -z "${!_ex_key+x}" ]]; then
+          _VPS_EXAMPLE_LOADED_KEYS+=("$_ex_key")
+        fi
+      fi
+    done < "$ENV_EXAMPLE_FILE"
+    unset _ex_line _ex_key
     load_env_file "$ENV_EXAMPLE_FILE"
+    _VPS_LOADED_EXAMPLE_ENV=1
   fi
 fi
+export _VPS_LOADED_EXAMPLE_ENV
 
 # Source remaining helpers and phase runners
 # shellcheck source=lib/cleanup.sh
@@ -232,41 +293,55 @@ source "${SCRIPT_DIR}/phases/phase5/run.sh"
 # shellcheck source=phases/phase6/run.sh
 source "${SCRIPT_DIR}/phases/phase6/run.sh"
 
-if should_run_phase "1" "phase1"; then
-  run_phase1
+run_selected_phases() {
+  if [[ "$#" -ge 1 ]]; then
+    ONLY_PHASES="$1"
+  fi
+  if [[ "$#" -ge 2 ]]; then
+    ONLY_MODULES="$2"
+  fi
+
+  if should_run_phase "1" "phase1"; then
+    run_phase1
+  fi
+
+  if should_run_phase "2" "phase2"; then
+    run_phase2
+  fi
+
+  if should_run_phase "3" "phase3"; then
+    run_phase3
+  fi
+
+  if should_run_phase "4" "phase4"; then
+    run_phase4
+  fi
+
+  if should_run_phase "5" "phase5"; then
+    run_phase5
+  fi
+
+  if should_run_phase "6" "phase6"; then
+    run_phase6
+  fi
+
+  cleanup_post_reconfigure_summary
+}
+
+maybe_auto_self_install
+
+if [[ "$FORCE_MENU" == "1" && "$NON_INTERACTIVE" != "1" ]]; then
+  tui_run_main_menu
+  exit $?
 fi
 
-if should_run_phase "2" "phase2"; then
-  run_phase2
+if [[ "$NO_MENU" != "1" && "$NON_INTERACTIVE" != "1" && "$FORCE_INTERACTIVE" != "1" && "$DRY_RUN" != "1" && -z "$ONLY_PHASES" && -z "$ONLY_MODULES" && -t 0 && -t 1 ]]; then
+  tui_run_main_menu
+  exit $?
 fi
 
-if should_run_phase "3" "phase3"; then
-  run_phase3
-fi
-
-if should_run_phase "4" "phase4"; then
-  run_phase4
-fi
-
-if should_run_phase "5" "phase5"; then
-  run_phase5
-fi
-
-if should_run_phase "6" "phase6"; then
-  run_phase6
-fi
-
-cleanup_post_reconfigure_summary
-
-log_section "Installation Summary"
-printf '  [OK]   %d\n' "$COUNT_OK"
-printf '  [RUN]  %d\n' "$COUNT_RUN"
-printf '  [SKIP] %d\n' "$COUNT_SKIP"
-printf '  [WARN] %d\n' "$COUNT_WARN"
-printf '  [ERR]  %d\n' "$COUNT_ERR"
-if [[ "${COUNT_CLEANED:-0}" -gt 0 ]]; then
-  printf '  [CLN]  %d\n' "$COUNT_CLEANED"
-fi
+run_selected_phases
+print_run_summary
 
 if [[ "$COUNT_ERR" -gt 0 ]]; then
   exit 1
