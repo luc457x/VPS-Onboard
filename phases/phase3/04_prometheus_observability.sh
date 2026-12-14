@@ -143,7 +143,7 @@ _configure_remote_write_interactive() {
     set_env_var "PROMETHEUS_REMOTE_WRITE_URL" "$rw_url" "$ENV_FILE" || true
   fi
 
-  if [[ "$reconf" -eq 1 || -z "${PROMETHEUS_REMOTE_WRITE_USER:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+  if [[ "$reconf" -eq 1 || -z "${PROMETHEUS_REMOTE_WRITE_USER:-}" || -z "${PROMETHEUS_REMOTE_WRITE_PASSWORD:-}" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     if prompt_yes_no \
       "Configure/keep HTTP Basic Auth for remote_write?" \
       "Skip if your Tailscale receiver does not require Basic Auth."; then
@@ -193,7 +193,7 @@ prometheus_apply() {
     true|yes|1)
       if ! ts_ip="$(resolve_tailscale_ip)"; then
         log_err "Prometheus Tailscale port binding aborted: valid Tailscale CGNAT IPv4 (100.64.0.0/10) not found. Never binding 9090 to 0.0.0.0."
-        COUNT_ERR=$((COUNT_ERR + 1))
+        mark_apply_hard_error
         return 1
       fi
       export TAILSCALE_IP="$ts_ip"
@@ -290,9 +290,12 @@ prometheus_apply() {
 
   local rw_password_mount=""
   if [[ "${PROMETHEUS_REMOTE_WRITE_ENABLED:-no}" == "yes" && -n "${PROMETHEUS_REMOTE_WRITE_USER:-}" && -n "${PROMETHEUS_REMOTE_WRITE_PASSWORD:-}" ]]; then
-    printf '%s' "${PROMETHEUS_REMOTE_WRITE_PASSWORD}" > "${dir}/remote_write_password" || return 1
-    chmod 600 "${dir}/remote_write_password" || return 1
-    chown 65534:65534 "${dir}/remote_write_password" 2>/dev/null || true
+    local tmp_rw_pw=""
+    tmp_rw_pw="$(mktemp "${dir}/.remote_write_password.XXXXXX")" || return 1
+    chmod 600 "$tmp_rw_pw" || { rm -f "$tmp_rw_pw"; return 1; }
+    printf '%s' "${PROMETHEUS_REMOTE_WRITE_PASSWORD}" > "$tmp_rw_pw" || { rm -f "$tmp_rw_pw"; return 1; }
+    chown 65534:65534 "$tmp_rw_pw" 2>/dev/null || true
+    mv "$tmp_rw_pw" "${dir}/remote_write_password" || { rm -f "$tmp_rw_pw"; return 1; }
     rw_password_mount="true"
   elif [[ -f "${dir}/remote_write_password" ]]; then
     safe_remove_file "${dir}/remote_write_password" "remote_write basic auth disabled" || true
@@ -376,12 +379,16 @@ EOF
     env_keys+=(TRAEFIK_NET_NAME PROMETHEUS_DOMAIN TRAEFIK_CERT_RESOLVER PROMETHEUS_TRAEFIK_ENTRYPOINT)
   fi
   render_env_file "${dir}/.env" "${env_keys[@]}" || return 1
-  set_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "POSTGRES_EXPORTER_USER" "$POSTGRES_EXPORTER_USER" "${dir}/.env" || return 1
+  set_compose_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+  if [[ "$bind_ts" == "true" ]]; then
+    set_compose_env_var "TAILSCALE_IP" "$TAILSCALE_IP" "${dir}/.env" || return 1
+  fi
   if _prometheus_traefik_enabled; then
-    set_env_var "PROMETHEUS_DOMAIN" "$PROMETHEUS_DOMAIN" "${dir}/.env" || return 1
-    set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
-    set_env_var "PROMETHEUS_TRAEFIK_ENTRYPOINT" "$PROMETHEUS_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+    set_compose_env_var "PROMETHEUS_DOMAIN" "$PROMETHEUS_DOMAIN" "${dir}/.env" || return 1
+    set_compose_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+    set_compose_env_var "PROMETHEUS_TRAEFIK_ENTRYPOINT" "$PROMETHEUS_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
   fi
   if [[ "$bind_ts" != "true" && "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     remove_env_var "TAILSCALE_IP" "${dir}/.env" || true

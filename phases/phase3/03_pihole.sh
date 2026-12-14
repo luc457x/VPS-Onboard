@@ -129,7 +129,7 @@ pihole_apply() {
   local ts_ip=""
   if ! ts_ip="$(resolve_tailscale_ip)"; then
     log_err "Pi-hole aborted: valid Tailscale CGNAT IPv4 (100.64.0.0/10) not found. Never binding DNS port 53 to 0.0.0.0."
-    COUNT_ERR=$((COUNT_ERR + 1))
+    mark_apply_hard_error
     return 1
   fi
 
@@ -193,12 +193,13 @@ pihole_apply() {
     PIHOLE_RATE_LIMIT_COUNT PIHOLE_RATE_LIMIT_INTERVAL \
     PIHOLE_APEX_SPLIT_HOST || return 1
 
-  set_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
-  set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
-  set_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
-  set_env_var "PIHOLE_WEBPASSWORD" "$PIHOLE_WEBPASSWORD" "${dir}/.env" || return 1
-  set_env_var "PIHOLE_REV_SERVERS" "$resolved_rev_servers" "${dir}/.env" || return 1
-  set_env_var "PIHOLE_APEX_SPLIT_HOST" "$PIHOLE_APEX_SPLIT_HOST" "${dir}/.env" || return 1
+  set_compose_env_var "TAILSCALE_IP" "$TAILSCALE_IP" "${dir}/.env" || return 1
+  set_compose_env_var "PIHOLE_DOMAIN" "$PIHOLE_DOMAIN" "${dir}/.env" || return 1
+  set_compose_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+  set_compose_env_var "PIHOLE_TRAEFIK_ENTRYPOINT" "$PIHOLE_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+  set_compose_env_var "PIHOLE_WEBPASSWORD" "$PIHOLE_WEBPASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "PIHOLE_REV_SERVERS" "$resolved_rev_servers" "${dir}/.env" || return 1
+  set_compose_env_var "PIHOLE_APEX_SPLIT_HOST" "$PIHOLE_APEX_SPLIT_HOST" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:

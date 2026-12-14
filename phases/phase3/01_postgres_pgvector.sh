@@ -19,10 +19,6 @@ postgres_check() {
   if cmd_exists docker && docker info >/dev/null 2>&1; then
     docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'postgres' || return 1
   fi
-  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
-    prune_old_archives "postgres" || true
-    cleanup_stale_temp_files "$dir" || true
-  fi
 
   return 0
 }
@@ -181,10 +177,11 @@ EOF
     APP_DB_NAME APP_DB_USER APP_DB_PASSWORD \
     POSTGRES_EXPORTER_USER POSTGRES_EXPORTER_PASSWORD || return 1
 
-  set_env_var "POSTGRES_SUPERUSER_PASSWORD" "$POSTGRES_SUPERUSER_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "POSTGRES_SUPERUSER_PASSWORD" "$POSTGRES_SUPERUSER_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "POSTGRES_EXPORTER_USER" "$POSTGRES_EXPORTER_USER" "${dir}/.env" || return 1
+  set_compose_env_var "POSTGRES_EXPORTER_PASSWORD" "$POSTGRES_EXPORTER_PASSWORD" "${dir}/.env" || return 1
 
   cat > "${dir}/docker-compose.yml" <<'EOF'
 services:

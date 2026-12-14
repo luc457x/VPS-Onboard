@@ -52,7 +52,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "decgbytes"
+          "unit": "gbytes"
         }
       }
     },
@@ -92,7 +92,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "decmbytes"
+          "unit": "mbytes"
         }
       }
     },
@@ -105,7 +105,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (datname) (pg_stat_activity_count)",
+          "expr": "sum by (datname) (pg_stat_activity_count{state=\"active\"})",
           "legendFormat": "{{datname}}"
         }
       ]
@@ -125,7 +125,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "decmbytes"
+          "unit": "mbytes"
         }
       }
     },

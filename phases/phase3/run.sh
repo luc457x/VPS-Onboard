@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 3 Runner: Core Data & DNS Infrastructure (PostgreSQL/pgvector, Redis, Pi-hole)
+# Phase 3 Runner: Core Data, DNS & Observability (PostgreSQL/pgvector, Redis, Pi-hole, Prometheus)
 
 PHASE3_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -22,7 +22,7 @@ phase3_has_selected_modules() {
 run_phase3() {
   phase3_has_selected_modules || return 0
 
-  log_section "PHASE 3: Core Data & DNS Infrastructure"
+  log_section "PHASE 3: Core Data, DNS & Observability"
 
   if should_run_module "postgres" "pgvector" "pg"; then
     run_block_postgres_pgvector

@@ -16,7 +16,6 @@ _openbot_gdrive_bind_enabled() {
   local gdrive_mount="${GDRIVE_MOUNT_PATH:-${SRV_ROOT:-/srv}/gdrive}"
   local unit_dir="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
   [[ -f "${unit_dir}/rclone-gdrive.service" ]] && return 0
-  [[ "${ENABLE_GDRIVE_MOUNT:-}" == "yes" ]] && return 0
   mountpoint -q "$gdrive_mount" 2>/dev/null && return 0
   return 1
 }
@@ -223,6 +222,7 @@ _openbot_stage_or_extract_import() {
     resolved_path="${tmp_work}/downloaded_payload"
   else
     resolved_path="$source_input"
+    # shellcheck disable=SC2088
     if [[ "$resolved_path" == "~/"* ]]; then
       resolved_path="${HOME:-/root}/${resolved_path#\~/}"
     elif [[ "$resolved_path" == "~" ]]; then
@@ -543,7 +543,8 @@ _openbot_apply_staged_transfer_in_container() {
   local dir="$1"
   [[ -n "${_OPENBOT_STAGED_TRANSFER_ZIP:-}" ]] || return 0
 
-  local host_zip="${dir}/workspace/imports/$(basename "$_OPENBOT_STAGED_TRANSFER_ZIP")"
+  local host_zip=""
+  host_zip="${dir}/workspace/imports/$(basename "$_OPENBOT_STAGED_TRANSFER_ZIP")"
   if cmd_exists docker && docker info >/dev/null 2>&1 && docker ps --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot'; then
     local help_out=""
     help_out="$(docker exec openbot openbot --help 2>&1 || true)"
@@ -606,6 +607,7 @@ openbot_check() {
   [[ -f "${dir}/.env" ]] || return 1
   [[ -s "${dir}/seccomp.json" ]] || return 1
   if [[ "${OPENBOT_EXPOSE_TRAEFIK:-false}" == "true" ]]; then
+    grep -Fq 'traefik.enable=true' "${dir}/docker-compose.yml" || return 1
     local exp_dom="" exp_res="" exp_ep="" cur_dom="" cur_res="" cur_ep=""
     exp_dom="$(_openbot_expected_domain)"
     exp_res="$(_openbot_expected_cert_resolver "$exp_dom")"
@@ -614,6 +616,8 @@ openbot_check() {
     cur_res="$(load_env_var "TRAEFIK_CERT_RESOLVER" "${dir}/.env" 2>/dev/null || printf 'letsencrypt')"
     cur_ep="$(load_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" 2>/dev/null || printf 'websecure')"
     [[ "$cur_dom" == "$exp_dom" && "$cur_res" == "$exp_res" && "$cur_ep" == "$exp_ep" ]] || return 1
+  else
+    ! grep -Fq 'traefik.enable=true' "${dir}/docker-compose.yml" || return 1
   fi
   if _openbot_dind_enabled; then
     grep -Eq '^[[:space:]]*openbot_dind:' "${dir}/docker-compose.yml" || return 1
@@ -893,20 +897,20 @@ openbot_apply() {
     OPENBOT_ENABLE_DIND OPENBOT_DIND_IMAGE OPENBOT_DIND_MEM_LIMIT OPENBOT_DIND_MEMSWAP_LIMIT OPENBOT_DIND_CPUS \
     OPENBOT_DOMAIN TRAEFIK_CERT_RESOLVER OPENBOT_TRAEFIK_ENTRYPOINT || return 1
 
-  set_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
-  set_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "${dir}/.env" || return 1
+  set_compose_env_var "APP_DB_PASSWORD" "$APP_DB_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "REDIS_PASSWORD" "$REDIS_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "OPENBOT_ENABLE_DIND" "$OPENBOT_ENABLE_DIND" "${dir}/.env" || return 1
 
   _openbot_reconcile_postgres_db || true
 
   if [[ "$OPENBOT_EXPOSE_TRAEFIK" == "true" ]]; then
-    set_env_var "OPENBOT_DOMAIN" "$OPENBOT_DOMAIN" "${dir}/.env" || return 1
-    set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
-    set_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "$OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
+    set_compose_env_var "OPENBOT_DOMAIN" "$OPENBOT_DOMAIN" "${dir}/.env" || return 1
+    set_compose_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+    set_compose_env_var "OPENBOT_TRAEFIK_ENTRYPOINT" "$OPENBOT_TRAEFIK_ENTRYPOINT" "${dir}/.env" || return 1
   fi
 
   if [[ -f "${dir}/.env" && "$OPENBOT_IMAGE" != "openbot:latest" ]] && grep -Eq '^[[:space:]]*OPENBOT_IMAGE=openbot:latest([[:space:]]|$)' "${dir}/.env"; then
-    set_env_var "OPENBOT_IMAGE" "$OPENBOT_IMAGE" "${dir}/.env" || return 1
+    set_compose_env_var "OPENBOT_IMAGE" "$OPENBOT_IMAGE" "${dir}/.env" || return 1
   fi
 
   local compose_file="${dir}/docker-compose.yml"
@@ -1085,7 +1089,12 @@ EOF
   fi
   chmod 644 "$compose_file"
 
-  compose_up_stack "$dir" "OpenBot" || return 1
+  if ! _openbot_dind_enabled && cmd_exists docker && docker info >/dev/null 2>&1 \
+    && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq 'openbot-dind'; then
+    COMPOSE_REMOVE_ORPHANS=1 compose_up_stack "$dir" "OpenBot" || return 1
+  else
+    compose_up_stack "$dir" "OpenBot" || return 1
+  fi
   if _openbot_dind_enabled; then
     local legacy_sub=""
     for legacy_sub in certs cli; do

@@ -227,9 +227,9 @@ windmill_apply() {
     WINDMILL_WORKER_MEM_LIMIT WINDMILL_WORKER_MEMSWAP_LIMIT \
     WINDMILL_LSP_MEM_LIMIT WINDMILL_LSP_MEMSWAP_LIMIT || return 1
 
-  set_env_var "WINDMILL_DOMAIN" "$WINDMILL_DOMAIN" "${dir}/.env" || return 1
-  set_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
-  set_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
+  set_compose_env_var "WINDMILL_DOMAIN" "$WINDMILL_DOMAIN" "${dir}/.env" || return 1
+  set_compose_env_var "TRAEFIK_CERT_RESOLVER" "$TRAEFIK_CERT_RESOLVER" "${dir}/.env" || return 1
+  set_compose_env_var "WINDMILL_DB_PASSWORD" "$WINDMILL_DB_PASSWORD" "${dir}/.env" || return 1
 
   _windmill_reconcile_postgres_db || true
 
