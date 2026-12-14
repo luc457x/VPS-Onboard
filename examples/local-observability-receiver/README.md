@@ -25,7 +25,7 @@ Run this stack on your **local PC** (Linux, macOS, or Windows/WSL2) to receive m
    ```
 
 4. **Point your VPS Prometheus to this receiver:**
-   In `/srv/infra/.env` on your VPS (or when prompted interactively during `install.sh --phase 3 --only prometheus`):
+   In `/srv/infra/.env` on your VPS (or when prompted interactively during `sudo config --phase 3 --only prometheus`, or `./install.sh --phase 3 --only prometheus`):
    ```dotenv
    PROMETHEUS_REMOTE_WRITE_ENABLED=yes
    PROMETHEUS_REMOTE_WRITE_URL=http://<LOCAL_TAILSCALE_IP>:9090/api/v1/write

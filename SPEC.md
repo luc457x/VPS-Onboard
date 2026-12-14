@@ -9,15 +9,22 @@ Modular repository layout:
 ```text
 VPS-Onboard/
 ├── .env.example                            # Version-controlled master config & prompt-override schema
+├── .github/
+│   └── workflows/
+│       └── ci.yml                          # GitHub Actions CI: ShellCheck + Docker test suite
+├── .shellcheckrc                           # ShellCheck config (`external-sources=true`)
 ├── BACKLOG.md                              # Tracked fixes & upcoming improvements
 ├── README.md                               # Quick-start guide and CLI usage reference
 ├── SECURITY_REPORT.md                      # Static security review findings & controls
-├── install-keys.sh                         # Standalone GitHub SSH authorized_keys installer helper
-├── install.sh                              # Extended entrypoint: loads .env before module defaults, supports --phase 1|2|3|4|5|6, --only, --skip-agents-cli
+├── bootstrap.sh                            # Zero-residue curl|sudo bash installer for `/usr/local/bin/config`
+├── install-keys.sh                         # Standalone GitHub SSH authorized_keys installer helper (validated + 0600 atomic)
+├── install.sh                              # Extended entrypoint: loads .env before module defaults, supports `config` TUI, --phase, --only, --update, --install-cli
 ├── lib/
-│   ├── common.sh                           # Safe .env parser, prompts, tz resolver, swap math, multi-file secret fallback
+│   ├── common.sh                           # Safe .env parser (escaped quotes), prompts, tz resolver, swap math, multi-file secret fallback
 │   ├── cleanup.sh                          # Interactive reconfiguration archiving & safe cleanup helpers
-│   └── compose.sh                          # Shared helpers: render/validate Compose, render_env_file(), health wait
+│   ├── compose.sh                          # Shared helpers: render/validate Compose, $-safe render_env_file() / set_compose_env_var(), health wait
+│   ├── self_install.sh                     # Runtime installation to /usr/local/lib/vps-onboard, /usr/local/bin/config wrapper, and --update
+│   └── tui.sh                              # Zero-dependency ANSI TUI menus & plain-TTY fallback
 ├── phases/
 │   ├── phase1/                             # Base VPS Setup & Host Hardening
 │   │   ├── run.sh
@@ -55,13 +62,16 @@ VPS-Onboard/
 │       ├── 01_agents_cli.sh                # Per-tool interactive install/skip: Agy, Codex, ClaudeCode, herdr, tokless
 │       └── 02_gdrive_mount.sh              # Optional rclone Google Drive FUSE3 mount (.agents) + OpenBot /workspace/gdrive bind
 ├── examples/
+│   ├── README.md                           # Examples overview
 │   └── local-observability-receiver/       # Local PC Prometheus remote_write receiver + Grafana stack
 └── tests/
     └── test_in_docker.sh                   # Extended Debian 13 container test suite covering Phases 1–6
 ```
 
-### Host Runtime Layout (`/srv`)
+### Host Runtime Layout (`/srv` & `/usr/local`)
 
+* `/usr/local/lib/vps-onboard/` (~500 KB runtime footprint): Persistent runtime installation containing `install.sh`, `.env.example`, `lib/`, `phases/`, and `VERSION` (excludes `.git/` and `tests/`).
+* `/usr/local/bin/config` (with symlink `/usr/local/bin/vps-onboard` → `config`): Global host CLI entrypoint. Bare `config` on an interactive TTY opens the TUI menu (with **Run Full Installation** pre-selected); passing mode flags (`--phase`, `--only`, `--dry-run`, `--non-interactive`, `--list`, `--update`, `--no-menu`) executes directly. Auto-escalates via `sudo -E` on interactive TTY for mutating runs when invoked as a non-root user.
 * `/srv/infra/.env` (`root:root`, `chmod 600`): Canonical single source of truth on the host. Phase modules generate service-scoped `.env` files (`chmod 600`) without overwriting manual customizations.
 * `/srv/infra/.reconfig-archives/` (`chmod 700`): Timestamped backups of modified config files created during interactive reconfiguration (retaining `VPS_RECONFIG_KEEP_ARCHIVES=3` per component).
 * `/srv/infra/pihole/`: Contains Pi-hole Compose blueprint, service `.env` (`chmod 600`), `etc-pihole/`, and `etc-dnsmasq.d/`.
@@ -340,17 +350,26 @@ GDRIVE_VFS_CACHE_MAX_AGE=24h            # Max age for untouched cached files
 GDRIVE_BIND_OPENBOT=true                # Bind-mount GDRIVE_MOUNT_PATH -> /workspace/gdrive:rslave in OpenBot & restart
 ```
 
-# **3\. Cross-Cutting Helpers (`lib/common.sh`, `lib/cleanup.sh` & `lib/compose.sh`)**
+# **3\. Cross-Cutting Helpers (`lib/common.sh`, `lib/cleanup.sh`, `lib/compose.sh`, `lib/self_install.sh` & `lib/tui.sh`)**
+
+## **3.0 Strict-Mode Policy (`set -uo pipefail`)**
+
+`install.sh` intentionally runs under `set -uo pipefail` **without `-e`**:
+
+* Check-first probes (`*_check` functions, `grep`, `systemctl is-active`, `docker inspect`) return non-zero normally as predicates rather than errors.
+* Interactive mutating steps are wrapped in `run_with_retry`, which catches non-zero exits and lets the user fix typos or retry in place.
+* Per-block failures increment `COUNT_WARN`/`COUNT_ERR` and report a final summary without aborting independent downstream modules. Critical commands inside `*_apply` handle errors explicitly (`|| return 1`).
 
 ## **3.1 Safe `.env` Loader & Multi-File Secret Resolution (`load_env_file`, `resolve_existing_or_generate_secret`)**
 
 To prevent injection attacks and syntax failures, environment files must never be blindly sourced via `source` or `eval`.
 
 * Parse line-by-line using Bash regex matching `^[A-Za-z_][A-Za-z0-9_]*=`.  
-* Strip leading/trailing whitespace, inline `#` comments, and enclosing single or double quotes.  
+* Strip leading/trailing whitespace, inline `#` comments, and enclosing single or double quotes. In double-quoted values, `set_env_var` escapes `\` → `\\` and `"` → `\"` and `_parse_env_value` (plus `run-backup.sh`'s embedded parser) unescapes `\"`/`\\` cleanly so JSON values with spaces and quotes (e.g., `GDRIVE_RCLONE_TOKEN`) round-trip without truncation; single-quoted values remain literal.  
+* Docker Compose `$`-safe rendering (`lib/compose.sh` `render_env_file`, `set_compose_env_var`, and `load_compose_env_var`): Values containing `$`, whitespace, `#`, quotes, or backslashes are single-quoted (treated strictly literally with zero `$` interpolation by Docker Compose v2), or double-quoted with `\\`, `\"`, and `$$` escaping when the value itself contains a literal `'`; `load_compose_env_var` unescapes Compose `$$` back to `$` so cross-service secret resolution round-trips intact.
 * Export key-value pairs into the shell environment only if the variable is not already defined in the caller shell. `install.sh` invokes `ensure_env_file` and `load_env_file` immediately after sourcing `lib/common.sh` (before sourcing `lib/cleanup.sh`, `lib/compose.sh`, and `phases/*`), and `lib/cleanup.sh` resolves archive/inline retention defaults lazily inside functions — enforcing strict precedence: **caller env > `/srv/infra/.env` > module defaults**.
-* Auto-provisioning logic: On initial execution, if `/srv/infra/.env` does not exist, copy `.env.example` to `/srv/infra/.env` (`chmod 600`), dynamically replacing every `CHANGE_ME_*` string with high-entropy cryptographic strings generated via `openssl rand -hex 24`. On subsequent executions, scan for keys present in `.env.example` that are missing from `/srv/infra/.env` and append them idempotently without overwriting configured secrets.
-* Multi-file secret fallback (`resolve_existing_or_generate_secret <var> <env1> [env2 ...]`): Resolves shared secrets in strict priority order — caller/master env → producer service `.env` (e.g., `/srv/data/postgres/.env`, `/srv/data/redis/.env`) → consumer service `.env` → fresh 48-hex secret — and each service syncs its resolved passwords into its scoped `.env` via `set_env_var` to prevent cross-service credential drift.
+* Auto-provisioning logic: On initial execution, if `/srv/infra/.env` does not exist, atomically copy `.env.example` via `mktemp` (`chmod 600`) to `/srv/infra/.env`, dynamically replacing every `CHANGE_ME_*` string with high-entropy cryptographic strings generated via `openssl rand -hex 24` (with an atomic `chmod 600` canonical fallback template if `.env.example` is absent). On subsequent executions, scan for keys present in `.env.example` that are missing from `/srv/infra/.env` and append them idempotently without overwriting configured secrets.
+* Multi-file secret fallback (`resolve_existing_or_generate_secret <var> <env1> [env2 ...]`): Resolves shared secrets in strict priority order — caller/master env → producer service `.env` (e.g., `/srv/data/postgres/.env`, `/srv/data/redis/.env`) → consumer service `.env` → fresh 48-hex secret — and each service syncs its resolved passwords into its scoped `.env` via `set_compose_env_var` to prevent cross-service credential drift.
 
 ## **3.2 Unified Prompt / Override Helper (`prompt_yn_or_env`, `prompt_value_or_env`, `prompt_secret_or_env`)**
 
@@ -364,7 +383,7 @@ To prevent injection attacks and syntax failures, environment files must never b
 
 ## **3.3 Timezone Resolver (`resolve_vps_timezone`)**
 
-* Read `VPS_TIMEZONE` from `/srv/infra/.env`.  
+* Resolve `VPS_TIMEZONE` from caller env / pre-loaded `/srv/infra/.env` (`load_env_file`).  
 * If empty, detect system state using `timedatectl show -p Timezone --value 2>/dev/null` or verify `/etc/timezone` / `/etc/localtime`.  
 * If detection fails entirely, fall back safely to `UTC`.  
 * Export the resulting identifier, persist it back to `/srv/infra/.env`, and propagate `export VPS_TIMEZONE="$resolved_tz"` into the caller shell of `run_block_timezone_ntp` (rather than losing it in a command-substitution subshell).
@@ -386,8 +405,21 @@ To prevent injection attacks and syntax failures, environment files must never b
 ## **3.6 Interactive Reconfiguration & Safe Cleanup (`lib/cleanup.sh`)**
 
 * In interactive mode, already-configured modules report `[OK]` and prompt `[y/N]` via `prompt_reconfigure` (default `N`, never prompting in `--non-interactive` or `--dry-run`). Confirmed reconfigurations run with `VPS_RECONFIGURING=1`.
-* Before modifying config files, `archive_config_file` saves timestamped copies under `/srv/infra/.reconfig-archives/<component>/` (`chmod 700`, keeping `VPS_RECONFIG_KEEP_ARCHIVES=3`) or inline `.bak.*` (keeping `VPS_KEEP_INLINE_BACKUPS=1`), keeping live drop-in directories (`/etc/apt/apt.conf.d`, `/etc/systemd/system`, `/srv/traefik/dynamic`) clean.
+* Before modifying config files, `archive_config_file` saves timestamped copies under `/srv/infra/.reconfig-archives/<component>/` (`chmod 700`, keeping `VPS_RECONFIG_KEEP_ARCHIVES=3` per filename prefix including `.env`) or inline `.bak.*` (keeping `VPS_KEEP_INLINE_BACKUPS=1`, e.g., `sshd_config.d`), keeping live drop-in directories (`/etc/apt/apt.conf.d`, `/etc/fail2ban/jail.d`, `/etc/systemd/system`, `/srv/traefik/dynamic`) clean.
 * After validation succeeds, `prune_old_archives`, `safe_remove_file`, and `cleanup_post_reconfigure_summary` prune obsolete config/secret artifacts while strictly protecting persistent data (`pgdata`, Redis AOF, Pi-hole, Prometheus TSDB, OpenBot workspace, `acme.json`, `/srv/infra/.env`).
+
+## **3.7 Persistent `config` CLI & Self-Update (`lib/self_install.sh`, `bootstrap.sh`)**
+
+* `bootstrap.sh` (`curl -fsSL https://raw.githubusercontent.com/luc457x/VPS-Onboard/master/bootstrap.sh | sudo bash`) unpacks the repository into a `trap`-cleaned `mktemp -d` directory, runs `install.sh --install-cli`, cleans up the temp directory, and launches `config` on `/dev/tty` without leaving `/tmp/vps-onboard` artifacts on disk.
+* `self_install_cli` stages only runtime files (`install.sh`, `.env.example`, `lib/`, `phases/`, `VERSION`) into `/usr/local/lib/vps-onboard/` (`bash -n` validated prior to atomic directory swap) and installs `/usr/local/bin/config` (with symlink `/usr/local/bin/vps-onboard` → `config`), refusing to overwrite an unrelated non-VPS-Onboard `config` binary.
+* `config --update` (and the interactive menu's **Update `config` CLI** action) downloads the latest `master` tarball into a cleaned `mktemp -d`, validates syntax with `bash -n`, atomically swaps `/usr/local/lib/vps-onboard/`, and refreshes `/usr/local/bin/config`.
+* Interactive root runs (`install.sh` without `--dry-run` or `--non-interactive`) auto-sync `/usr/local/lib/vps-onboard/` and `/usr/local/bin/config` unless `VPS_NO_SELF_INSTALL=1`.
+
+## **3.8 Zero-Dependency ANSI TUI (`lib/tui.sh`)**
+
+* Pure Bash ANSI menu and status chrome (zero external binary dependencies; plain-ASCII fallback on `NO_COLOR=1`, `TERM=dumb`, or non-TTY pipes; non-TTY log tokens `[OK]`/`[SKIP]`/`[RUN]`/`[WARN]`/`[ERR]` preserved unchanged for automation/tests).
+* Bare `config` on an interactive TTY displays a host status header (OS, hostname, Tailscale IP, `.env` path, CLI version, Dry-Run badge) and opens the interactive menu with **1. Run Full Installation** pre-selected, alongside **2. Run by Phase** (Phases 1–6), **3. Run Individual Block** (Phase → Module drill-down), **4. Dry-Run / Inspect Mode** toggle, **5. Update `config` CLI** (runs `self_update_cli` and reloads the menu), and **6. Exit**.
+* Explicit mode flags (`--phase`, `--only`, `--dry-run`, `--non-interactive`, `--list`, `--update`, `--install-cli`, `--no-menu`) bypass the menu directly (`--menu` forces the menu in interactive mode).
 
 # **4\. Detailed Specification by Phase & Module**
 
@@ -422,9 +454,9 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 
 ### **3\. `03_hostname.sh`**
 
-* Evaluates `ENABLE_HOSTNAME` (`yes | no | ask`). Displays current hostname and prompts interactively for `VPS_HOSTNAME` if empty (with `run_with_retry` validation against RFC 1123).  
+* Evaluates `ENABLE_HOSTNAME` (`yes | no | ask`). Displays current hostname and prompts interactively for `VPS_HOSTNAME` if empty (with `run_with_retry` validation against RFC 1123); in `--non-interactive` mode, logs an error and returns non-zero if `ENABLE_HOSTNAME=yes` and `VPS_HOSTNAME` is empty.  
 * Applies hostname via `hostnamectl set-hostname "${VPS_HOSTNAME}"` (falling back to `/etc/hostname` + `hostname` inside non-systemd containers) before Tailscale connects.  
-* Idempotently updates or appends the `127.0.1.1 ${VPS_HOSTNAME}` mapping in `/etc/hosts` (so `sudo` never warns about unresolvable hostnames) and persists `VPS_HOSTNAME` to `/srv/infra/.env` (`chmod 600`).
+* Idempotently checks and updates or appends the `127.0.1.1 ${VPS_HOSTNAME}` mapping in `/etc/hosts` using exact whitespace-delimited `awk` token matching (so `vps` does not false-match `vps-prod` and FQDN dots are not regex wildcards) and persists `VPS_HOSTNAME` to `/srv/infra/.env` (`chmod 600`).
 
 ### **4\. `04_timezone_ntp.sh`**
 
@@ -450,6 +482,7 @@ The SSH block runs in the secure order **create login user \-\> add keys to that
 * **7C. Key-only hardening (`ENABLE_SSH_HARDENING`, `SSH_PORT`):** Writes `00-bootstrap-hardening.conf` (`PasswordAuthentication no`, `PubkeyAuthentication yes`, and `Port ${SSH_PORT}` when non-22) with `chmod 644` (including on `$SSH_MAIN_CONF` when inserting `Include`), only if at least one valid key exists (anti-lockout guard); proactively opens `${SSH_PORT}/tcp` in active UFW before reloading `sshd`, validates with `sshd -t`, and verifies `sshd -T` reports key-only auth + target `port`.  
 * **7D. Guarded root lock (`LOCK_ROOT_SSH`):** Only if a non-root user has at least one valid key (`ssh-rsa`, `ssh-ed25519`, `ecdsa-`...) **and** usable sudo access (`sudo` group or sudoers entry, plus a password set when `ADMIN_SUDO_NOPASSWD=false` or opt-in `NOPASSWD:ALL`). Writes `/etc/ssh/sshd_config.d/01-vps-onboard-root.conf` (`PermitRootLogin no`, sorting before provider drop-ins such as `50-cloud-init.conf`, migrating any legacy `99-vps-onboard-root.conf`), runs `sshd -t`, reloads sshd, and verifies `sshd -T` reports `permitrootlogin no` (reverting on failure). Also proactively opens any active `SSH_PORT/tcp` in UFW on SSH reconfiguration before reloading `sshd`. Without a verified non-root key or usable sudo access it refuses (`LOCK_ROOT_SSH=yes`) or skips/warns.
 * Standalone: `--only admin-user` runs 7A \+ 7D only.
+* Standalone `install-keys.sh` validates GitHub usernames against RFC-safe characters, validates fetched SSH public keys before modifying `authorized_keys`, creates mode `0600` backups, and writes `authorized_keys` atomically via `mktemp` (`chmod 600`).
 
 ### **8\. `08_network_firewall.sh`**
 
@@ -472,20 +505,20 @@ bantime = 1h
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 ```
 
-* Verifies syntax via `fail2ban-client -t` and active `SSH_PORT` parity in `fail2ban_check`, then enables and reloads/restarts cleanly via `service_reload_or_restart fail2ban`.
+* Verifies syntax via `fail2ban-client -t` and active `SSH_PORT` parity in `fail2ban_check`, archives previous `sshd.local` to `/srv/infra/.reconfig-archives/fail2ban/` (never leaving `.bak.*` inside `/etc/fail2ban/jail.d/`), and enables/reloads cleanly via `service_reload_or_restart fail2ban`.
 
 ## **Phase 2 Refinements (`phases/phase2/03_traefik_hardening.sh` & `04_dns_records.sh`)**
 
-* Non-destructive policy: Scans `/srv/traefik/conf/traefik.yml`. If marked external or pre-configured, existing entrypoints and TLS resolvers remain untouched. Generates backup `/srv/traefik/conf/traefik.yml.bak` prior to modifying managed blocks.  
+* Non-destructive policy: Scans `/srv/traefik/conf/traefik.yml`. If marked external or pre-configured, existing entrypoints and TLS resolvers remain untouched. Archives managed `traefik.yml` and `docker-compose.yml` under `/srv/infra/.reconfig-archives/traefik/` (`chmod 700`) prior to updates (avoiding raw `.bak` clutter in `/srv/traefik/`), and creates initial `/srv/traefik/.env` atomically with `mktemp` (`chmod 600`) before writing API tokens.  
 * Deploys dynamic middleware `/srv/traefik/dynamic/middlewares.yml`:  
-  * `tailscale-only@file`: Uses `ipAllowList` with `sourceRange: ["100.64.0.0/10", "127.0.0.1/32"]`. Blocks non-Tailscale HTTP traffic at reverse-proxy boundary.  
+  * `tailscale-only@file`: Uses `ipAllowList` with `sourceRange: ["100.64.0.0/10", "fd7a:115c:a1e0::/48", "127.0.0.1/32", "::1/128"]`. Blocks non-Tailscale IPv4 and IPv6 traffic at the reverse-proxy boundary while allowing Tailscale MagicDNS IPv6 (`AAAA`) clients.  
   * `sec-headers@file`: Enforces `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `referrerPolicy: "strict-origin-when-cross-origin"`.  
-  * `tailscale-only-tcp@file`: TCP `ipAllowList` (`100.64.0.0/10`, `127.0.0.1/32`) guarding the Traefik PostgreSQL TCP entrypoint.  
+  * `tailscale-only-tcp@file`: TCP `ipAllowList` (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `127.0.0.1/32`, `::1/128`) guarding the Traefik PostgreSQL TCP entrypoint.  
 * Domain & ACME Challenge Support (`TRAEFIK_DOMAIN_MODE`, `TRAEFIK_ACME_MODE`, `TRAEFIK_DNS_PROVIDER`, `TRAEFIK_CERT_RESOLVER`):  
   * `tailscale` *(default / recommended, zero API tokens)*: Uses the node's Tailscale MagicDNS FQDN (`*.ts.net`) with Traefik's built-in `tailscale` cert resolver (`TRAEFIK_CERT_RESOLVER=tailscale`).  
   * `dns01`: Supports **Hostinger** (`HOSTINGER_API_TOKEN`) and **Cloudflare** (`CF_DNS_API_TOKEN`) DNS-01 providers, enabling Let's Encrypt wildcards and valid certificates on VPN-only endpoints without public port 80 exposure.  
   * `http01`: Standard automated Let's Encrypt challenge on ports 80/443.  
-* Split-Horizon Apex Redirect (`TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`): When configured alongside a custom `BASE_DOMAIN`, generates `/srv/traefik/dynamic/apex-redirect.yml` with `apex-vpn` (priority `200`, `ClientIP` `100.64.0.0/10`) redirecting `https://<BASE_DOMAIN>` to `https://<TRAEFIK_DASHBOARD_DOMAIN>/dashboard/#/http/services` (`noop@internal`) and `apex-public` (priority `100`) redirecting external visitors to `TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`, paired with Pi-hole `FTLCONF_dns_hosts` so Tailscale clients resolve apex `BASE_DOMAIN` to `${TAILSCALE_IP}`.  
+* Split-Horizon Apex Redirect (`TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`): When configured alongside a custom `BASE_DOMAIN`, generates `/srv/traefik/dynamic/apex-redirect.yml` with `apex-vpn` (priority `200`, `ClientIP` `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `127.0.0.1/32`, `::1/128`) redirecting `https://<BASE_DOMAIN>` to `https://<TRAEFIK_DASHBOARD_DOMAIN>/dashboard/#/http/services` (`noop@internal`) and `apex-public` (priority `100`) redirecting external visitors to `TRAEFIK_APEX_EXTERNAL_REDIRECT_URL`, paired with Pi-hole `FTLCONF_dns_hosts` so Tailscale clients resolve apex `BASE_DOMAIN` to `${TAILSCALE_IP}`.  
 * Tailscale-Only PostgreSQL TCP Routing (`TRAEFIK_EXPOSE_POSTGRES_TCP=true`): Adds Traefik TCP entrypoint `postgres` (`:5432` bound strictly to `${TAILSCALE_IP}:5432:5432`, never `0.0.0.0:5432`) and `/srv/traefik/dynamic/postgres-tcp.yml` forwarding `HostSNI(\`*\`)` -> `postgres:5432` behind `tailscale-only-tcp@file`, while keeping the `postgres` container strictly on `internal-net` with zero published ports.  
 * Automatic Tailscale DNS A Records (`04_dns_records.sh`, `--only dns-records` / `ENABLE_DNS_AUTO_RECORDS`): Idempotently upserts Tailscale CGNAT `A` records (`traefik`, `pihole`, `windmill`, `prometheus`, `postgres`) via the Hostinger or Cloudflare API and tracks state via `.dns-records-synced`.  
 * Non-Root Traefik Execution & Scoped `tailscaled.sock` Access: Managed `/srv/traefik/docker-compose.yml` runs `traefik` under `user: "${TRAEFIK_UID}:${TRAEFIK_GID}"` (default `65532:65532`) with `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and `sysctls: [net.ipv4.ip_unprivileged_port_start=80]`, with `acme/` and `acme.json` (`chmod 600`) owned by `65532:65532`. In `tailscale` mode, configures `/etc/systemd/system/tailscaled.service.d/10-vps-onboard-cert-uid.conf` (`TS_PERMIT_CERT_UID=65532`) so `tailscaled.sock` permits TLS certificate retrieval only rather than UID-0 LocalAPI access.
@@ -499,8 +532,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 ### **1\. `01_postgres_pgvector.sh` (`/srv/data/postgres`)**
 
-* **100% `.env`-Driven & Network-Isolated:** Image (`POSTGRES_IMAGE`), memory/swap limits (`POSTGRES_MEM_LIMIT`, `POSTGRES_SWAP_ADD` via `calc_memswap_limit`, `cpus` unset), and PostgreSQL tuning parameters come exclusively from `/srv/infra/.env` -> `/srv/data/postgres/.env` (`chmod 600`). Bound strictly to `internal-net` with **zero `ports:`** bindings and **zero Traefik labels**.  
-* **Automated Storage:** Persists `/srv/data/postgres/pgdata`.  
+* **100% `.env`-Driven & Network-Isolated:** Image (`POSTGRES_IMAGE`), memory/swap limits (`POSTGRES_MEM_LIMIT`, `POSTGRES_SWAP_ADD` via `calc_memswap_limit`, `cpus` unset), and PostgreSQL tuning parameters come exclusively from `/srv/infra/.env` (credentials -> `/srv/data/postgres/.env` `chmod 600`; tuning parameters -> `/srv/data/postgres/conf/postgresql.conf`). Bound strictly to `internal-net` with **zero `ports:`** bindings and **zero Traefik labels**.  
+* **Automated Storage:** Persists `/srv/data/postgres/pgdata`. `postgres_check()` remains strictly read-only (archive pruning and stale temp cleanup happen only during mutating `postgres_apply()`).  
 * **Tuned Configuration (`/srv/data/postgres/conf/postgresql.conf`):** Optimized for 8 GB shared architecture:  
   * `shared_buffers = 192MB` (`${POSTGRES_SHARED_BUFFERS}`)  
   * `effective_cache_size = 512MB` (`${POSTGRES_EFFECTIVE_CACHE_SIZE}`)  
@@ -519,7 +552,7 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 
 * Image: `redis:7.4.12-alpine` (`${REDIS_IMAGE}`).  
 * Network Isolation: Bound exclusively to `internal-net`. Zero published host ports.  
-* Memory Guards: Limits set to `mem_limit: 382m`, `memswap_limit: 510m`. Command sets runtime limits: `--maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "${REDIS_PASSWORD}"`.  
+* Memory Guards: Limits set to `mem_limit: 382m`, `memswap_limit: 510m`. Command sets runtime limits and AOF persistence: `--requirepass ${REDIS_PASSWORD} --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes`.  
 * Storage: Persistent AOF volume mapped to `/srv/data/redis/data`.
 
 ### **3\. `03_pihole.sh` (`/srv/infra/pihole`)**
@@ -535,8 +568,9 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 * **Missing `.env` Receiver Variable Prompt Fallback:**
   * Evaluates `PROMETHEUS_REMOTE_WRITE_ENABLED`.
   * If enabled and `PROMETHEUS_REMOTE_WRITE_URL` is undeclared or empty in `/srv/infra/.env`:
-    * In interactive mode (`is_interactive`), prompts the user for the local PC receiver URL (and optional Basic Auth username/password) and persists them to `/srv/infra/.env` (`chmod 600`).
+    * In interactive mode (`is_interactive`), prompts the user for the local PC receiver URL (and optional Basic Auth username/password) and persists them to `/srv/infra/.env` (`chmod 600`); `remote_write_password` is written atomically via `mktemp` (`chmod 600`, `chown 65534:65534`) before moving into place.
     * In `--non-interactive`, `--dry-run`, or if left blank, safely skips `remote_write` without failing or hanging stdin.
+  * Neither `pihole_apply` nor `prometheus_apply` directly mutates `COUNT_ERR`, so successful interactive retries via `run_with_retry` exit `0` (hard security aborts use `mark_apply_hard_error`).
 * **Strict Security & Resource Constraints:**
   * Exporters (`node_exporter`, `cadvisor` with `--housekeeping_interval=60s` and narrowed `/var/run/docker.sock:/var/run/docker.sock:ro` mount instead of `/var/run`, `postgres_exporter` using read-only `pg_monitor` role, `redis_exporter`) attach **only** to `internal-net` with zero `ports:` bindings, zero Traefik labels, and `security_opt: [no-new-privileges:true]` across all 5 services.
   * Prometheus attaches to `internal-net`, optionally binds `${TAILSCALE_IP}:9090:9090` only when `PROMETHEUS_BIND_TAILSCALE_PORT=true` AND `TAILSCALE_IP` passes RFC 6598 `100.64.0.0/10` validation (aborts rather than binding `0.0.0.0:9090`), and when `PROMETHEUS_EXPOSE_TRAEFIK=true` (default) also joins `traefik-net` to expose the Prometheus UI on `${PROMETHEUS_TRAEFIK_ENTRYPOINT}` (`:8445` in Tailscale mode or `websecure` in custom mode) behind `tailscale-only@file,sec-headers@file`.
@@ -557,8 +591,8 @@ ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10
 * **Optional Operational Docker-in-Docker Sidecar (`OPENBOT_ENABLE_DIND=ask`, default `false`):** Interactive installs (and reconfigurations) prompt `[y/N]` (default `false`; unattended `--non-interactive` resolves `ask` → `false`) to keep `privileged: true` DinD off unless nested container builds are needed. When enabled (`yes`/`true`), deploys a dedicated `openbot_dind` sidecar (`docker:29.10.2-dind`, `privileged: true`) on a private bridge network (`openbot-dind-net`) with mutual TLS (`DOCKER_TLS_VERIFY=1`, `DOCKER_HOST=tcp://openbot-dind:2376`, `DOCKER_CERT_PATH=/certs/client`), its daemon state stored under `/srv/openbot/workspace/.dind/docker` (mode `700`, inside the `openbot.img` loop disk), while mTLS certs and static Docker CLI + Compose plugins live outside `/workspace` under root-owned `/srv/openbot/dind/{certs,cli}` (mounted read-only into `openbot` at `/certs/client`, `/opt/docker-cli`, and `/usr/local/libexec/docker/cli-plugins`, with `/data/.local/bin/docker` symlinked) and `/workspace/.dind` shadowed inside `openbot` via a read-only `mode=0000` `tmpfs` mount. `host.docker.internal:host-gateway` provides explicit host/Tailscale reachability. OpenBot **never** mounts the host `/var/run/docker.sock`, keeping host containers (`postgres`, `redis`, `traefik`, `windmill`, `pihole`, `prometheus`) out of OpenBot's Docker namespace for operational isolation (note: because `openbot_dind` runs `privileged: true`, DinD provides operational namespace isolation rather than a kernel security boundary against an adversarial agent).  
 * Server Import (`ENABLE_OPENBOT_IMPORT`, `OPENBOT_IMPORT_SOURCE`): Optionally stages and imports an existing OpenBot server archive/folder (local path, HTTP(S) URL, or `curl` command) with strict tar/zip/directory path & symlink validation (`filter="data"`, `realpath` containment), `curl` `@file`/cookie-file rejection, and atomic `0600` pre-import backups of existing `/data`.  
 * Resource Governance:  
-  * **`openbot`:** Capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
-  * **`openbot_dind`:** Capped at `mem_limit: 2g` (`OPENBOT_DIND_MEM_LIMIT`) and `memswap_limit: 3g` (`OPENBOT_DIND_MEMSWAP_LIMIT`), uncapped CPU by default (`OPENBOT_DIND_CPUS` empty).
+  * **`openbot`:** Capped at `mem_limit: 4g` (4 GB max RAM) and `memswap_limit: 6g` (`6144m`, `4g` RAM \+ `2g` max swap cushion). Uncapped CPU by default (`OPENBOT_CPUS` empty).  
+  * **`openbot_dind`:** Capped at `mem_limit: 2g` (`OPENBOT_DIND_MEM_LIMIT`) and `memswap_limit: 3g` (`3072m`, `OPENBOT_DIND_MEMSWAP_LIMIT`), uncapped CPU by default (`OPENBOT_DIND_CPUS` empty).
 * Inter-service Integration & Live DB Reconcile: Connects over `internal-net` to PostgreSQL (`${APP_DB_NAME}`) and Redis (`/1`). Reconciles `APP_DB_USER`, password, `APP_DB_NAME` ownership, and `vector` extension on the running `postgres` container before `compose up`.  
 * Post-start Authentication: Offers to run `docker exec -it openbot openbot login` interactively (or prints the command in non-interactive runs).
 
@@ -569,9 +603,9 @@ Executed as the **final step** of `install.sh` (after Phase 5 backups) so host h
 ### **1\. `01_agents_cli.sh`**
 
 * **Pure Automated Install Auto-Skip:**
-  * Running `install.sh --non-interactive` automatically skips Phase 6 without prompting or hanging (defaults `ENABLE_AGENTS_CLI=ask` and `INSTALL_CLI_*=ask` to `No`).
-  * Passing `--skip-agents-cli` unconditionally skips Phase 6 even if `ENABLE_AGENTS_CLI=yes` in `/srv/infra/.env` (ensuring pure automated/headless installs never block on interactive installers).
-  * Setting `ENABLE_AGENTS_CLI=no` in `/srv/infra/.env` disables Phase 6 persistently.
+  * Running `install.sh --non-interactive` automatically skips Phase 6 without prompting or hanging (defaults `ENABLE_AGENTS_CLI=ask`, `INSTALL_CLI_*=ask`, and `ENABLE_GDRIVE_MOUNT=ask` to `No`).
+  * Passing `--skip-agents-cli` unconditionally skips `01_agents_cli.sh` even if `ENABLE_AGENTS_CLI=yes` in `/srv/infra/.env` (ensuring pure automated/headless installs never block on interactive CLI installers; `--only gdrive` remains directly runnable).
+  * Setting `ENABLE_AGENTS_CLI=no` in `/srv/infra/.env` disables `01_agents_cli.sh` persistently (`ENABLE_GDRIVE_MOUNT=no` disables `02_gdrive_mount.sh`).
 * **Top-Level Interactive Opt-In:**
   * Evaluates `ENABLE_AGENTS_CLI`. When `ask` in an interactive session, prompts: `"Do you want to install optional Agents CLI & developer tools (Agy, Codex, Claude Code, herdr, tokless)?" [y/N]`. Declining skips all 5 tools immediately.
 * **Per-Tool Interactive Install or Skip (Check-First & Idempotent):**
@@ -588,7 +622,7 @@ Executed as the **final step** of `install.sh` (after Phase 5 backups) so host h
 
 ### **2\. `02_gdrive_mount.sh`**
 
-* Evaluates `ENABLE_GDRIVE_MOUNT` (`yes | no | ask`). Installs `rclone` and `fuse3`, pre-saves `[${GDRIVE_REMOTE_NAME}]` (`client_id`, masked `client_secret`) to `rclone.conf` (`chmod 600`) **before** OAuth, and offers a clear 3-option headless authorization menu: `[1]` paste OAuth token (accepts raw JSON, `--->`/`<---` wrapped `rclone authorize` output, or base64-encoded JSON), `[2]` SSH tunnel + `rclone config reconnect` (never re-asking saved Client ID/Secret), or `[3]` advanced raw `rclone config` editing the pre-created remote.
+* Evaluates `ENABLE_GDRIVE_MOUNT` (`yes | no | ask`). Installs `rclone` and `fuse3`, pre-saves `[${GDRIVE_REMOTE_NAME}]` (`client_id`, masked `client_secret`) to `rclone.conf` (via `tempfile.NamedTemporaryFile` `0600` atomic write **before** OAuth), and offers a clear 3-option headless authorization menu: `[1]` paste OAuth token (accepts raw JSON, `--->`/`<---` wrapped `rclone authorize` output, or base64-encoded JSON), `[2]` SSH tunnel + `rclone config reconnect` (never re-asking saved Client ID/Secret), or `[3]` advanced raw `rclone config` editing the pre-created remote.
 * Deploys a persistent systemd service mounting `${GDRIVE_REMOTE_NAME}:${GDRIVE_REMOTE_FOLDER}` (default `.agents`) to `${GDRIVE_MOUNT_PATH}` (default `/srv/gdrive`) with `--umask 007` and bounded VFS caching (`GDRIVE_VFS_CACHE_MAX_SIZE=2G`, `GDRIVE_VFS_CACHE_MAX_AGE=24h`).
 * When `GDRIVE_BIND_OPENBOT=true`, binds `${GDRIVE_MOUNT_PATH}:/workspace/gdrive:rslave` strictly inside the `openbot` service in `/srv/openbot/docker-compose.yml` and restarts the stack. Selectable standalone via `--phase 6 --only gdrive` (aliases: `rclone`, `drive`).
 
@@ -633,9 +667,6 @@ networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
-  traefik-net: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
-    external: true
-    name: ${TRAEFIK_NET_NAME}
 ```
 
 ## **5.2 Redis (`/srv/data/redis/docker-compose.yml`)**
@@ -670,9 +701,6 @@ networks:
   internal-net:
     external: true
     name: ${INTERNAL_NET_NAME}
-  traefik-net: # Included when PROMETHEUS_EXPOSE_TRAEFIK=true (default)
-    external: true
-    name: ${TRAEFIK_NET_NAME}
 ```
 
 ## **5.3 Pi-hole (`/srv/infra/pihole/docker-compose.yml`)**
@@ -760,6 +788,11 @@ services:
       - "traefik.http.services.windmill.loadbalancer.server.port=8000"
       # Optional (added when WINDMILL_PUBLIC_WEBHOOKS=true):
       # - "traefik.http.routers.windmill-webhooks.rule=Host(`${WINDMILL_DOMAIN}`) && PathRegexp(`^/api/w/[^/]+/jobs/run/`)"
+      # - "traefik.http.routers.windmill-webhooks.entrypoints=websecure"
+      # - "traefik.http.routers.windmill-webhooks.tls.certresolver=${TRAEFIK_CERT_RESOLVER}"
+      # - "traefik.http.routers.windmill-webhooks.priority=100"
+      # - "traefik.http.routers.windmill-webhooks.middlewares=sec-headers@file"
+      # - "traefik.http.routers.windmill-webhooks.service=windmill"
 
   windmill_worker:
     image: ${WINDMILL_IMAGE}
@@ -804,7 +837,7 @@ networks:
 
 ## **5.5 OpenBot (`/srv/openbot/docker-compose.yml`)**
 
-*(Note: `openbot_dind`, `openbot-dind-net`, `/certs/client`, `/opt/docker-cli`, and `DOCKER_*` env vars shown below are rendered only when `OPENBOT_ENABLE_DIND` is opted in (`true`/`yes`), which defaults to `false` under `OPENBOT_ENABLE_DIND=ask`.)*
+*(Note: `openbot_dind`, `openbot-dind-net`, `depends_on`, `extra_hosts`, `/certs/client`, `/opt/docker-cli`, `/usr/local/libexec/docker/cli-plugins`, `tmpfs: /workspace/.dind`, and `DOCKER_*` env vars shown below are rendered only when `OPENBOT_ENABLE_DIND` is opted in (`true`/`yes`), which defaults to `false` under `OPENBOT_ENABLE_DIND=ask`. Optional `cpus:` is rendered only if `OPENBOT_CPUS`/`OPENBOT_DIND_CPUS` is set, and `traefik-net` + Traefik labels are rendered only when `OPENBOT_EXPOSE_TRAEFIK=true`.)*
 
 ```yaml
 services:
@@ -1036,7 +1069,7 @@ networks:
 
 ## **6.2 Backup Script Workflow (`/srv/infra/backup/run-backup.sh`)**
 
-1. During setup (`01_restic_setup.sh`), creates `/srv/infra/backup` (`chmod 700`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). At runtime (`umask 077`), `run-backup.sh` imports `/srv/infra/.env` via `load_env_file_safe` (no `source`/`eval`), opens and acquires an exclusive `flock` lock (`/run/vps-backup.lock`, failing loudly if the lock cannot be opened), and verifies R2 credentials.  
+1. During setup (`01_restic_setup.sh`), creates `/srv/infra/backup` (`chmod 700`), checks `/srv/infra/.env` for `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `RESTIC_PASSWORD`; in interactive mode prompts for any missing values (masking secrets via `prompt_secret_or_env`) and persists them to `/srv/infra/.env` (`chmod 600`). When the Restic repository is already initialized and contains snapshots in interactive mode, reports the snapshot count and latest timestamp and offers a 3-option menu: **(1) Keep existing backups** (default), **(2) Forget & prune ALL snapshots** (`restic forget --prune <snapshot-ids...>`, keeping the initialized repo, guarded by typing `DELETE`), or **(3) Keep only the latest snapshot & prune older ones** (`restic forget --group-by '' --keep-last 1 --prune`, guarded by `[y/N]`). At runtime (`umask 077`), `run-backup.sh` imports `/srv/infra/.env` via `load_env_file_safe` (supporting `\"`/`\\` unescaping, no `source`/`eval`), opens and acquires an exclusive `flock` lock (`/run/vps-backup.lock`, failing loudly if the lock cannot be opened), and verifies R2 credentials.  
 2. Exports AWS S3 API variables for Cloudflare R2 compatibility:  
    * `AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"`  
    * `AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"`  
@@ -1049,7 +1082,7 @@ networks:
 docker exec postgres pg_dumpall -U "${POSTGRES_SUPERUSER:-postgres}" --clean --if-exists > /srv/infra/backup/.staging/pg_dumpall.sql
 ```
 
-5. Executes encrypted, deduplicated restic backup tagged by GFS tier (`daily`, `weekly`, `monthly`) targeting state files:  
+5. Executes encrypted, deduplicated `restic backup --tag daily` targeting state files on `daily` runs (while `weekly` and `monthly` promote existing snapshots via `restic tag`):  
    * Included: `/srv/infra/backup/.staging/pg_dumpall.sql`, `/srv/infra/.env`, `/srv/traefik/.env`, `/srv/traefik/docker-compose.yml`, `/srv/traefik/acme/acme.json`, `/srv/traefik/conf`, `/srv/traefik/dynamic`, `/srv/data/postgres/conf/postgresql.conf`, `/srv/data/postgres/initdb`, `/srv/infra/pihole/etc-pihole`, `/srv/infra/pihole/etc-dnsmasq.d`, `/srv/infra/prometheus/prometheus.yml`, `/srv/infra/prometheus/docker-compose.yml`, `/etc/docker/daemon.json`, `/etc/fstab`, and `/etc/fail2ban/jail.d`.  
    * Explicitly Excluded: `/srv/openbot` (ephemeral workspace code), `/srv/data/redis` (ephemeral caching), `/srv/infra/prometheus/data` (short-retention TSDB blocks), and `/var/lib/docker`.  
 6. Enforces GFS tier retention: keeps `BACKUP_KEEP_DAILY=6` daily snapshots and `BACKUP_KEEP_WEEKLY=3` weekly snapshots (promoting to weekly on `Fri 23:00` and monthly on `1st 01:00`).  
@@ -1109,12 +1142,20 @@ install -m 600 "${RESTORE_DIR}/srv/infra/.env" /srv/infra/.env
 if [[ -f "${RESTORE_DIR}/srv/traefik/.env" ]]; then
   install -m 600 "${RESTORE_DIR}/srv/traefik/.env" /srv/traefik/.env
 fi
-install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
-chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+if [[ -f "${RESTORE_DIR}/srv/traefik/acme/acme.json" ]]; then
+  install -m 600 "${RESTORE_DIR}/srv/traefik/acme/acme.json" /srv/traefik/acme/acme.json
+  chown "${TRAEFIK_UID:-65532}:${TRAEFIK_GID:-65532}" /srv/traefik/acme /srv/traefik/acme/acme.json
+fi
 
-cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
-cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
-cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+if [[ -f "${RESTORE_DIR}/srv/traefik/docker-compose.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/docker-compose.yml" /srv/traefik/docker-compose.yml
+fi
+if [[ -d "${RESTORE_DIR}/srv/traefik/conf" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/conf/." /srv/traefik/conf/
+fi
+if [[ -d "${RESTORE_DIR}/srv/traefik/dynamic" ]]; then
+  cp -a "${RESTORE_DIR}/srv/traefik/dynamic/." /srv/traefik/dynamic/
+fi
 if [[ -f "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" ]]; then
   cp -a "${RESTORE_DIR}/srv/data/postgres/conf/postgresql.conf" /srv/data/postgres/conf/postgresql.conf
 fi
@@ -1124,9 +1165,15 @@ fi
 if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-pihole" ]]; then
   cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-pihole/." /srv/infra/pihole/etc-pihole/
 fi
-cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
-cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
-cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+if [[ -d "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/pihole/etc-dnsmasq.d/." /srv/infra/pihole/etc-dnsmasq.d/
+fi
+if [[ -f "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/prometheus/prometheus.yml" /srv/infra/prometheus/prometheus.yml
+fi
+if [[ -f "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" ]]; then
+  cp -a "${RESTORE_DIR}/srv/infra/prometheus/docker-compose.yml" /srv/infra/prometheus/docker-compose.yml
+fi
 chown 65534:65534 /srv/infra/prometheus/data
 
 POSTGRES_SUPERUSER="${POSTGRES_SUPERUSER:-$(awk -F= '/^[[:space:]]*POSTGRES_SUPERUSER=/{sub(/^[^=]*=/,""); gsub(/^[[:space:]"'\'']+|[[:space:]"'\'']+$/, ""); print; exit}' /srv/infra/.env 2>/dev/null || true)}"
@@ -1199,15 +1246,26 @@ The automated containerized verification script executes inside a standard `debi
 
 ## **7.5 Phase 5 Backup, GFS Timers & Free-Tier Cap Verification**
 
-* **Test Case 5.1 (Mock Snapshot Execution, Path Hardening & R2 Auth):** Mounts mock S3 storage endpoint; validates interactive R2 credential prompting & persistence (`chmod 600`), `BACKUP_DIR` `chmod 700`, GFS `vps-backup-{daily,weekly,monthly}.{service,timer}` deployment, `run-backup.sh` avoiding `/tmp` in favor of `/run/vps-backup.lock` (failing loudly on unopenable lock) and `/srv/infra/backup/.staging/pg_dumpall.sql`, and `restore-runbook.sh` (`bash -n`, `/srv/infra/backup/.restore.*`, `etc-pihole`, `65534:65534` Prometheus dir, and `POSTGRES_SUPERUSER`).
+* **Test Case 5.1 (Local Snapshot Execution, Path Hardening & R2 Auth):** Initializes a local `restic` repository; validates interactive R2 credential prompting & persistence (`chmod 600`, Test Cases `5.4a`/`5.4b` with mocked `restic`), `BACKUP_DIR` `chmod 700`, GFS `vps-backup-{daily,weekly,monthly}.{service,timer}` deployment, `run-backup.sh` avoiding `/tmp` in favor of `/run/vps-backup.lock` (failing loudly on unopenable lock) and `/srv/infra/backup/.staging/pg_dumpall.sql`, and `restore-runbook.sh` (`bash -n`, `/srv/infra/backup/.restore.*`, `etc-pihole`, `65534:65534` Prometheus dir, and `POSTGRES_SUPERUSER`).
 * **Test Case 5.2 (Exclusion Policy):** Confirms `/srv/openbot`, `/srv/data/redis`, and `/srv/infra/prometheus/data` are omitted from the snapshot index.  
 * **Test Case 5.3 (4 GiB → 3 GiB Monthly Cap Guard):** Feeds a mock `restic stats` response exceeding `R2_MAX_GB=4` GiB. Asserts that `run-backup.sh` prunes oldest monthly snapshots down to `R2_PRUNE_TARGET_GB=3` GiB while preserving daily/weekly snapshots and logging alerts.
 * **Test Case 5.4 (Prometheus Config Backup Inclusion):** Confirms `/srv/infra/.env`, `/srv/infra/prometheus/prometheus.yml`, and `/srv/infra/prometheus/docker-compose.yml` are included in the snapshot index while `/srv/infra/prometheus/data` TSDB blocks are excluded.
 
 ## **7.6 Phase 6 Agents CLI, Google Drive Mount & Reconfiguration Verification**
 
-* **Test Case 6.1 (Pure Automated Skip):** Verifies that `--non-interactive` (default `ENABLE_AGENTS_CLI=ask`), `--skip-agents-cli` (even when `ENABLE_AGENTS_CLI=yes` and `INSTALL_CLI_*=yes`), and `ENABLE_AGENTS_CLI=no` all skip Phase 6 cleanly without invoking any CLI installer or hanging stdin.
-* **Test Case 6.2 (Interactive Per-Tool Select/Skip, PTY Recovery & Idempotency):** Using mocked `CLI_*_INSTALL_CMD` commands and `--force-interactive`, verifies opting into Phase 6 prompts individually for `Agy`, `Codex`, `ClaudeCode`, `herdr`, and `tokless`, installs only the selected tools, skips declined tools, recovers `tokless` when the binary installs before post-install setup fails (`su -P` PTY support), and logs `[OK]` on idempotent re-run when a tool binary is already present.
-* **Test Case 6.3 (Google Drive FUSE Mount & OpenBot Bind):** Validates `02_gdrive_mount.sh` rclone configuration (`chmod 600`, custom vs shared OAuth keys, raw/wrapped/base64 token paste, Option 2 SSH-tunnel `rclone config reconnect` without secret leaks), systemd unit (`--umask 007`, `--vfs-cache-mode full`), protected path checks, and `/workspace/gdrive:rslave` bind integration strictly on `openbot` (not `openbot_dind`).
-* **Test Case 6.4 (Interactive Reconfiguration & Safe Archive Cleanup):** Verifies `[OK]` → `[y/N]` reconfigure prompts across phases, archiving under `/srv/infra/.reconfig-archives/` (`VPS_RECONFIG_KEEP_ARCHIVES=3`), inline backup pruning, and zero data loss on persistent volumes.
+* **Test Case 6.1 (Pure Automated Skip):** Verifies that `--non-interactive` (default `ENABLE_AGENTS_CLI=ask`), `--skip-agents-cli` (even when `ENABLE_AGENTS_CLI=yes` and `INSTALL_CLI_AGY=yes`), and `ENABLE_AGENTS_CLI=no` all skip `01_agents_cli.sh` cleanly without invoking any CLI installer or hanging stdin.
+* **Test Case 6.2 (Interactive Per-Tool Select/Skip, PTY Recovery & Idempotency):** Using mocked `CLI_*_INSTALL_CMD` commands and `--force-interactive`, verifies opting into Phase 6 prompts individually for `Agy`, `Codex`, `ClaudeCode`, `herdr`, and `tokless`, installs only the selected tools, skips declined tools, recovers `tokless` when the binary installs before post-install setup fails (`su -P` PTY support, Test `6.3`), and logs `[OK]` on idempotent re-run when a tool binary is already present.
+* **Test Case 6.3 (Google Drive FUSE Mount & OpenBot Bind, Suite M):** Validates `02_gdrive_mount.sh` rclone configuration (`chmod 600`, custom vs shared OAuth keys, raw/wrapped/base64 token paste, Option 2 SSH-tunnel `rclone config reconnect` without secret leaks), systemd unit (`--umask 007`, `--vfs-cache-mode full`), protected path checks, and `/workspace/gdrive:rslave` bind integration strictly on `openbot` (not `openbot_dind`).
+* **Test Case 6.4 (Interactive Reconfiguration & Safe Archive Cleanup, Suites E & K):** Verifies `[OK]` → `[y/N]` reconfigure prompts across phases, per-prefix archiving under `/srv/infra/.reconfig-archives/` (`VPS_RECONFIG_KEEP_ARCHIVES=2` in K4), inline backup pruning (`VPS_KEEP_INLINE_BACKUPS=4` in Suite E), and zero data loss on persistent volumes.
+
+## **7.7 Main-Server Polish, `config` CLI/TUI, Escaping & Hygiene Verification (Suite N)**
+
+* **Test Case N1 (Hostname Exact Matching & Non-Interactive Guard):** Verifies `/etc/hosts` matching rejects substring/hyphen collisions (`vps` vs `vps-prod`) and regex-dot wildcards (`vps.prod.local` vs `vpsXprodXlocal`), and confirms empty `VPS_HOSTNAME` with `ENABLE_HOSTNAME=yes` in `--non-interactive` hits the guard cleanly.
+* **Test Case N2 (`.env` Quote Escaping & Compose `$` Literal Quoting):** Round-trips JSON values containing spaces, double quotes, and backslashes (`GDRIVE_RCLONE_TOKEN`) through `set_env_var`, `load_env_var`, and `run-backup.sh`'s embedded `_parse_env_value`/`load_env_file_safe`, and verifies `render_env_file` / `set_compose_env_var` / `load_compose_env_var` preserve literal `$` passwords (and values containing both `'` and `$`) across initial create, append, and reconfigure paths.
+* **Test Case N3 (Atomic `0600` Secret Writes & `install-keys.sh` Hardening):** Validates `chmod 600` on `traefik/.env`, `remote_write_password`, and `rclone.conf`; verifies `install-keys.sh` rejects invalid GitHub usernames and non-SSH key payloads without altering `authorized_keys`, creates `0600` backups on replace, and merges cleanly without adding duplicates.
+* **Test Case N4 (Traefik IPv6 Allowlists):** Asserts `fd7a:115c:a1e0::/48` and `::1/128` in `tailscale-only`, `tailscale-only-tcp`, and `apex-vpn`, plus `traefik_hardening_check` detection when IPv6 CIDR is missing.
+* **Test Case N5 (Check, Counter & Backup Hygiene):** Verifies `postgres_check` performs zero archive/temp mutations during `--dry-run`; confirms `pihole_apply`/`prometheus_apply` failure does not directly increment `COUNT_ERR` (while `mark_apply_hard_error` preserves exit `1` on unretried failure and `0` on retry); verifies `fail2ban` and `traefik-hardening` archive under `/srv/infra/.reconfig-archives/` with zero stray `.bak` files in `jail.d/` or `/srv/traefik/`.
+* **Test Case N6 (Phase 5 R2 Existing-Backup Cleanup Menu — Real `restic`):** Tests against the real `restic` binary on a local repo with 3 snapshots (across different `--host` values to verify `--group-by ''`): option `1` (keep), option `2` abort on non-`DELETE` input, option `3` `y` -> `restic forget --group-by '' --keep-last 1 --prune` (3 -> 1), option `2` `DELETE` -> `restic forget --prune <ids...>` (1 -> 0), `--non-interactive` safe no-op, plus `RESTIC_REPOSITORY` recomputation on retry.
+* **Test Case N7 (`config` CLI Self-Install, Update, `bootstrap.sh` & Doc/Template Sync):** Verifies `--install-cli` deploys `/usr/local/lib/vps-onboard` (excluding `.git/` and `tests/`) and `/usr/local/bin/{config,vps-onboard}`, refuses overwriting unrelated `config` binaries, supports offline `file://` tarball `config --update` and `bootstrap.sh` with zero `/tmp` residue, verifies `install.sh --list` Windmill description (`2 workers, optional LSP`), and verifies `ensure_env_file` fallback template uses canonical keys with `chmod 600`.
+* **Test Case N8 (Audit Clean-Sweep Regression Suite):** Verifies `prune_old_archives` prunes `.env.*.bak` dotfiles and preserves per-prefix archives, `self_install_cli` enforces `0:0` ownership and rejects symlink overwrites, `--dry-run --install-cli` / `--update` make zero mutations, `tui_select_menu` plain-TTY fallback re-prompts on invalid input, `daemon_json_apply` executes `systemctl restart docker`, `06_disk_layout.sh` `REBUILD` restarts containers, `01_agents_cli.sh` Codex does not create root-owned `~/.npm`, `02_gdrive_mount.sh` `_GDRIVE_AUTH_RETRY` re-prompts on remote folder failure, and `02_openbot.sh` `openbot_check` detects `OPENBOT_EXPOSE_TRAEFIK` drift while `_openbot_gdrive_bind_enabled` ignores bare `ENABLE_GDRIVE_MOUNT=yes`.
 
