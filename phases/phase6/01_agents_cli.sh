@@ -124,7 +124,13 @@ _agents_cli_exec_cmd() {
       su - "$user" -c "export PATH=\"\$HOME/.local/bin:\$PATH\"; ${cmd}" </dev/null
     fi
   else
-    if [[ "$use_tty" == "1" ]]; then
+    if [[ "$scope" == "npm" ]]; then
+      if [[ "$use_tty" == "1" ]]; then
+        bash -c "$cmd" </dev/tty
+      else
+        bash -c "$cmd" </dev/null
+      fi
+    elif [[ "$use_tty" == "1" ]]; then
       HOME="$home_dir" PATH="${home_dir}/.local/bin:${PATH}" bash -c "$cmd" </dev/tty
     else
       HOME="$home_dir" PATH="${home_dir}/.local/bin:${PATH}" bash -c "$cmd" </dev/null

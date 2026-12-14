@@ -12,6 +12,7 @@
 RCLONE_CONFIG_FILE="${RCLONE_CONFIG_FILE:-/root/.config/rclone/rclone.conf}"
 FUSE_CONF_FILE="${FUSE_CONF_FILE:-/etc/fuse.conf}"
 SYSTEMD_UNIT_DIR="${SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+_GDRIVE_AUTH_RETRY=0
 
 _gdrive_remote_name() {
   printf '%s\n' "${GDRIVE_REMOTE_NAME:-gdrive}"
@@ -255,6 +256,7 @@ import configparser
 import json
 import os
 import sys
+import tempfile
 
 cfg_path, remote, client_id, client_secret, token_json = sys.argv[1:6]
 
@@ -294,11 +296,25 @@ effective_token = token_json or existing_token
 if effective_token:
     cp.set(remote, "token", effective_token)
 
-tmp_path = cfg_path + ".tmp"
-with open(tmp_path, "w", encoding="utf-8") as f:
-    cp.write(f)
-os.chmod(tmp_path, 0o600)
-os.replace(tmp_path, cfg_path)
+cfg_dir = os.path.dirname(os.path.abspath(cfg_path)) or "."
+os.makedirs(cfg_dir, exist_ok=True)
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=cfg_dir, prefix=".rclone.conf.", delete=False
+    ) as f:
+        tmp_path = f.name
+        os.chmod(tmp_path, 0o600)
+        cp.write(f)
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, cfg_path)
+    tmp_path = None
+finally:
+    if tmp_path and os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 PY
   else
     local tmp_cfg=""
@@ -321,12 +337,19 @@ PY
 _gdrive_prompt_oauth_and_configure() {
   local remote="$1"
 
+  local retry_auth="${_GDRIVE_AUTH_RETRY:-0}"
+  _GDRIVE_AUTH_RETRY=0
+
   local client_id="${GDRIVE_CLIENT_ID:-}"
   local client_secret="${GDRIVE_CLIENT_SECRET:-}"
   local token_json="${GDRIVE_RCLONE_TOKEN:-}"
+  if [[ "$retry_auth" -eq 1 ]]; then
+    token_json=""
+    GDRIVE_RCLONE_TOKEN=""
+  fi
 
   if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
-    if [[ -z "$client_id" && -z "$client_secret" ]] || [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+    if [[ "$retry_auth" -eq 1 ]] || [[ -z "$client_id" && -z "$client_secret" ]] || [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
       log_info "Step 1/2: Google Cloud OAuth credentials for remote '[${remote}]'"
       if prompt_yes_no \
         "Use your own Google Cloud OAuth Client ID & Secret? (No = use rclone's default shared key)" \
@@ -366,7 +389,9 @@ _gdrive_prompt_oauth_and_configure() {
   _gdrive_write_rclone_section "$RCLONE_CONFIG_FILE" "$remote" "$client_id" "$client_secret" "$token_json" || return 1
 
   local need_auth=0
-  if [[ -n "$token_json" ]]; then
+  if [[ "$retry_auth" -eq 1 ]]; then
+    need_auth=1
+  elif [[ -n "$token_json" ]]; then
     need_auth=0
   elif _gdrive_remote_has_token "$remote"; then
     if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
@@ -707,7 +732,12 @@ gdrive_mount_apply() {
   _gdrive_ensure_packages || return 1
   _gdrive_enable_fuse_allow_other || return 1
   _gdrive_prompt_oauth_and_configure "$remote" || return 1
-  _gdrive_ensure_remote_folder "$remote" "$folder" || return 1
+  if ! _gdrive_ensure_remote_folder "$remote" "$folder"; then
+    if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+      _GDRIVE_AUTH_RETRY=1
+    fi
+    return 1
+  fi
   _gdrive_write_systemd_service "$remote" "$folder" "$mount_path" || return 1
 
   export GDRIVE_REMOTE_NAME="$remote"
