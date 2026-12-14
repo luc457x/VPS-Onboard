@@ -8,6 +8,10 @@ _VPS_RECONFIGURED_DOCKER="${_VPS_RECONFIGURED_DOCKER:-0}"
 _LAST_ARCHIVE_PATH=""
 _ARCHIVE_SEQ=0
 
+cleanup_reset_run_state() {
+  _VPS_RECONFIGURED_DOCKER=0
+}
+
 # _cleanup_is_protected_path <path>
 # Returns 0 if <path> is protected and must NEVER be deleted by automated cleanup.
 _cleanup_is_protected_path() {
@@ -137,9 +141,10 @@ prune_old_archives() {
   local dest_dir="${archive_root}/${scope}"
   [[ -d "$dest_dir" ]] || return 0
 
-  local prev_nullglob=0
+  local prev_nullglob=0 prev_dotglob=0
   shopt -q nullglob && prev_nullglob=1
-  shopt -s nullglob
+  shopt -q dotglob && prev_dotglob=1
+  shopt -s nullglob dotglob
 
   local matches=()
   if [[ -n "$filename_prefix" ]]; then
@@ -151,21 +156,36 @@ prune_old_archives() {
   if [[ "$prev_nullglob" -eq 0 ]]; then
     shopt -u nullglob
   fi
+  if [[ "$prev_dotglob" -eq 0 ]]; then
+    shopt -u dotglob
+  fi
 
   [[ "${#matches[@]}" -gt "$keep" ]] || return 0
 
-  local sorted=()
+  local to_remove=()
   local item=""
   while IFS= read -r item; do
-    [[ -n "$item" ]] && sorted+=("$item")
-  done < <(printf '%s\n' "${matches[@]}" | LC_ALL=C sort -r)
+    [[ -n "$item" ]] && to_remove+=("$item")
+  done < <(
+    printf '%s\n' "${matches[@]}" | LC_ALL=C sort -r | awk -v keep="$keep" '
+      {
+        path = $0
+        n = split(path, parts, "/")
+        base = parts[n]
+        prefix = base
+        if (!sub(/\.[0-9]{14}-[0-9]+\.bak$/, "", prefix)) {
+          sub(/\.[^.]+\.bak$/, "", prefix)
+        }
+        cnt[prefix]++
+        if (cnt[prefix] > keep) {
+          print path
+        }
+      }
+    '
+  )
 
-  local idx=0
-  for item in "${sorted[@]}"; do
-    idx=$((idx + 1))
-    if [[ "$idx" -gt "$keep" ]]; then
-      safe_remove_file "$item" "older archive (> keep=${keep})" || true
-    fi
+  for item in "${to_remove[@]}"; do
+    safe_remove_file "$item" "older archive (> keep=${keep})" || true
   done
   return 0
 }
@@ -224,6 +244,7 @@ cleanup_stale_temp_files() {
     "${dir}/.env.tmp."* \
     "${dir}/.env.set."* \
     "${dir}/.env.render."* \
+    "${dir}/.remote_write_password."* \
     "${dir}/.seccomp.json."* \
     "${dir}/.hosts.tmp."* \
     "${dir}/authorized_keys.tmp."*; do

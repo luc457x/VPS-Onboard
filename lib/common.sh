@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared logging, prompting, idempotency, and .env helpers for Debian 13 VPS bootstrap.
-# Designed to be sourced by bootstrap.sh and individual modules under `set -uo pipefail`.
+# Designed to be sourced by install.sh and individual modules under `set -uo pipefail`.
 
 # ---------------------------------------------------------------------------
 # Global configuration & state (overridable via CLI flags or test env)
@@ -24,11 +24,38 @@ COUNT_SKIP="${COUNT_SKIP:-0}"
 COUNT_RUN="${COUNT_RUN:-0}"
 COUNT_WARN="${COUNT_WARN:-0}"
 COUNT_ERR="${COUNT_ERR:-0}"
+COUNT_CLEANED="${COUNT_CLEANED:-0}"
+_VPS_APPLY_HARD_ERR=0
+
+mark_apply_hard_error() {
+  _VPS_APPLY_HARD_ERR=1
+}
+
+reset_run_counters() {
+  COUNT_OK=0
+  COUNT_SKIP=0
+  COUNT_RUN=0
+  COUNT_WARN=0
+  COUNT_ERR=0
+  COUNT_CLEANED=0
+  _VPS_APPLY_HARD_ERR=0
+  if declare -F cleanup_reset_run_state >/dev/null 2>&1; then
+    cleanup_reset_run_state
+  fi
+  if declare -F traefik_reset_run_state >/dev/null 2>&1; then
+    traefik_reset_run_state
+  fi
+  if declare -F dns_reset_run_state >/dev/null 2>&1; then
+    dns_reset_run_state
+  fi
+}
 
 # ---------------------------------------------------------------------------
 # Color & Logging Helpers
 # ---------------------------------------------------------------------------
-if [[ -t 1 ]]; then
+_USE_TTY_CHROME=0
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+  _USE_TTY_CHROME=1
   _C_RESET=$'\033[0m'
   _C_GREEN=$'\033[0;32m'
   _C_YELLOW=$'\033[0;33m'
@@ -36,6 +63,7 @@ if [[ -t 1 ]]; then
   _C_CYAN=$'\033[0;36m'
   _C_RED=$'\033[0;31m'
   _C_BOLD=$'\033[1m'
+  _C_DIM=$'\033[2m'
 else
   _C_RESET=""
   _C_GREEN=""
@@ -44,34 +72,88 @@ else
   _C_CYAN=""
   _C_RED=""
   _C_BOLD=""
+  _C_DIM=""
 fi
 
 log_ok() {
-  printf '%s[OK]%s %s\n' "$_C_GREEN" "$_C_RESET" "$*"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s✓ [OK]%s %s\n' "$_C_GREEN" "$_C_RESET" "$*"
+  else
+    printf '[OK] %s\n' "$*"
+  fi
 }
 
 log_skip() {
-  printf '%s[SKIP]%s %s\n' "$_C_CYAN" "$_C_RESET" "$*"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s○ [SKIP]%s %s\n' "$_C_CYAN" "$_C_RESET" "$*"
+  else
+    printf '[SKIP] %s\n' "$*"
+  fi
 }
 
 log_run() {
-  printf '%s[RUN]%s %s\n' "$_C_BLUE" "$_C_RESET" "$*"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s▸ [RUN]%s %s\n' "$_C_BLUE" "$_C_RESET" "$*"
+  else
+    printf '[RUN] %s\n' "$*"
+  fi
 }
 
 log_warn() {
-  printf '%s[WARN]%s %s\n' "$_C_YELLOW" "$_C_RESET" "$*" >&2
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s▲ [WARN]%s %s\n' "$_C_YELLOW" "$_C_RESET" "$*" >&2
+  else
+    printf '[WARN] %s\n' "$*" >&2
+  fi
 }
 
 log_info() {
-  printf '[INFO] %s\n' "$*"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s[INFO]%s %s\n' "$_C_DIM" "$_C_RESET" "$*"
+  else
+    printf '[INFO] %s\n' "$*"
+  fi
 }
 
 log_err() {
-  printf '%s[ERR]%s %s\n' "$_C_RED" "$_C_RESET" "$*" >&2
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s✗ [ERR]%s %s\n' "$_C_RED" "$_C_RESET" "$*" >&2
+  else
+    printf '[ERR] %s\n' "$*" >&2
+  fi
 }
 
 log_section() {
-  printf '\n%s=== %s ===%s\n' "$_C_BOLD" "$*" "$_C_RESET"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '\n%s%s━━ %s ━━%s\n' "$_C_BOLD" "$_C_CYAN" "$*" "$_C_RESET"
+  else
+    printf '\n=== %s ===\n' "$*"
+  fi
+}
+
+print_run_summary() {
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '\n%s╭─ Installation Summary ────────────────────────────────────────────────%s\n' "$_C_CYAN" "$_C_RESET"
+    printf '%s│%s  %s✓ [OK]%s    %d\n' "$_C_CYAN" "$_C_RESET" "$_C_GREEN" "$_C_RESET" "$COUNT_OK"
+    printf '%s│%s  %s▸ [RUN]%s   %d\n' "$_C_CYAN" "$_C_RESET" "$_C_BLUE" "$_C_RESET" "$COUNT_RUN"
+    printf '%s│%s  %s○ [SKIP]%s  %d\n' "$_C_CYAN" "$_C_RESET" "$_C_CYAN" "$_C_RESET" "$COUNT_SKIP"
+    printf '%s│%s  %s▲ [WARN]%s  %d\n' "$_C_CYAN" "$_C_RESET" "$_C_YELLOW" "$_C_RESET" "$COUNT_WARN"
+    printf '%s│%s  %s✗ [ERR]%s   %d\n' "$_C_CYAN" "$_C_RESET" "$_C_RED" "$_C_RESET" "$COUNT_ERR"
+    if [[ "${COUNT_CLEANED:-0}" -gt 0 ]]; then
+      printf '%s│%s  %s[CLN]%s    %d\n' "$_C_CYAN" "$_C_RESET" "$_C_DIM" "$_C_RESET" "$COUNT_CLEANED"
+    fi
+    printf '%s╰────────────────────────────────────────────────────────────────────────%s\n' "$_C_CYAN" "$_C_RESET"
+  else
+    log_section "Installation Summary"
+    printf '  [OK]   %d\n' "$COUNT_OK"
+    printf '  [RUN]  %d\n' "$COUNT_RUN"
+    printf '  [SKIP] %d\n' "$COUNT_SKIP"
+    printf '  [WARN] %d\n' "$COUNT_WARN"
+    printf '  [ERR]  %d\n' "$COUNT_ERR"
+    if [[ "${COUNT_CLEANED:-0}" -gt 0 ]]; then
+      printf '  [CLN]  %d\n' "$COUNT_CLEANED"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -95,7 +177,11 @@ prompt_yes_no() {
   local skip_reason="${2:-}"
 
   if [[ -n "$skip_reason" ]]; then
-    printf '  Note: %s\n' "$skip_reason"
+    if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+      printf '  %s│ %s%s\n' "$_C_DIM" "$skip_reason" "$_C_RESET"
+    else
+      printf '  Note: %s\n' "$skip_reason"
+    fi
   fi
 
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -109,7 +195,11 @@ prompt_yes_no() {
   fi
 
   local ans=""
-  printf '%s [y/N]: ' "$question"
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s%s?%s %s %s[y/N]%s: ' "$_C_BOLD" "$_C_CYAN" "$_C_RESET" "$question" "$_C_DIM" "$_C_RESET"
+  else
+    printf '%s [y/N]: ' "$question"
+  fi
   if ! IFS= read -r ans; then
     printf '\n'
     return 1
@@ -130,7 +220,11 @@ prompt_choice() {
 
   printf '%s\n' "$header" >&2
   if [[ -n "$skip_reason" ]]; then
-    printf '  Note: %s\n' "$skip_reason" >&2
+    if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+      printf '  %s│ %s%s\n' "$_C_DIM" "$skip_reason" "$_C_RESET" >&2
+    else
+      printf '  Note: %s\n' "$skip_reason" >&2
+    fi
   fi
 
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -146,7 +240,11 @@ prompt_choice() {
   fi
 
   local choice=""
-  printf '%s: ' "$prompt_text" >&2
+  if [[ "$_USE_TTY_CHROME" -eq 1 ]]; then
+    printf '%s%s?%s %s: ' "$_C_BOLD" "$_C_CYAN" "$_C_RESET" "$prompt_text" >&2
+  else
+    printf '%s: ' "$prompt_text" >&2
+  fi
   if ! IFS= read -r choice; then
     printf '\n' >&2
     printf 'skip\n'
@@ -165,6 +263,7 @@ run_with_retry() {
   shift
 
   while true; do
+    _VPS_APPLY_HARD_ERR=0
     if "$@"; then
       return 0
     fi
@@ -378,14 +477,18 @@ resolve_existing_or_generate_secret() {
   local env_file=""
   for env_file in "$@"; do
     if [[ -z "$val" && -n "$env_file" && -f "$env_file" ]]; then
-      val="$(load_env_var "$var_name" "$env_file" 2>/dev/null || true)"
+      if [[ "$env_file" != "${ENV_FILE:-/srv/infra/.env}" ]] && declare -F load_compose_env_var >/dev/null 2>&1; then
+        val="$(load_compose_env_var "$var_name" "$env_file" 2>/dev/null || true)"
+      else
+        val="$(load_env_var "$var_name" "$env_file" 2>/dev/null || true)"
+      fi
     fi
   done
   if [[ -z "$val" ]]; then
     val="$(generate_secret_hex24)"
   fi
   printf -v "$var_name" '%s' "$val"
-  export "$var_name"
+  export "${var_name?}"
 }
 
 # generate_secret_hex24
@@ -476,24 +579,58 @@ ensure_env_file() {
     done < "$ENV_EXAMPLE_FILE"
     mv "$tmp_env" "$target" || { rm -f "$tmp_env"; return 1; }
   else
-    cat > "$target" <<'EOF'
+    local tmp_env=""
+    tmp_env="$(mktemp "${parent_dir}/.env.tmp.XXXXXX")" || return 1
+    chmod 600 "$tmp_env" || { rm -f "$tmp_env"; return 1; }
+    local pg_pw wm_pw app_pw redis_pw
+    pg_pw="$(generate_secret_hex24)"
+    wm_pw="$(generate_secret_hex24)"
+    app_pw="$(generate_secret_hex24)"
+    redis_pw="$(generate_secret_hex24)"
+    cat > "$tmp_env" <<EOF
 # Shared environment variables for Debian 13 VPS infrastructure.
 # Populate these values before starting services. Keep permissions at 600.
 
+INFRA_ENV_PATH=${target}
+VPS_TIMEZONE=America/Sao_Paulo
+BASE_DOMAIN=example.com
+
 # Traefik ACME / Let's Encrypt
-TRAEFIK_ACME_EMAIL=
-TRAEFIK_DOMAIN=
+TRAEFIK_ACME_EMAIL=admin@example.com
+TRAEFIK_DASHBOARD_DOMAIN=traefik.example.com
 
 # Optional Tailscale pre-auth key (leave empty for interactive login)
 TAILSCALE_AUTHKEY=
 
-# Core data & orchestration secrets (generate strong random values)
-POSTGRES_PASSWORD=
-WINDMILL_SECRET=
+# Core data & orchestration secrets
+POSTGRES_SUPERUSER=postgres
+POSTGRES_SUPERUSER_PASSWORD=${pg_pw}
+WINDMILL_DB_PASSWORD=${wm_pw}
+APP_DB_PASSWORD=${app_pw}
+REDIS_PASSWORD=${redis_pw}
 EOF
+    mv "$tmp_env" "$target" || { rm -f "$tmp_env"; return 1; }
   fi
   chmod 600 "$target"
   log_ok "Created env file at $target (chmod 600)."
+}
+
+# _format_env_value <raw_val>
+# Formats a .env value safely for storage, escaping backslashes and quotes when quoted.
+_format_env_value() {
+  local value="$1"
+  if [[ -z "$value" ]]; then
+    printf ''
+    return 0
+  fi
+  if [[ "$value" =~ [[:space:]#\"\'\\] ]]; then
+    local escaped="$value"
+    escaped="${escaped//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    printf '"%s"' "$escaped"
+    return 0
+  fi
+  printf '%s' "$value"
 }
 
 # _parse_env_value <raw_val>
@@ -509,7 +646,30 @@ _parse_env_value() {
   fi
 
   local first_char="${raw:0:1}"
-  if [[ "$first_char" == '"' || "$first_char" == "'" ]]; then
+  if [[ "$first_char" == '"' ]]; then
+    local rest="${raw:1}"
+    local val=""
+    local i=0
+    local len="${#rest}"
+    local ch="" next=""
+    while (( i < len )); do
+      ch="${rest:$i:1}"
+      if [[ "$ch" == '\' && $((i + 1)) -lt $len ]]; then
+        next="${rest:$((i + 1)):1}"
+        if [[ "$next" == '"' || "$next" == '\' ]]; then
+          val+="$next"
+          i=$((i + 2))
+          continue
+        fi
+      elif [[ "$ch" == '"' ]]; then
+        break
+      fi
+      val+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$val"
+    return 0
+  elif [[ "$first_char" == "'" ]]; then
     local rest="${raw:1}"
     local val=""
     local i=0
@@ -517,7 +677,7 @@ _parse_env_value() {
     local ch=""
     while (( i < len )); do
       ch="${rest:$i:1}"
-      if [[ "$ch" == "$first_char" ]]; then
+      if [[ "$ch" == "'" ]]; then
         break
       fi
       val+="$ch"
@@ -557,7 +717,7 @@ load_env_file() {
       val="$(_parse_env_value "$raw_val")"
       if [[ -z "${!key+x}" ]]; then
         printf -v "$key" '%s' "$val"
-        export "$key"
+        export "${key?}"
       fi
     fi
   done < "$file"
@@ -576,10 +736,8 @@ set_env_var() {
   parent_dir="$(dirname "$file")"
   mkdir -p "$parent_dir" || return 1
 
-  local formatted="$value"
-  if [[ "$value" =~ [[:space:]#] ]]; then
-    formatted="\"${value}\""
-  fi
+  local formatted=""
+  formatted="$(_format_env_value "$value")"
 
   local tmp_file=""
   tmp_file="$(mktemp "${parent_dir}/.env.set.XXXXXX")" || return 1
@@ -670,7 +828,7 @@ require_env_vars() {
       return 1
     fi
     printf -v "$key" '%s' "$val"
-    export "$key"
+    export "${key?}"
   done
   return 0
 }
@@ -942,14 +1100,20 @@ run_check_or_prompt_env() {
     log_run "Reconfiguring: $label"
     local prev_reconf="${VPS_RECONFIGURING:-0}"
     export VPS_RECONFIGURING=1
+    _VPS_APPLY_HARD_ERR=0
     if run_with_retry "$label" "$apply_fn"; then
       export VPS_RECONFIGURING="$prev_reconf"
       log_ok "$label — reconfigured."
       COUNT_RUN=$((COUNT_RUN + 1))
     else
       export VPS_RECONFIGURING="$prev_reconf"
-      log_warn "$label — reconfiguration failed (continuing)."
-      COUNT_WARN=$((COUNT_WARN + 1))
+      if [[ "${_VPS_APPLY_HARD_ERR:-0}" == "1" ]]; then
+        log_err "$label — reconfiguration aborted."
+        COUNT_ERR=$((COUNT_ERR + 1))
+      else
+        log_warn "$label — reconfiguration failed (continuing)."
+        COUNT_WARN=$((COUNT_WARN + 1))
+      fi
     fi
     return 0
   fi
@@ -965,12 +1129,18 @@ run_check_or_prompt_env() {
   fi
 
   log_run "$label"
+  _VPS_APPLY_HARD_ERR=0
   if run_with_retry "$label" "$apply_fn"; then
     log_ok "$label — applied."
     COUNT_RUN=$((COUNT_RUN + 1))
   else
-    log_warn "$label — failed (continuing)."
-    COUNT_WARN=$((COUNT_WARN + 1))
+    if [[ "${_VPS_APPLY_HARD_ERR:-0}" == "1" ]]; then
+      log_err "$label — failed."
+      COUNT_ERR=$((COUNT_ERR + 1))
+    else
+      log_warn "$label — failed (continuing)."
+      COUNT_WARN=$((COUNT_WARN + 1))
+    fi
   fi
   return 0
 }

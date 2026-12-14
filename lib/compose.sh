@@ -2,6 +2,93 @@
 # Shared Docker Compose rendering, validation, and lifecycle helpers.
 # Designed to be sourced after lib/common.sh under `set -uo pipefail`.
 
+# _format_compose_env_value <raw_val>
+# Formats a value for Docker Compose .env files without unwanted `$` interpolation.
+# Uses single quotes when no literal `'` is present (strictly literal in Compose v2),
+# otherwise double quotes with `\\`, `\"`, and `$$` escaping.
+_format_compose_env_value() {
+  local value="$1"
+  if [[ -z "$value" ]]; then
+    printf ''
+    return 0
+  fi
+  if [[ ! "$value" =~ [[:space:]#\"\'\\\$] ]]; then
+    printf '%s' "$value"
+    return 0
+  fi
+  if [[ "$value" != *"'"* ]]; then
+    printf "'%s'" "$value"
+    return 0
+  fi
+  local escaped="$value"
+  escaped="${escaped//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  escaped="${escaped//$/\$\$}"
+  printf '"%s"' "$escaped"
+}
+
+# load_compose_env_var <key> [path]
+# Reads a key from a Docker Compose .env file, unescaping Compose `$$` -> `$` when double-quoted.
+load_compose_env_var() {
+  local key="$1"
+  local file="${2:-$ENV_FILE}"
+  [[ -f "$file" ]] || return 1
+
+  local line=""
+  line="$(grep -E "^[[:space:]]*${key}=" "$file" | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 1
+
+  local raw_val="${line#*=}"
+  local trimmed="${raw_val#"${raw_val%%[![:space:]]*}"}"
+  local parsed=""
+  parsed="$(_parse_env_value "$raw_val")"
+  if [[ "${trimmed:0:1}" == '"' ]]; then
+    parsed="${parsed//\$\$/\$}"
+  fi
+  printf '%s' "$parsed"
+}
+
+# set_compose_env_var <key> <value> <path>
+# Atomically updates or appends KEY=VALUE in a Docker Compose .env file using Compose-safe quoting.
+set_compose_env_var() {
+  local key="$1"
+  local value="$2"
+  local file="$3"
+
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+  local parent_dir
+  parent_dir="$(dirname "$file")"
+  mkdir -p "$parent_dir" || return 1
+
+  local formatted=""
+  formatted="$(_format_compose_env_value "$value")"
+
+  local tmp_file=""
+  tmp_file="$(mktemp "${parent_dir}/.env.set.XXXXXX")" || return 1
+  chmod 600 "$tmp_file" || { rm -f "$tmp_file"; return 1; }
+
+  local replaced=0
+  if [[ -f "$file" ]]; then
+    local raw_line="" line=""
+    while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+      line="${raw_line%$'\r'}"
+      if [[ "$replaced" -eq 0 && "$line" =~ ^[[:space:]]*${key}= ]]; then
+        printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
+        replaced=1
+      else
+        printf '%s\n' "$line" >> "$tmp_file"
+      fi
+    done < "$file"
+  fi
+
+  if [[ "$replaced" -eq 0 ]]; then
+    printf '%s=%s\n' "$key" "$formatted" >> "$tmp_file"
+  fi
+
+  mv "$tmp_file" "$file" || { rm -f "$tmp_file"; return 1; }
+  chmod 600 "$file"
+}
+
 # render_env_file <target_env_path> <key1> [key2 ...]
 # Generates or updates a service-scoped .env file (chmod 600) from current shell variables
 # without overwriting existing keys that may have been manually customized.
@@ -20,10 +107,7 @@ render_env_file() {
     local k="" val="" formatted=""
     for k in "$@"; do
       val="${!k:-}"
-      formatted="$val"
-      if [[ "$val" =~ [[:space:]#] ]]; then
-        formatted="\"${val}\""
-      fi
+      formatted="$(_format_compose_env_value "$val")"
       printf '%s=%s\n' "$k" "$formatted" >> "$tmp_file"
     done
     mv "$tmp_file" "$target" || { rm -f "$tmp_file"; return 1; }
@@ -35,7 +119,7 @@ render_env_file() {
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
     local k=""
     for k in "$@"; do
-      set_env_var "$k" "${!k:-}" "$target" || return 1
+      set_compose_env_var "$k" "${!k:-}" "$target" || return 1
     done
     chmod 600 "$target" || true
     log_ok "Synchronized service env file $target (chmod 600)."
@@ -47,10 +131,7 @@ render_env_file() {
   for k in "$@"; do
     if ! grep -Eq "^[[:space:]]*${k}=" "$target"; then
       val="${!k:-}"
-      formatted="$val"
-      if [[ "$val" =~ [[:space:]#] ]]; then
-        formatted="\"${val}\""
-      fi
+      formatted="$(_format_compose_env_value "$val")"
       printf '%s=%s\n' "$k" "$formatted" >> "$target"
       appended=$((appended + 1))
     fi
@@ -103,7 +184,7 @@ compose_up_stack() {
   fi
 
   local up_args=(up -d)
-  if [[ "${VPS_RECONFIGURING:-0}" == "1" ]]; then
+  if [[ "${VPS_RECONFIGURING:-0}" == "1" || "${COMPOSE_REMOVE_ORPHANS:-0}" == "1" ]]; then
     up_args+=(--remove-orphans)
   fi
 
