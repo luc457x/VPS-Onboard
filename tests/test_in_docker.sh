@@ -71,7 +71,7 @@ chmod +x /work/vps/install.sh
 # ---------------------------------------------------------------------------
 echo ""
 echo "=== Suite 0: bash -n syntax checks ==="
-for f in /work/vps/install.sh /work/vps/lib/*.sh /work/vps/phases/*/*.sh; do
+for f in /work/vps/install.sh /work/vps/bootstrap.sh /work/vps/install-keys.sh /work/vps/lib/*.sh /work/vps/phases/*/*.sh; do
   assert_ok "bash -n $f" bash -n "$f"
 done
 
@@ -83,7 +83,7 @@ echo "=== Suite A: Clean non-interactive run ==="
 OUT_A="/tmp/out_a.log"
 /work/vps/install.sh --non-interactive >"$OUT_A" 2>&1
 RC_A=$?
-assert_ok "bootstrap.sh --non-interactive exits 0" test "$RC_A" -eq 0
+assert_ok "install.sh --non-interactive exits 0" test "$RC_A" -eq 0
 assert_grep "Suite A logs [SKIP] for unconfigured prompts" '\[SKIP\]' "$OUT_A"
 
 # ---------------------------------------------------------------------------
@@ -95,7 +95,7 @@ rm -rf /srv/infra /srv/data /srv/windmill /srv/openbot /etc/ssh/sshd_config.d/00
 OUT_B="/tmp/out_b.log"
 /work/vps/install.sh --dry-run >"$OUT_B" 2>&1
 RC_B=$?
-assert_ok "bootstrap.sh --dry-run exits 0" test "$RC_B" -eq 0
+assert_ok "install.sh --dry-run exits 0" test "$RC_B" -eq 0
 assert_ok "dry-run did not create /srv/infra" test ! -d /srv/infra
 assert_ok "dry-run did not create ssh hardening conf" test ! -f /etc/ssh/sshd_config.d/00-bootstrap-hardening.conf
 
@@ -1089,7 +1089,7 @@ OUT_D_NONINT="/tmp/out_d_nonint.log"
 /work/vps/install.sh --phase 2 --non-interactive >"$OUT_D_NONINT" 2>&1
 assert_ok "install.sh --phase 2 --non-interactive exits 0" test "$?" -eq 0
 
-assert_grep "install.sh --list shows phase1..phase5" 'phase5' "$OUT_D_LIST"
+assert_grep "install.sh --list shows phase1..phase6" 'phase6' "$OUT_D_LIST"
 OUT_D_P3="/tmp/out_d_p3.log"
 /work/vps/install.sh --phase 3 --dry-run >"$OUT_D_P3" 2>&1
 assert_ok "install.sh --phase 3 --dry-run exits 0" test "$?" -eq 0
@@ -1467,6 +1467,9 @@ EOF
 chmod 600 /tmp/test_srv/traefik/.env
 
 ENABLE_TRAEFIK_HARDENING=yes \
+SRV_ROOT=/tmp/test_srv \
+ENV_FILE=/tmp/test_srv/infra/.env \
+VPS_ARCHIVE_DIR=/tmp/test_srv/infra/.reconfig-archives \
 TRAEFIK_DIR=/tmp/test_srv/traefik \
 TRAEFIK_ENV_FILE=/tmp/test_srv/traefik/.env \
 TRAEFIK_ACME_MODE=dns01 \
@@ -1475,8 +1478,9 @@ CF_DNS_API_TOKEN=test_cf_token \
 assert_grep "middlewares.yml defines tailscale-only" 'tailscale-only:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_grep "middlewares.yml defines tailscale-only-tcp" 'tailscale-only-tcp:' /tmp/test_srv/traefik/dynamic/middlewares.yml
 assert_grep "middlewares.yml defines sec-headers" 'sec-headers:' /tmp/test_srv/traefik/dynamic/middlewares.yml
-assert_ok "dns01 creates traefik.yml.bak backup" test -f /tmp/test_srv/traefik/conf/traefik.yml.bak
-assert_ok "hardening migration creates docker-compose.yml.bak backup" test -f /tmp/test_srv/traefik/docker-compose.yml.bak
+assert_ok "dns01 archives traefik.yml under .reconfig-archives/traefik" bash -c 'ls /tmp/test_srv/infra/.reconfig-archives/traefik/traefik.yml.*.bak >/dev/null 2>&1'
+assert_ok "hardening migration archives docker-compose.yml under .reconfig-archives/traefik" bash -c 'ls /tmp/test_srv/infra/.reconfig-archives/traefik/docker-compose.yml.*.bak >/dev/null 2>&1'
+assert_ok "hardening migration leaves zero stray .bak files in /srv/traefik" bash -c 'test ! -f /tmp/test_srv/traefik/conf/traefik.yml.bak && test ! -f /tmp/test_srv/traefik/docker-compose.yml.bak'
 assert_grep "dns01 injects cloudflare provider" 'provider: cloudflare' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "traefik.yml enables addRoutersLabels metrics" 'addRoutersLabels: true' /tmp/test_srv/traefik/conf/traefik.yml
 assert_grep "traefik.yml defines postgres TCP entrypoint" '^[[:space:]]*postgres:' /tmp/test_srv/traefik/conf/traefik.yml
@@ -2090,6 +2094,7 @@ assert_ok "run-backup.sh daily executes encrypted snapshot cleanly" test "$RC_I_
 RESTIC_LIST="/tmp/restic_files.log"
 RESTIC_REPOSITORY=/tmp/test_r2_repo RESTIC_PASSWORD=test-restic-secret \
   restic ls latest >"$RESTIC_LIST"
+assert_grep "Snapshot includes /srv/infra/.env" '/tmp/test_srv/infra/\.env$' "$RESTIC_LIST"
 assert_grep "Snapshot includes pg_dumpall.sql" '/backup/\.staging/pg_dumpall\.sql$' "$RESTIC_LIST"
 assert_grep "Snapshot includes traefik middlewares.yml" '/tmp/test_srv/traefik/dynamic/middlewares\.yml$' "$RESTIC_LIST"
 assert_grep "Snapshot includes traefik docker-compose.yml" '/tmp/test_srv/traefik/docker-compose\.yml$' "$RESTIC_LIST"
@@ -2495,7 +2500,10 @@ for _i in 1 2 3 4; do
   VPS_RECONFIG_KEEP_ARCHIVES=2 \
     bash -c 'printf "y\n\n" | /work/vps/install.sh --phase 1 --only unattended-upgrades --force-interactive' >/dev/null 2>&1
 done
-assert_ok "K4: Archive pruning keeps at most 2 archives in VPS_ARCHIVE_DIR/apt" bash -c 'test "$(ls /tmp/test_k4_archives/apt/*.bak 2>/dev/null | wc -l)" -le 2'
+assert_ok "K4: Archive pruning keeps at most 2 archives per prefix in VPS_ARCHIVE_DIR/apt" bash -c '
+  c1="$(ls /tmp/test_k4_archives/apt/52vps-onboard-security.*.bak 2>/dev/null | wc -l)"
+  test "$c1" -ge 1 && test "$c1" -le 2
+'
 assert_ok "K4: Zero .bak files left inside apt.conf.d drop-in directory" bash -c 'test "$(ls /tmp/test_k4_apt/*.bak* 2>/dev/null | wc -l)" -eq 0'
 
 assert_ok "K4: safe_remove_file refuses protected paths" bash -c '
@@ -2953,6 +2961,522 @@ assert_grep "M5: client_secret was pre-saved BEFORE rclone config reconnect" '^c
 assert_grep "M5: Invoked rclone config reconnect gdrive:" 'config reconnect gdrive:' /tmp/test_gdrive_m5/rclone.log
 assert_not_grep "M5: Did NOT invoke raw rclone config menu" 'config$' /tmp/test_gdrive_m5/rclone.log
 assert_not_grep "M5: client_secret is NEVER leaked to stdout/stderr" 'm5-super-secret-xyz' "$OUT_M5"
+
+# ---------------------------------------------------------------------------
+# Suite N: Main-Server Polish, `config` CLI/TUI, R2 Cleanup & Hardening
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Suite N: Main-Server Polish, config CLI, R2 Cleanup & Hardening ==="
+
+# N1: 03_hostname.sh exact /etc/hosts token matching & non-interactive empty-hostname guard
+rm -rf /tmp/test_n1
+mkdir -p /tmp/test_n1
+cat > /tmp/test_n1/hosts <<'EOF'
+127.0.0.1 localhost
+127.0.1.1 vps-prod vpsXprodXlocal # vps
+EOF
+assert_ok "N1: _hosts_has_hostname rejects substring/hyphen and regex-dot collisions" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase1/03_hostname.sh
+  HOSTS_FILE=/tmp/test_n1/hosts
+  ! _hosts_has_hostname "vps" &&
+  ! _hosts_has_hostname "vps.prod.local" &&
+  _hosts_has_hostname "vps-prod"
+'
+OUT_N1_NI="/tmp/out_n1_ni.log"
+ENABLE_HOSTNAME=yes VPS_HOSTNAME="" HOSTNAME_FILE=/tmp/test_n1/hostname HOSTS_FILE=/tmp/test_n1/hosts ENV_FILE=/tmp/test_n1/.env \
+  /work/vps/install.sh --phase 1 --only hostname --non-interactive >"$OUT_N1_NI" 2>&1
+assert_grep "N1: empty VPS_HOSTNAME in --non-interactive hits non-interactive error guard" 'VPS_HOSTNAME is empty in non-interactive mode' "$OUT_N1_NI"
+
+# N2: .env quote-escaping round-trip & Docker Compose $ literal quoting
+rm -rf /tmp/test_n2
+mkdir -p /tmp/test_n2
+assert_ok "N2: set_env_var + load_env_var and run-backup.sh round-trip JSON token with spaces, quotes, and backslashes" bash -c '
+  source /work/vps/lib/common.sh
+  env_f=/tmp/test_n2/master.env
+  tok='\''{"access_token": "ya29.a \"b\" \\c", "token_type": "Bearer"}'\''
+  set_env_var "GDRIVE_RCLONE_TOKEN" "$tok" "$env_f"
+  got="$(load_env_var "GDRIVE_RCLONE_TOKEN" "$env_f")"
+  [[ "$got" == "$tok" ]] || exit 1
+  eval "$(sed -n "/^_parse_env_value()/,/^}/p" /work/vps/phases/phase5/01_restic_setup.sh)"
+  raw_line="$(grep -E "^GDRIVE_RCLONE_TOKEN=" "$env_f" | tail -n 1)"
+  got_bk="$(_parse_env_value "${raw_line#*=}")"
+  [[ "$got_bk" == "$tok" ]]
+'
+assert_ok "N2: render_env_file, set_compose_env_var, and load_compose_env_var preserve literal \$ passwords (create, append, reconfigure)" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/compose.sh
+  svc_env=/tmp/test_n2/svc.env
+  export PW_DOLLAR='\''p@$$w0rd$HOME#1'\''
+  export PW_BOTH="it'\''s\$100\\test"
+  render_env_file "$svc_env" PW_DOLLAR >/dev/null
+  grep -Fq "PW_DOLLAR='\''p@\$\$w0rd\$HOME#1'\''" "$svc_env" || exit 1
+  got_d="$(load_compose_env_var "PW_DOLLAR" "$svc_env")"
+  [[ "$got_d" == "$PW_DOLLAR" ]] || exit 1
+  render_env_file "$svc_env" PW_DOLLAR PW_BOTH >/dev/null
+  grep -Fq "PW_BOTH=\"it'\''s\$\$100\\\\test\"" "$svc_env" || exit 1
+  got_b="$(load_compose_env_var "PW_BOTH" "$svc_env")"
+  [[ "$got_b" == "$PW_BOTH" ]] || exit 1
+  PW_BOTH=""
+  resolve_existing_or_generate_secret "PW_BOTH" "$svc_env"
+  [[ "$PW_BOTH" == "it'\''s\$100\\test" ]] || exit 1
+  VPS_RECONFIGURING=1 PW_DOLLAR='\''new$PASS#2'\'' render_env_file "$svc_env" PW_DOLLAR >/dev/null
+  [[ "$(load_compose_env_var "PW_DOLLAR" "$svc_env")" == '\''new$PASS#2'\'' ]]
+'
+
+# N3: Atomic 0600 secret writes & install-keys.sh validation/hardening
+rm -rf /tmp/test_n3 /tmp/test_n3_bin
+mkdir -p /tmp/test_n3/home/.ssh /tmp/test_n3_bin
+cat > /tmp/test_n3_bin/curl <<'EOF'
+#!/usr/bin/env bash
+url="${*: -1}"
+case "$url" in
+  */octocat.keys)
+    printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl octo@test\n'
+    ;;
+  */evilhtml.keys)
+    printf '<html><body>Not a key</body></html>\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod +x /tmp/test_n3_bin/curl
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExistingKey123456789012345678901234567890 old@host\n' > /tmp/test_n3/home/.ssh/authorized_keys
+chmod 600 /tmp/test_n3/home/.ssh/authorized_keys
+
+assert_ok "N3: install-keys.sh rejects invalid GitHub username" bash -c '
+  out="$(PATH="/tmp/test_n3_bin:${PATH}" HOME=/tmp/test_n3/home bash /work/vps/install-keys.sh <<< $'\''bad/user\n'\'' 2>&1)"
+  rc=$?
+  test "$rc" -ne 0 && printf "%s" "$out" | grep -Fq "Invalid GitHub username"
+'
+assert_ok "N3: install-keys.sh rejects non-SSH key payload without altering authorized_keys" bash -c '
+  out="$(PATH="/tmp/test_n3_bin:${PATH}" HOME=/tmp/test_n3/home bash /work/vps/install-keys.sh <<< $'\''evilhtml\n1\n'\'' 2>&1)"
+  rc=$?
+  test "$rc" -ne 0 &&
+  printf "%s" "$out" | grep -Fq "Refusing unexpected non-SSH key entry" &&
+  grep -Fq "old@host" /tmp/test_n3/home/.ssh/authorized_keys
+'
+assert_ok "N3: install-keys.sh merge (no duplicates) + replace work atomically and keep mode 600 backups" bash -c '
+  PATH="/tmp/test_n3_bin:${PATH}" HOME=/tmp/test_n3/home bash /work/vps/install-keys.sh <<< $'\''octocat\n2\n'\'' >/dev/null 2>&1 &&
+  grep -Fq "old@host" /tmp/test_n3/home/.ssh/authorized_keys &&
+  grep -Fq "octo@test" /tmp/test_n3/home/.ssh/authorized_keys &&
+  dup_out="$(PATH="/tmp/test_n3_bin:${PATH}" HOME=/tmp/test_n3/home bash /work/vps/install-keys.sh <<< $'\''octocat\n2\n'\'' 2>&1)" &&
+  printf "%s" "$dup_out" | grep -Fq "0 new key(s) added" &&
+  test "$(wc -l < /tmp/test_n3/home/.ssh/authorized_keys)" -eq 2 &&
+  PATH="/tmp/test_n3_bin:${PATH}" HOME=/tmp/test_n3/home bash /work/vps/install-keys.sh <<< $'\''octocat\n1\n'\'' >/dev/null 2>&1 &&
+  ! grep -Fq "old@host" /tmp/test_n3/home/.ssh/authorized_keys &&
+  grep -Fq "octo@test" /tmp/test_n3/home/.ssh/authorized_keys &&
+  bak_mode="$(stat -c "%a" /tmp/test_n3/home/.ssh/authorized_keys.bak.* | head -n 1)" &&
+  test "$bak_mode" = "600" &&
+  test "$(stat -c "%a" /tmp/test_n3/home/.ssh/authorized_keys)" = "600"
+'
+assert_ok "N3: ensure_traefik_env_file writes chmod 600" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/compose.sh
+  source /work/vps/phases/phase2/02_traefik.sh
+  TRAEFIK_DIR=/tmp/test_n3/traefik
+  TRAEFIK_ENV_FILE=/tmp/test_n3/traefik/.env
+  ensure_traefik_env_file "$TRAEFIK_ENV_FILE" >/dev/null &&
+  test "$(stat -c "%a" "$TRAEFIK_ENV_FILE")" = "600"
+'
+
+# N4: Traefik IPv6 Tailscale CIDR allowlists
+assert_grep "N4: middlewares.yml includes Tailscale IPv6 ULA fd7a:115c:a1e0::/48" 'fd7a:115c:a1e0::/48' /tmp/test_srv/traefik/dynamic/middlewares.yml
+assert_grep "N4: middlewares.yml includes IPv6 loopback ::1/128" '::1/128' /tmp/test_srv/traefik/dynamic/middlewares.yml
+assert_grep "N4: apex-redirect.yml apex-vpn rule includes fd7a:115c:a1e0::/48 and ::1/128" 'fd7a:115c:a1e0::/48.*::1/128' /tmp/test_apex_srv/traefik/dynamic/apex-redirect.yml
+assert_ok "N4: traefik_hardening_check detects missing IPv6 CIDR in middlewares.yml" bash -c '
+  cp -a /tmp/test_srv/traefik/dynamic/middlewares.yml /tmp/test_n3/mw.bak
+  sed -i "/fd7a:115c:a1e0::\/48/d" /tmp/test_srv/traefik/dynamic/middlewares.yml
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase2/02_traefik.sh
+  source /work/vps/phases/phase2/03_traefik_hardening.sh
+  TRAEFIK_DIR=/tmp/test_srv/traefik
+  TRAEFIK_ENV_FILE=/tmp/test_srv/traefik/.env
+  ! traefik_hardening_check
+  mv /tmp/test_n3/mw.bak /tmp/test_srv/traefik/dynamic/middlewares.yml
+'
+
+# N5: Check, counter, and backup hygiene
+rm -rf /tmp/test_n5
+mkdir -p /tmp/test_n5/pg/conf /tmp/test_n5/pg/initdb /tmp/test_n5/archives/postgres
+: > /tmp/test_n5/pg/docker-compose.yml
+: > /tmp/test_n5/pg/conf/postgresql.conf
+printf 'windmill_admin\n' > /tmp/test_n5/pg/initdb/01-init-databases.sh
+: > /tmp/test_n5/pg/.env
+touch /tmp/test_n5/pg/.env.tmp.stale
+for i in 1 2 3 4 5; do touch "/tmp/test_n5/archives/postgres/docker-compose.yml.2026010100000${i}-001.bak"; done
+assert_ok "N5: postgres_check performs zero archive/temp mutations during dry-run/reconfigure" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase3/01_postgres_pgvector.sh
+  SRV_ROOT=/tmp/test_n5
+  postgres_dir() { printf "/tmp/test_n5/pg\n"; }
+  VPS_ARCHIVE_DIR=/tmp/test_n5/archives
+  VPS_RECONFIGURING=1
+  DRY_RUN=1
+  postgres_check &&
+  test -f /tmp/test_n5/pg/.env.tmp.stale &&
+  test "$(ls /tmp/test_n5/archives/postgres/*.bak | wc -l)" -eq 5
+'
+assert_ok "N5: pihole_apply and prometheus_apply do not increment COUNT_ERR directly on failure or successful retry" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/lib/compose.sh
+  source /work/vps/phases/phase3/03_pihole.sh
+  source /work/vps/phases/phase3/04_prometheus_observability.sh
+  resolve_tailscale_ip() { return 1; }
+  COUNT_ERR=0
+  ! pihole_apply 2>/dev/null && test "$COUNT_ERR" -eq 0 &&
+  PROMETHEUS_BIND_TAILSCALE_PORT=true
+  ! prometheus_apply 2>/dev/null && test "$COUNT_ERR" -eq 0 &&
+  _attempt=0
+  _retry_check() { return 1; }
+  _retry_status() { return 0; }
+  _retry_apply() {
+    _attempt=$((_attempt + 1))
+    if [[ "$_attempt" -eq 1 ]]; then
+      mark_apply_hard_error
+      return 1
+    fi
+    return 0
+  }
+  ENABLE_TEST_RETRY=yes
+  FORCE_INTERACTIVE=1
+  run_check_or_prompt_env "ENABLE_TEST_RETRY" "Test Retry" _retry_check _retry_status "Run?" "Skip" _retry_apply <<< $'\''y\n'\'' >/dev/null 2>&1 &&
+  test "$COUNT_ERR" -eq 0 && test "$COUNT_RUN" -eq 1
+'
+assert_ok "N5: fail2ban_apply archives to .reconfig-archives/fail2ban without leaving inline backups in jail.d" bash -c '
+  rm -rf /tmp/test_n5/f2b /tmp/test_n5/f2b_arch
+  mkdir -p /tmp/test_n5/f2b /tmp/test_n5/f2b_bin
+  printf "[sshd]\nenabled = true\n" > /tmp/test_n5/f2b/sshd.local
+  cat > /tmp/test_n5/f2b_bin/apt-get <<'\''EOF'\''
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > /tmp/test_n5/f2b_bin/fail2ban-client <<'\''EOF'\''
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x /tmp/test_n5/f2b_bin/apt-get /tmp/test_n5/f2b_bin/fail2ban-client
+  PATH="/tmp/test_n5/f2b_bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase1/09_fail2ban.sh
+  FAIL2BAN_JAIL_FILE=/tmp/test_n5/f2b/sshd.local
+  VPS_ARCHIVE_DIR=/tmp/test_n5/f2b_arch
+  has_systemd() { return 1; }
+  fail2ban_apply >/dev/null 2>&1 &&
+  ls /tmp/test_n5/f2b_arch/fail2ban/sshd.local.*.bak >/dev/null 2>&1 &&
+  ! ls /tmp/test_n5/f2b/sshd.local.bak.* >/dev/null 2>&1
+'
+
+# N6: Phase 5 R2 existing-backup cleanup menu (against REAL restic binary)
+rm -rf /tmp/test_n6 /tmp/test_n6_retry_bin
+mkdir -p /tmp/test_n6/infra /tmp/test_n6/data /tmp/test_n6_retry_bin
+cp /work/vps/.env.example /tmp/test_n6/infra/.env
+chmod 600 /tmp/test_n6/infra/.env
+printf 'payload-1\n' > /tmp/test_n6/data/file.txt
+RESTIC_REPOSITORY=/tmp/test_n6/repo RESTIC_PASSWORD=n6_pw restic init >/dev/null 2>&1
+RESTIC_REPOSITORY=/tmp/test_n6/repo RESTIC_PASSWORD=n6_pw restic backup --host host-a /tmp/test_n6/data >/dev/null 2>&1
+printf 'payload-2\n' >> /tmp/test_n6/data/file.txt
+RESTIC_REPOSITORY=/tmp/test_n6/repo RESTIC_PASSWORD=n6_pw restic backup --host host-a /tmp/test_n6/data >/dev/null 2>&1
+printf 'payload-3\n' >> /tmp/test_n6/data/file.txt
+RESTIC_REPOSITORY=/tmp/test_n6/repo RESTIC_PASSWORD=n6_pw restic backup --host host-b /tmp/test_n6/data >/dev/null 2>&1
+
+n6_snap_count() {
+  RESTIC_REPOSITORY=/tmp/test_n6/repo RESTIC_PASSWORD=n6_pw restic snapshots --json \
+    | python3 -c 'import json,sys; print(len(json.load(sys.stdin) or []))'
+}
+
+run_n6_case() {
+  local inputs="$1"
+  local extra_flag="${2:-"--force-interactive"}"
+  rm -rf /tmp/test_n6/infra/backup
+  SRV_ROOT=/tmp/test_n6 \
+  ENV_FILE=/tmp/test_n6/infra/.env \
+  BACKUP_DIR=/tmp/test_n6/infra/backup \
+  BACKUP_LOG_FILE=/tmp/test_n6/backup.log \
+  RESTIC_REPOSITORY=/tmp/test_n6/repo \
+  ENABLE_R2_BACKUP=yes \
+  R2_ACCOUNT_ID=n6_acc R2_BUCKET=n6_bkt R2_ACCESS_KEY_ID=n6_key R2_SECRET_ACCESS_KEY=n6_sec RESTIC_PASSWORD=n6_pw \
+    bash -c "printf '%b' \"${inputs}\" | /work/vps/install.sh --phase 5 --only restic ${extra_flag}"
+}
+
+OUT_N6_KEEP="$(run_n6_case '1\n' 2>&1)"
+assert_ok "N6a: real restic option 1 keeps all 3 snapshots" test "$(n6_snap_count)" -eq 3
+assert_ok "N6a: reports 3 existing snapshots" bash -c 'printf "%s" "$1" | grep -Fq "Found 3 existing backup snapshot(s)"' _ "$OUT_N6_KEEP"
+
+run_n6_case '2\nyes\n' >/dev/null 2>&1
+assert_ok "N6b: real restic option 2 aborts safely when confirmation != DELETE" test "$(n6_snap_count)" -eq 3
+
+run_n6_case '' '--non-interactive' >/dev/null 2>&1
+assert_ok "N6e: real restic --non-interactive never deletes existing backups" test "$(n6_snap_count)" -eq 3
+
+run_n6_case '3\ny\n' >/dev/null 2>&1
+assert_ok "N6d: real restic option 3 with --group-by '' reduces 3 multi-host snapshots to 1" test "$(n6_snap_count)" -eq 1
+
+run_n6_case '2\nDELETE\n' >/dev/null 2>&1
+assert_ok "N6c: real restic option 2 with DELETE wipes remaining snapshot to 0" test "$(n6_snap_count)" -eq 0
+
+# N6f: Stale RESTIC_REPOSITORY recomputes when R2_ACCOUNT_ID / R2_BUCKET change on retry
+cat > /tmp/test_n6_retry_bin/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $* REPO=${RESTIC_REPOSITORY:-}" >> /tmp/test_n6/retry.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  exit 1
+elif [[ "${1:-}" == "init" && "${RESTIC_REPOSITORY:-}" == *"/bad_bkt" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x /tmp/test_n6_retry_bin/restic
+rm -rf /tmp/test_n6/infra/backup
+cp /work/vps/.env.example /tmp/test_n6/infra/.env
+sed -i 's|^R2_BUCKET=.*|R2_BUCKET=|' /tmp/test_n6/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=n6_pw|' /tmp/test_n6/infra/.env
+chmod 600 /tmp/test_n6/infra/.env
+PATH="/tmp/test_n6_retry_bin:${PATH}" \
+SRV_ROOT=/tmp/test_n6 \
+ENV_FILE=/tmp/test_n6/infra/.env \
+BACKUP_DIR=/tmp/test_n6/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_n6/backup.log \
+ENABLE_R2_BACKUP=yes \
+  bash -c 'printf "y\nacc1\nbad_bkt\nk1\ns1\ny\nacc2\ngood_bkt\nk1\ns1\n\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >/dev/null 2>&1
+assert_grep "N6f: retry recomputes RESTIC_REPOSITORY with updated account/bucket" 'restic init REPO=s3:https://acc2\.r2\.cloudflarestorage\.com/good_bkt' /tmp/test_n6/retry.log
+
+# N7: Persistent `config` CLI self-install, update, bootstrap.sh & stale template sync
+rm -rf /tmp/test_n7_lib /tmp/test_n7_bin /tmp/test_n7_src /tmp/test_n7_srv
+mkdir -p /tmp/test_n7_bin /tmp/test_n7_src /tmp/test_n7_srv
+
+# Unrelated `config` binary guard
+printf '#!/bin/sh\necho custom\n' > /tmp/test_n7_bin/config
+chmod +x /tmp/test_n7_bin/config
+assert_ok "N7a: self_install_cli refuses overwriting unrelated config binary" bash -c '
+  ! VPS_ONBOARD_INSTALL_DIR=/tmp/test_n7_lib VPS_ONBOARD_BIN_DIR=/tmp/test_n7_bin \
+    /work/vps/install.sh --install-cli >/dev/null 2>&1 &&
+  grep -Fq "echo custom" /tmp/test_n7_bin/config
+'
+rm -f /tmp/test_n7_bin/config
+
+VPS_ONBOARD_INSTALL_DIR=/tmp/test_n7_lib VPS_ONBOARD_BIN_DIR=/tmp/test_n7_bin \
+  /work/vps/install.sh --install-cli >/tmp/out_n7_inst.log 2>&1
+assert_ok "N7b: --install-cli exits 0" test "$?" -eq 0
+assert_ok "N7b: runtime excludes tests/ and .git/ and includes VERSION" bash -c '
+  test -x /tmp/test_n7_lib/install.sh &&
+  test -f /tmp/test_n7_lib/VERSION &&
+  test ! -d /tmp/test_n7_lib/tests &&
+  test ! -d /tmp/test_n7_lib/.git &&
+  test -x /tmp/test_n7_bin/config &&
+  test -L /tmp/test_n7_bin/vps-onboard
+'
+assert_grep "N7b: config --list reports Windmill 2 workers, optional LSP" '2 workers, optional LSP' "$(/tmp/test_n7_bin/config --list > /tmp/out_n7_list.log && echo /tmp/out_n7_list.log)"
+assert_ok "N7b: config --dry-run executes cleanly" bash -c '
+  ENV_FILE=/tmp/test_n7_srv/nonexistent.env /tmp/test_n7_bin/config --dry-run >/dev/null 2>&1
+'
+
+# Offline tarball test for --update and bootstrap.sh
+cp -a /work/vps /tmp/test_n7_src/VPS-Onboard-master
+printf 'updated-test-v2\n' > /tmp/test_n7_src/VPS-Onboard-master/VERSION
+tar -czf /tmp/test_n7_src/release.tar.gz -C /tmp/test_n7_src VPS-Onboard-master
+VPS_ONBOARD_TARBALL_URL="file:///tmp/test_n7_src/release.tar.gz" \
+VPS_ONBOARD_INSTALL_DIR=/tmp/test_n7_lib \
+VPS_ONBOARD_BIN_DIR=/tmp/test_n7_bin \
+  /tmp/test_n7_bin/config --update >/tmp/out_n7_upd.log 2>&1
+assert_ok "N7c: config --update from tarball exits 0 and updates VERSION" bash -c '
+  grep -qx "updated-test-v2" /tmp/test_n7_lib/VERSION
+'
+
+rm -rf /tmp/test_n7_boot_lib /tmp/test_n7_boot_bin
+mkdir -p /tmp/test_n7_boot_bin
+VPS_ONBOARD_TARBALL_URL="file:///tmp/test_n7_src/release.tar.gz" \
+VPS_ONBOARD_INSTALL_DIR=/tmp/test_n7_boot_lib \
+VPS_ONBOARD_BIN_DIR=/tmp/test_n7_boot_bin \
+VPS_BOOTSTRAP_NO_LAUNCH=1 \
+  bash /work/vps/bootstrap.sh >/tmp/out_n7_boot.log 2>&1
+assert_ok "N7d: bootstrap.sh installs config CLI cleanly with zero /tmp/vps-onboard residue" bash -c '
+  test -x /tmp/test_n7_boot_bin/config &&
+  grep -qx "updated-test-v2" /tmp/test_n7_boot_lib/VERSION &&
+  test ! -d /tmp/vps-onboard
+'
+
+# Fallback ensure_env_file template uses canonical keys and chmod 600
+assert_ok "N7e: ensure_env_file fallback template uses canonical keys and chmod 600" bash -c '
+  source /work/vps/lib/common.sh
+  ENV_EXAMPLE_FILE=/tmp/test_n7_srv/no-example
+  fb_env=/tmp/test_n7_srv/fallback.env
+  ensure_env_file "$fb_env" >/dev/null &&
+  test "$(stat -c "%a" "$fb_env")" = "600" &&
+  grep -Eq "^POSTGRES_SUPERUSER_PASSWORD=" "$fb_env" &&
+  grep -Eq "^BASE_DOMAIN=" "$fb_env" &&
+  ! grep -Eq "^(TRAEFIK_DOMAIN|WINDMILL_SECRET)=" "$fb_env"
+'
+
+# N8: Audit Clean-Sweep Regression Suite
+rm -rf /tmp/test_n8
+mkdir -p /tmp/test_n8/arch/traefik /tmp/test_n8/src /tmp/test_n8/bin
+
+# N8a: prune_old_archives prunes .env dotfiles and preserves per-prefix archives
+touch /tmp/test_n8/arch/traefik/.env.20260101000001-001.bak \
+      /tmp/test_n8/arch/traefik/.env.20260101000002-001.bak \
+      /tmp/test_n8/arch/traefik/.env.20260101000003-001.bak \
+      /tmp/test_n8/arch/traefik/traefik.yml.20260101000001-001.bak \
+      /tmp/test_n8/arch/traefik/traefik.yml.20260101000002-001.bak \
+      /tmp/test_n8/arch/traefik/traefik.yml.20260101000003-001.bak \
+      /tmp/test_n8/arch/traefik/docker-compose.yml.20260101000001-001.bak \
+      /tmp/test_n8/arch/traefik/docker-compose.yml.20260101000002-001.bak \
+      /tmp/test_n8/arch/traefik/docker-compose.yml.20260101000003-001.bak
+assert_ok "N8a: prune_old_archives prunes .env dotfiles and keeps 2 newest per prefix" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  VPS_ARCHIVE_DIR=/tmp/test_n8/arch
+  VPS_RECONFIG_KEEP_ARCHIVES=2
+  prune_old_archives "traefik" >/dev/null
+  test ! -f /tmp/test_n8/arch/traefik/.env.20260101000001-001.bak &&
+  test -f /tmp/test_n8/arch/traefik/.env.20260101000003-001.bak &&
+  test ! -f /tmp/test_n8/arch/traefik/traefik.yml.20260101000001-001.bak &&
+  test -f /tmp/test_n8/arch/traefik/traefik.yml.20260101000003-001.bak &&
+  test ! -f /tmp/test_n8/arch/traefik/docker-compose.yml.20260101000001-001.bak &&
+  test -f /tmp/test_n8/arch/traefik/docker-compose.yml.20260101000003-001.bak
+'
+
+# N8b: self_install_cli enforces 0:0 ownership, rejects unrelated symlink, and --dry-run makes zero mutations
+cp -a /work/vps /tmp/test_n8/src/vps
+chown -R 1000:1000 /tmp/test_n8/src/vps
+printf '#!/bin/sh\necho external\n' > /tmp/test_n8/ext_cfg
+chmod +x /tmp/test_n8/ext_cfg
+ln -s /tmp/test_n8/ext_cfg /tmp/test_n8/bin/config
+assert_ok "N8b: self_install_cli refuses overwriting unrelated symlink at config" bash -c '
+  ! VPS_ONBOARD_INSTALL_DIR=/tmp/test_n8/lib VPS_ONBOARD_BIN_DIR=/tmp/test_n8/bin \
+    /tmp/test_n8/src/vps/install.sh --install-cli >/dev/null 2>&1 &&
+  test -L /tmp/test_n8/bin/config
+'
+rm -f /tmp/test_n8/bin/config
+assert_ok "N8b: --dry-run --install-cli and --dry-run --update make zero mutations" bash -c '
+  VPS_ONBOARD_INSTALL_DIR=/tmp/test_n8/dry_lib VPS_ONBOARD_BIN_DIR=/tmp/test_n8/bin \
+    /tmp/test_n8/src/vps/install.sh --dry-run --install-cli >/dev/null 2>&1 &&
+  VPS_ONBOARD_INSTALL_DIR=/tmp/test_n8/dry_lib VPS_ONBOARD_BIN_DIR=/tmp/test_n8/bin \
+    /tmp/test_n8/src/vps/install.sh --dry-run --update >/dev/null 2>&1 &&
+  test ! -d /tmp/test_n8/dry_lib && test ! -e /tmp/test_n8/bin/config
+'
+assert_ok "N8b: self_install_cli sets 0:0 root ownership on runtime files" bash -c '
+  VPS_ONBOARD_INSTALL_DIR=/tmp/test_n8/lib VPS_ONBOARD_BIN_DIR=/tmp/test_n8/bin \
+    /tmp/test_n8/src/vps/install.sh --install-cli >/dev/null 2>&1 &&
+  test "$(stat -c "%u:%g" /tmp/test_n8/lib/install.sh)" = "0:0" &&
+  test "$(stat -c "%u:%g" /tmp/test_n8/lib/lib/common.sh)" = "0:0"
+'
+
+# N8c: tui_select_menu plain-TTY fallback re-prompts on invalid input instead of picking default 0
+assert_ok "N8c: tui_select_menu plain-TTY fallback re-prompts on invalid input" bash -c '
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/tui.sh
+  NO_COLOR=1
+  tui_select_menu "Test" "Pick" 0 "One|first" "Two|second" <<< $'\''abc\n2\n'\'' >/dev/null 2>&1 &&
+  test "$_TUI_SELECTED_INDEX" -eq 1
+'
+
+# N8d: daemon_json_apply calls systemctl restart docker (not reload)
+assert_ok "N8d: daemon_json_apply restarts docker via systemctl restart" bash -c '
+  rm -rf /tmp/test_n8/dk_bin /tmp/test_n8/dk_sys.log
+  mkdir -p /tmp/test_n8/dk_bin
+  cat > /tmp/test_n8/dk_bin/systemctl <<'\''EOF'\''
+#!/usr/bin/env bash
+echo "systemctl $*" >> /tmp/test_n8/dk_sys.log
+exit 0
+EOF
+  cat > /tmp/test_n8/dk_bin/docker <<'\''EOF'\''
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x /tmp/test_n8/dk_bin/systemctl /tmp/test_n8/dk_bin/docker
+  PATH="/tmp/test_n8/dk_bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase2/01_docker.sh
+  DOCKER_DAEMON_JSON=/tmp/test_n8/daemon.json
+  has_systemd() { return 0; }
+  FORCE_INTERACTIVE=1
+  daemon_json_apply <<< $'\''y\n'\'' >/dev/null 2>&1 &&
+  grep -qx "systemctl restart docker" /tmp/test_n8/dk_sys.log &&
+  ! grep -qx "systemctl reload docker" /tmp/test_n8/dk_sys.log
+'
+
+# N8e: 06_disk_layout REBUILD restarts stopped openbot containers
+assert_ok "N8e: Disk REBUILD restarts stopped openbot and openbot-dind after remount" python3 -c '
+with open("/tmp/rsz_calls.log", "r", encoding="utf-8") as f:
+    lines = [l.strip() for l in f if l.strip()]
+umount_idx = lines.index("umount /tmp/srv_rsz/openbot/workspace")
+assert lines.index("docker stop openbot") < umount_idx
+assert lines.index("docker stop openbot-dind") < umount_idx
+assert "docker start openbot-dind" in lines[umount_idx:]
+assert "docker start openbot" in lines[umount_idx:]
+'
+
+# N8f: Codex npm install does not write root-owned ~/.npm inside ADMIN_USER home
+assert_ok "N8f: Codex npm scope does not override HOME to ADMIN_USER home" bash -c '
+  rm -rf /tmp/test_n8/deploy_home/.npm
+  mkdir -p /tmp/test_n8/deploy_home
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase6/01_agents_cli.sh
+  _agents_cli_exec_cmd "printf \"%s\" \"\$HOME\" > /tmp/test_n8/codex_home.txt" "npm" "deploy" "/tmp/test_n8/deploy_home"
+  test "$(cat /tmp/test_n8/codex_home.txt)" != "/tmp/test_n8/deploy_home"
+'
+
+# N8g: 02_gdrive_mount _GDRIVE_AUTH_RETRY re-prompts on retry after remote folder check fails
+assert_ok "N8g: _GDRIVE_AUTH_RETRY re-prompts for token on interactive retry" bash -c '
+  rm -rf /tmp/test_n8/gd
+  mkdir -p /tmp/test_n8/gd/bin
+  cat > /tmp/test_n8/gd/bin/rclone <<'\''EOF'\''
+#!/usr/bin/env bash
+if [[ "$*" == *" lsf "* ]]; then
+  if grep -Fq "goodtok" /tmp/test_n8/gd/rclone.conf 2>/dev/null; then
+    printf ".agents/\n"
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "$*" == *" mkdir "* ]]; then
+  grep -Fq "goodtok" /tmp/test_n8/gd/rclone.conf 2>/dev/null && exit 0
+  exit 1
+fi
+exit 0
+EOF
+  chmod +x /tmp/test_n8/gd/bin/rclone
+  PATH="/tmp/test_n8/gd/bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase6/02_gdrive_mount.sh
+  RCLONE_CONFIG_FILE=/tmp/test_n8/gd/rclone.conf
+  FORCE_INTERACTIVE=1 DRY_RUN=0
+  GDRIVE_CLIENT_ID="" GDRIVE_CLIENT_SECRET=""
+  GDRIVE_RCLONE_TOKEN='\''{"access_token":"badtok"}'\''
+  ! _gdrive_prompt_oauth_and_configure "gdrive" >/dev/null 2>&1 || true
+  ! _gdrive_ensure_remote_folder "gdrive" ".agents" >/dev/null 2>&1 &&
+  _GDRIVE_AUTH_RETRY=1
+  _gdrive_prompt_oauth_and_configure "gdrive" <<< $'\''n\n1\n{"access_token":"goodtok"}\n'\'' >/dev/null 2>&1 &&
+  grep -Fq "goodtok" /tmp/test_n8/gd/rclone.conf &&
+  _gdrive_ensure_remote_folder "gdrive" ".agents" >/dev/null 2>&1
+'
+
+# N8h: 02_openbot openbot_check detects OPENBOT_EXPOSE_TRAEFIK drift & ignores bare ENABLE_GDRIVE_MOUNT=yes
+assert_ok "N8h: openbot_check detects OPENBOT_EXPOSE_TRAEFIK drift and avoids premature gdrive bind" bash -c '
+  rm -rf /tmp/test_n8/ob
+  mkdir -p /tmp/test_n8/ob/openbot
+  : > /tmp/test_n8/ob/openbot/.env
+  : > /tmp/test_n8/ob/openbot/seccomp.json
+  printf "services:\n  openbot:\n    image: x\n" > /tmp/test_n8/ob/openbot/docker-compose.yml
+  source /work/vps/lib/common.sh
+  source /work/vps/phases/phase4/02_openbot.sh
+  SRV_ROOT=/tmp/test_n8/ob
+  SYSTEMD_UNIT_DIR=/tmp/test_n8/ob/systemd
+  GDRIVE_MOUNT_PATH=/tmp/test_n8/ob/gdrive
+  ENABLE_GDRIVE_MOUNT=yes
+  ! _openbot_gdrive_bind_enabled &&
+  OPENBOT_EXPOSE_TRAEFIK=true
+  ! openbot_check
+'
 
 # ---------------------------------------------------------------------------
 # Final Summary

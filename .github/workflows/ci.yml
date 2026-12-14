@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run ShellCheck (-S warning)
+        run: shellcheck -S warning install.sh bootstrap.sh install-keys.sh lib/*.sh phases/*/*.sh
+
+  docker-tests:
+    name: Debian 13 Docker Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run ./tests/test_in_docker.sh
+        run: ./tests/test_in_docker.sh
