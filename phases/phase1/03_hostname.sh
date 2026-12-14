@@ -30,7 +30,17 @@ _get_current_hostname() {
 _hosts_has_hostname() {
   local target="$1"
   [[ -f "$HOSTS_FILE" ]] || return 1
-  grep -Eq "^[[:space:]]*127\.0\.1\.1[[:space:]]+.*\b${target}\b" "$HOSTS_FILE"
+  awk -v tgt="$target" '
+    {
+      sub(/#.*/, "")
+      if ($1 == "127.0.1.1") {
+        for (i = 2; i <= NF; i++) {
+          if ($i == tgt) { found = 1; exit 0 }
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$HOSTS_FILE"
 }
 
 _sync_hosts_entry() {
@@ -93,7 +103,7 @@ hostname_apply() {
   local target="${VPS_HOSTNAME:-}"
   local current=""
   current="$(_get_current_hostname)"
-  if [[ -z "$target" ]] || [[ "${VPS_RECONFIGURING:-0}" == "1" && "$DRY_RUN" != "1" ]] && is_interactive; then
+  if [[ -z "$target" ]] || { [[ "${VPS_RECONFIGURING:-0}" == "1" && "$DRY_RUN" != "1" ]] && is_interactive; }; then
     if ! is_interactive; then
       log_err "VPS_HOSTNAME is empty in non-interactive mode."
       return 1

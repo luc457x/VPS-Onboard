@@ -40,7 +40,7 @@ fail2ban_apply() {
 
   local backup_file=""
   if [[ -f "$FAIL2BAN_JAIL_FILE" ]]; then
-    archive_config_file "$FAIL2BAN_JAIL_FILE" "fail2ban" inline || return 1
+    archive_config_file "$FAIL2BAN_JAIL_FILE" "fail2ban" || return 1
     backup_file="$_LAST_ARCHIVE_PATH"
   fi
 
@@ -87,7 +87,7 @@ EOF
   if ! fail2ban-client -t >/dev/null 2>&1; then
     log_err "fail2ban-client -t failed! Reverting ${FAIL2BAN_JAIL_FILE}."
     if [[ -n "$backup_file" && -f "$backup_file" ]]; then
-      mv "$backup_file" "$FAIL2BAN_JAIL_FILE"
+      cp -a "$backup_file" "$FAIL2BAN_JAIL_FILE"
     else
       rm -f "$FAIL2BAN_JAIL_FILE"
     fi
@@ -98,7 +98,8 @@ EOF
     systemctl enable fail2ban >/dev/null 2>&1 || true
     service_reload_or_restart fail2ban || log_warn "Could not reload/restart fail2ban service."
   fi
-  prune_inline_backups "$FAIL2BAN_JAIL_FILE" || true
+  prune_old_archives "fail2ban" "$(basename "$FAIL2BAN_JAIL_FILE")" || true
+  prune_inline_backups "$FAIL2BAN_JAIL_FILE" 0 || true
   return 0
 }
 

@@ -1115,13 +1115,17 @@ _ssh_step_root_lock() {
 
   if ! _admin_user_can_sudo "$_NONROOT_LOCK_USER"; then
     local lv="${LOCK_ROOT_SSH:-ask}"
+    local guard_reason="requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet (anti-lockout guard). Run 'passwd ${_NONROOT_LOCK_USER}' first or set ADMIN_SUDO_NOPASSWD=true"
+    if ! _admin_user_has_sudo_grant "$_NONROOT_LOCK_USER"; then
+      guard_reason="does not have sudo group/sudoers access (anti-lockout guard). Grant sudo access or re-run --only admin-user"
+    fi
     case "${lv,,}" in
       yes|y|true|1)
-        log_err "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' requires a sudo password (ADMIN_SUDO_NOPASSWD=false) but has no password set yet (anti-lockout guard). Run 'passwd ${_NONROOT_LOCK_USER}' first or set ADMIN_SUDO_NOPASSWD=true."
+        log_err "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' ${guard_reason}."
         COUNT_WARN=$((COUNT_WARN + 1))
         ;;
       *)
-        log_warn "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' has no sudo password set yet (anti-lockout guard). Run 'passwd ${_NONROOT_LOCK_USER}' first or set ADMIN_SUDO_NOPASSWD=true."
+        log_warn "Refusing to lock root SSH: admin user '${_NONROOT_LOCK_USER}' ${guard_reason}."
         COUNT_WARN=$((COUNT_WARN + 1))
         ;;
     esac

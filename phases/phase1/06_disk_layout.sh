@@ -133,6 +133,7 @@ openbot_disk_apply() {
   local size_spec="${_CURRENT_OPENBOT_SIZE:-$OPENBOT_DISK_SIZE}"
   local img_path="${OPENBOT_IMG_DIR}/openbot.img"
   local mount_path="${SRV_ROOT}/openbot/workspace"
+  local rebuilt_loop=0
 
   if [[ "${VPS_RECONFIGURING:-0}" == "1" ]] && mountpoint -q "$mount_path" && is_interactive && [[ "$DRY_RUN" != "1" ]]; then
     local cur_size=""
@@ -179,6 +180,7 @@ openbot_disk_apply() {
           fi
         fi
         _openbot_stop_loop_containers
+        rebuilt_loop=1
         if ! umount "$mount_path"; then
           log_err "Could not unmount ${mount_path} (in use); aborting resize safely."
           _openbot_start_loop_containers
@@ -221,6 +223,7 @@ openbot_disk_apply() {
           return 0
         fi
         _openbot_stop_loop_containers
+        rebuilt_loop=1
         if ! umount "$mount_path"; then
           log_err "Could not unmount ${mount_path}; refusing to delete active loop image."
           _openbot_start_loop_containers
@@ -266,10 +269,19 @@ openbot_disk_apply() {
   ensure_fstab_entry "$mount_path" "${img_path} ${mount_path} ext4 loop,defaults,nofail 0 2"
 
   if ! mountpoint -q "$mount_path"; then
-    mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path" || return 1
+    if ! (mount -a 2>/dev/null || mount -o loop "$img_path" "$mount_path"); then
+      [[ "$rebuilt_loop" -eq 1 ]] && _openbot_start_loop_containers
+      return 1
+    fi
   fi
 
-  mountpoint -q "$mount_path"
+  if mountpoint -q "$mount_path"; then
+    if [[ "$rebuilt_loop" -eq 1 ]]; then
+      _openbot_start_loop_containers
+    fi
+    return 0
+  fi
+  return 1
 }
 
 ensure_srv_directories() {
