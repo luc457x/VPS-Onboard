@@ -2305,6 +2305,134 @@ assert_ok "5.4b: Interactive retry after failed restic init exits 0" test "$?" -
 assert_grep "5.4b: Retried and persisted R2_ACCESS_KEY_ID=good_key" '^R2_ACCESS_KEY_ID=good_key$' /tmp/test_r2_auth_b/infra/.env
 assert_grep "5.4b: Retried and persisted R2_SECRET_ACCESS_KEY=good_sec" '^R2_SECRET_ACCESS_KEY=good_sec$' /tmp/test_r2_auth_b/infra/.env
 
+# Test Case 5.4c: R2 Auth — rejects cfat_ API token in R2_ACCOUNT_ID before calling restic, recovers on retry
+rm -rf /tmp/test_r2_auth_c /tmp/mock_r2_auth_bin_c
+mkdir -p /tmp/test_r2_auth_c/infra /tmp/mock_r2_auth_bin_c
+cp /work/vps/.env.example /tmp/test_r2_auth_c/infra/.env
+sed -i 's|^R2_BUCKET=.*|R2_BUCKET=|' /tmp/test_r2_auth_c/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=preset_pw_789|' /tmp/test_r2_auth_c/infra/.env
+chmod 600 /tmp/test_r2_auth_c/infra/.env
+: > /tmp/test_r2_auth_c/restic.log
+
+cat > /tmp/mock_r2_auth_bin_c/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $* KEY=${AWS_ACCESS_KEY_ID:-} REPO=${RESTIC_REPOSITORY:-}" >> /tmp/test_r2_auth_c/restic.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_r2_auth_bin_c/restic
+
+OUT_I_AUTH_C="/tmp/out_i_auth_c.log"
+PATH="/tmp/mock_r2_auth_bin_c:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_c \
+ENV_FILE=/tmp/test_r2_auth_c/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_c/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_c/backup.log \
+ENABLE_R2_BACKUP=yes \
+  bash -c 'printf "y\ncfat_FakeTokenValue12345\nbkt1\n0123456789abcdef0123456789abcdef\nsec1\ny\n0123456789abcdef0123456789abcdef\nbkt1\n0123456789abcdef0123456789abcdef\nsec1\n\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >"$OUT_I_AUTH_C" 2>&1
+assert_ok "5.4c: cfat_ token rejected then retried with valid Account ID exits 0" test "$?" -eq 0
+assert_grep "5.4c: Reports clear cfat_ token error" 'looks like a Cloudflare API Token' "$OUT_I_AUTH_C"
+assert_grep "5.4c: Persisted valid R2_ACCOUNT_ID after retry" '^R2_ACCOUNT_ID=0123456789abcdef0123456789abcdef$' /tmp/test_r2_auth_c/infra/.env
+assert_not_grep "5.4c: Did not invoke restic with cfat_ subdomain" 'cfat_FakeTokenValue12345' /tmp/test_r2_auth_c/restic.log
+
+# Test Case 5.4d: R2 Auth — normalizes pasted full R2 endpoint URL to 32-char Account ID
+rm -rf /tmp/test_r2_auth_d
+mkdir -p /tmp/test_r2_auth_d/infra /tmp/mock_r2_auth_bin_d
+cp /work/vps/.env.example /tmp/test_r2_auth_d/infra/.env
+sed -i 's|^R2_BUCKET=.*|R2_BUCKET=|' /tmp/test_r2_auth_d/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=preset_pw_url|' /tmp/test_r2_auth_d/infra/.env
+chmod 600 /tmp/test_r2_auth_d/infra/.env
+
+cat > /tmp/mock_r2_auth_bin_d/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $* KEY=${AWS_ACCESS_KEY_ID:-} REPO=${RESTIC_REPOSITORY:-}" >> /tmp/test_r2_auth_d/restic.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_r2_auth_bin_d/restic
+
+OUT_I_AUTH_D="/tmp/out_i_auth_d.log"
+PATH="/tmp/mock_r2_auth_bin_d:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_d \
+ENV_FILE=/tmp/test_r2_auth_d/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_d/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_d/backup.log \
+ENABLE_R2_BACKUP=yes \
+  bash -c 'printf "y\nhttps://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/vps-onboard-backups\nvps-onboard-backups\n0123456789abcdef0123456789abcdef\nsec1\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >"$OUT_I_AUTH_D" 2>&1
+assert_ok "5.4d: Full R2 URL pasted for Account ID exits 0" test "$?" -eq 0
+assert_grep "5.4d: Normalized R2_ACCOUNT_ID in .env" '^R2_ACCOUNT_ID=0123456789abcdef0123456789abcdef$' /tmp/test_r2_auth_d/infra/.env
+assert_grep "5.4d: Built normalized RESTIC_REPOSITORY" 'restic init KEY=0123456789abcdef0123456789abcdef REPO=s3:https://0123456789abcdef0123456789abcdef\.r2\.cloudflarestorage\.com/vps-onboard-backups' /tmp/test_r2_auth_d/restic.log
+
+# Test Case 5.4e: R2 Auth — detects 32-char non-hex typo (e.g. O vs 0) in R2_ACCESS_KEY_ID before calling restic
+rm -rf /tmp/test_r2_auth_e
+mkdir -p /tmp/test_r2_auth_e/infra /tmp/mock_r2_auth_bin_e
+cp /work/vps/.env.example /tmp/test_r2_auth_e/infra/.env
+sed -i 's|^R2_BUCKET=.*|R2_BUCKET=|' /tmp/test_r2_auth_e/infra/.env
+sed -i 's|^RESTIC_PASSWORD=.*|RESTIC_PASSWORD=preset_pw_hex|' /tmp/test_r2_auth_e/infra/.env
+chmod 600 /tmp/test_r2_auth_e/infra/.env
+: > /tmp/test_r2_auth_e/restic.log
+
+cat > /tmp/mock_r2_auth_bin_e/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $* KEY=${AWS_ACCESS_KEY_ID:-} REPO=${RESTIC_REPOSITORY:-}" >> /tmp/test_r2_auth_e/restic.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_r2_auth_bin_e/restic
+
+OUT_I_AUTH_E="/tmp/out_i_auth_e.log"
+PATH="/tmp/mock_r2_auth_bin_e:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_e \
+ENV_FILE=/tmp/test_r2_auth_e/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_e/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_e/backup.log \
+ENABLE_R2_BACKUP=yes \
+  bash -c 'printf "y\n0123456789abcdef0123456789abcdef\nbkt1\nObc407279a3563200571e8a0aeb69ef0\nsec1\ny\n0123456789abcdef0123456789abcdef\nbkt1\n0bc407279a3563200571e8a0aeb69ef0\nsec1\n\n" | /work/vps/install.sh --phase 5 --only restic --force-interactive' >"$OUT_I_AUTH_E" 2>&1
+assert_ok "5.4e: Non-hex Access Key typo rejected then retried with valid hex exits 0" test "$?" -eq 0
+assert_grep "5.4e: Reports O vs 0 non-hex hint" 'non-hex characters' "$OUT_I_AUTH_E"
+assert_grep "5.4e: Persisted corrected R2_ACCESS_KEY_ID" '^R2_ACCESS_KEY_ID=0bc407279a3563200571e8a0aeb69ef0$' /tmp/test_r2_auth_e/infra/.env
+assert_not_grep "5.4e: Never invoked restic with non-hex key" 'Obc407279a3563200571e8a0aeb69ef0' /tmp/test_r2_auth_e/restic.log
+
+# Test Case 5.4f: R2 Auth — fatal TLS handshake failure on snapshots aborts immediately without calling restic init
+rm -rf /tmp/test_r2_auth_f
+mkdir -p /tmp/test_r2_auth_f/infra /tmp/mock_r2_auth_bin_f
+cp /work/vps/.env.example /tmp/test_r2_auth_f/infra/.env
+chmod 600 /tmp/test_r2_auth_f/infra/.env
+
+cat > /tmp/mock_r2_auth_bin_f/restic <<'EOF'
+#!/usr/bin/env bash
+echo "restic $*" >> /tmp/test_r2_auth_f/restic.log
+if [[ "${1:-}" == "snapshots" ]]; then
+  echo 'Fatal: unable to open repository: remote error: tls: handshake failure' >&2
+  exit 1
+fi
+exit 0
+EOF
+chmod +x /tmp/mock_r2_auth_bin_f/restic
+
+OUT_I_AUTH_F="/tmp/out_i_auth_f.log"
+PATH="/tmp/mock_r2_auth_bin_f:${PATH}" \
+SRV_ROOT=/tmp/test_r2_auth_f \
+ENV_FILE=/tmp/test_r2_auth_f/infra/.env \
+BACKUP_DIR=/tmp/test_r2_auth_f/infra/backup \
+BACKUP_LOG_FILE=/tmp/test_r2_auth_f/backup.log \
+ENABLE_R2_BACKUP=yes \
+R2_ACCOUNT_ID=0123456789abcdef0123456789abcdef \
+R2_BUCKET=vps-onboard-backups \
+R2_ACCESS_KEY_ID=0bc407279a3563200571e8a0aeb69ef0 \
+R2_SECRET_ACCESS_KEY=sec1 \
+RESTIC_PASSWORD=preset_pw_tls \
+  /work/vps/install.sh --phase 5 --only restic --non-interactive >"$OUT_I_AUTH_F" 2>&1
+assert_ok "5.4f: Non-interactive run continues after fatal TLS failure" test "$?" -eq 0
+assert_grep "5.4f: Reports TLS diagnostic hint" 'TLS handshake to R2 failed' "$OUT_I_AUTH_F"
+assert_not_grep "5.4f: Did not run restic init after fatal TLS handshake error" '^restic init$' /tmp/test_r2_auth_f/restic.log
+
 # ---------------------------------------------------------------------------
 # Suite J: Section 7.6 — Phase 6 Optional Agents CLI & Automated-Skip Verification
 # ---------------------------------------------------------------------------

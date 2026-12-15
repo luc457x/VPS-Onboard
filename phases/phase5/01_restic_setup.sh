@@ -29,6 +29,75 @@ restic_setup_status() {
   fi
 }
 
+_restic_trim() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s\n' "$val"
+}
+
+_restic_normalize_r2_account_id() {
+  local raw=""
+  raw="$(_restic_trim "$1")"
+  local stripped="$raw"
+  stripped="${stripped#s3:}"
+  stripped="${stripped#https://}"
+  stripped="${stripped#http://}"
+  if [[ "$stripped" =~ ^([^/.]+)\.[Rr]2\.[Cc]loudflarestorage\.com(/.*)?$ ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  printf '%s\n' "$raw"
+}
+
+_restic_validate_r2_credentials() {
+  if [[ "${R2_ACCOUNT_ID,,}" == cfat_* ]]; then
+    log_err "R2_ACCOUNT_ID looks like a Cloudflare API Token ('cfat_...'), not a Cloudflare Account ID."
+    log_info "Find your 32-char hex Account ID in Cloudflare Dashboard -> R2 -> Overview (right sidebar, or the subdomain of your S3 API endpoint)."
+    return 1
+  fi
+  if [[ "$R2_ACCOUNT_ID" =~ [[:space:]/:@] ]]; then
+    log_err "R2_ACCOUNT_ID contains invalid hostname characters ('${R2_ACCOUNT_ID}'). Expected the 32-char hex Account ID only."
+    return 1
+  fi
+  if [[ "$R2_ACCOUNT_ID" =~ ^[0-9A-Za-z]{32}$ ]] && ! [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+    log_err "R2_ACCOUNT_ID ('${R2_ACCOUNT_ID}') is 32 characters but contains non-hex characters (check for typos like 'O' vs '0' or 'l'/'I' vs '1')."
+    return 1
+  fi
+
+  if [[ "${R2_ACCESS_KEY_ID,,}" == cfat_* ]]; then
+    log_err "R2_ACCESS_KEY_ID looks like a Cloudflare API Token ('cfat_...'), not an R2 S3 Access Key ID."
+    log_info "Create an R2 API Token in Cloudflare Dashboard -> R2 -> Manage R2 API Tokens -> use the 'Access Key ID' (32-char hex) and 'Secret Access Key' (64-char hex)."
+    return 1
+  fi
+  if [[ "$R2_ACCESS_KEY_ID" =~ ^[0-9A-Za-z]{32}$ ]] && ! [[ "$R2_ACCESS_KEY_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+    log_err "R2_ACCESS_KEY_ID ('${R2_ACCESS_KEY_ID}') is 32 characters but contains non-hex characters (check for typos like 'O' vs '0' or 'l'/'I' vs '1')."
+    return 1
+  fi
+
+  if [[ "$R2_BUCKET" =~ [[:space:]/] ]]; then
+    log_err "R2_BUCKET ('${R2_BUCKET}') contains invalid characters (spaces or '/')."
+    return 1
+  fi
+
+  if ! [[ "$R2_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+    log_warn "R2_ACCOUNT_ID ('${R2_ACCOUNT_ID}') is not a standard 32-character hex Cloudflare Account ID."
+  fi
+  if ! [[ "$R2_ACCESS_KEY_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+    log_warn "R2_ACCESS_KEY_ID ('${R2_ACCESS_KEY_ID}') is not a standard 32-character hex R2 S3 Access Key ID."
+  fi
+  return 0
+}
+
+_restic_run_probe() {
+  local probe_timeout="${RESTIC_PROBE_TIMEOUT:-30}"
+  if cmd_exists timeout && [[ "$probe_timeout" =~ ^[1-9][0-9]*$ ]]; then
+    timeout -s INT "$probe_timeout" restic "$@"
+    return $?
+  fi
+  restic "$@"
+}
+
 _restic_prompt_credentials() {
   if ! is_interactive || [[ "$DRY_RUN" == "1" ]]; then
     return 0
@@ -64,26 +133,47 @@ _restic_prompt_credentials() {
   if [[ "$edit_all" -eq 1 ]]; then
     local cur_acc="${R2_ACCOUNT_ID:-}" cur_bkt="${R2_BUCKET:-vps-onboard-backups}"
     local cur_key="${R2_ACCESS_KEY_ID:-}" cur_sec="${R2_SECRET_ACCESS_KEY:-}" cur_pw="${RESTIC_PASSWORD:-}"
+    if [[ "${cur_acc,,}" == cfat_* ]]; then
+      cur_acc=""
+    fi
+    if [[ "${cur_key,,}" == cfat_* ]]; then
+      cur_key=""
+    fi
     R2_ACCOUNT_ID="" R2_BUCKET="" R2_ACCESS_KEY_ID="" R2_SECRET_ACCESS_KEY="" RESTIC_PASSWORD=""
 
-    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID" "$cur_acc")"
+    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID (32-char hex from R2 Overview, NOT cfat_ token)" "$cur_acc")"
     R2_BUCKET="$(prompt_value_or_env R2_BUCKET "Cloudflare R2 Bucket name" "$cur_bkt")"
-    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID" "$cur_key")"
-    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key${cur_sec:+ (Enter to keep existing)}" "$cur_sec")"
+    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID (32-char hex S3 Access Key)" "$cur_key")"
+    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key (64-char hex S3 Secret)${cur_sec:+ (Enter to keep existing)}" "$cur_sec")"
     RESTIC_PASSWORD="$(prompt_secret_or_env RESTIC_PASSWORD "Restic repository encryption password${cur_pw:+ (Enter to keep existing)}" "$cur_pw")"
   else
-    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID" "")"
+    R2_ACCOUNT_ID="$(prompt_value_or_env R2_ACCOUNT_ID "Cloudflare R2 Account ID (32-char hex from R2 Overview, NOT cfat_ token)" "")"
     R2_BUCKET="$(prompt_value_or_env R2_BUCKET "Cloudflare R2 Bucket name" "vps-onboard-backups")"
-    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID" "")"
-    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key" "")"
+    R2_ACCESS_KEY_ID="$(prompt_value_or_env R2_ACCESS_KEY_ID "Cloudflare R2 Access Key ID (32-char hex S3 Access Key)" "")"
+    R2_SECRET_ACCESS_KEY="$(prompt_secret_or_env R2_SECRET_ACCESS_KEY "Cloudflare R2 Secret Access Key (64-char hex S3 Secret)" "")"
     RESTIC_PASSWORD="$(prompt_secret_or_env RESTIC_PASSWORD "Restic repository encryption password" "")"
+  fi
+
+  R2_ACCOUNT_ID="$(_restic_trim "${R2_ACCOUNT_ID:-}")"
+  R2_BUCKET="$(_restic_trim "${R2_BUCKET:-}")"
+  R2_ACCESS_KEY_ID="$(_restic_trim "${R2_ACCESS_KEY_ID:-}")"
+  R2_SECRET_ACCESS_KEY="$(_restic_trim "${R2_SECRET_ACCESS_KEY:-}")"
+  local norm_acc=""
+  norm_acc="$(_restic_normalize_r2_account_id "$R2_ACCOUNT_ID")"
+  if [[ "$norm_acc" != "$R2_ACCOUNT_ID" ]]; then
+    R2_ACCOUNT_ID="$norm_acc"
+    log_info "Extracted Cloudflare R2 Account ID '${R2_ACCOUNT_ID}' from pasted R2 endpoint URL."
   fi
 
   export R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY RESTIC_PASSWORD
   if [[ -f "${ENV_FILE:-}" ]]; then
-    [[ -n "$R2_ACCOUNT_ID" ]] && set_env_var "R2_ACCOUNT_ID" "$R2_ACCOUNT_ID" "$ENV_FILE" || true
-    [[ -n "$R2_BUCKET" ]] && set_env_var "R2_BUCKET" "$R2_BUCKET" "$ENV_FILE" || true
-    [[ -n "$R2_ACCESS_KEY_ID" ]] && set_env_var "R2_ACCESS_KEY_ID" "$R2_ACCESS_KEY_ID" "$ENV_FILE" || true
+    if [[ -n "$R2_ACCOUNT_ID" && "${R2_ACCOUNT_ID,,}" != cfat_* && ! "$R2_ACCOUNT_ID" =~ [[:space:]/:@] ]]; then
+      set_env_var "R2_ACCOUNT_ID" "$R2_ACCOUNT_ID" "$ENV_FILE" || true
+    fi
+    [[ -n "$R2_BUCKET" && ! "$R2_BUCKET" =~ [[:space:]/] ]] && set_env_var "R2_BUCKET" "$R2_BUCKET" "$ENV_FILE" || true
+    if [[ -n "$R2_ACCESS_KEY_ID" && "${R2_ACCESS_KEY_ID,,}" != cfat_* ]]; then
+      set_env_var "R2_ACCESS_KEY_ID" "$R2_ACCESS_KEY_ID" "$ENV_FILE" || true
+    fi
     [[ -n "$R2_SECRET_ACCESS_KEY" ]] && set_env_var "R2_SECRET_ACCESS_KEY" "$R2_SECRET_ACCESS_KEY" "$ENV_FILE" || true
     [[ -n "$RESTIC_PASSWORD" ]] && set_env_var "RESTIC_PASSWORD" "$RESTIC_PASSWORD" "$ENV_FILE" || true
   fi
@@ -557,24 +647,77 @@ EOF
   _restic_prompt_credentials
 
   if [[ -n "${R2_ACCOUNT_ID:-}" && -n "${R2_BUCKET:-}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" && -n "${RESTIC_PASSWORD:-}" ]]; then
-    export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
-    export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+    R2_ACCOUNT_ID="$(_restic_normalize_r2_account_id "$R2_ACCOUNT_ID")"
+    R2_BUCKET="$(_restic_trim "$R2_BUCKET")"
+    R2_ACCESS_KEY_ID="$(_restic_trim "$R2_ACCESS_KEY_ID")"
+    R2_SECRET_ACCESS_KEY="$(_restic_trim "$R2_SECRET_ACCESS_KEY")"
+
+    local using_r2=0
     if [[ -z "${RESTIC_REPOSITORY:-}" || "${_RESTIC_REPO_AUTO:-0}" == "1" ]]; then
+      using_r2=1
+    fi
+
+    if [[ "$using_r2" -eq 1 ]]; then
+      if ! _restic_validate_r2_credentials; then
+        if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          _RESTIC_AUTH_RETRY=1
+        fi
+        return 1
+      fi
       _RESTIC_REPO_AUTO=1
       export RESTIC_REPOSITORY="s3:https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com/${R2_BUCKET}"
     fi
+
+    export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+    export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
     export RESTIC_PASSWORD
-    if ! restic snapshots >/dev/null 2>&1; then
-      if ! restic init; then
+
+    log_info "Checking Restic repository at ${RESTIC_REPOSITORY}..."
+    local snap_out="" snap_rc=0
+    snap_out="$(_restic_run_probe snapshots 2>&1)" || snap_rc=$?
+
+    if [[ "$snap_rc" -eq 0 ]]; then
+      log_ok "Restic repository already initialized at ${RESTIC_REPOSITORY}."
+      _restic_handle_existing_backups || return 1
+    else
+      local fatal_probe=0 fatal_hint=""
+      if [[ "${snap_out,,}" =~ (tls:|x509:|handshake[[:space:]]failure) ]]; then
+        fatal_probe=1
+        fatal_hint="TLS handshake to R2 failed — verify R2_ACCOUNT_ID ('${R2_ACCOUNT_ID}') is your 32-char hex Cloudflare Account ID (from R2 -> Overview), not a cfat_ API token or Access Key ID."
+      elif [[ "${snap_out,,}" =~ (no[[:space:]]such[[:space:]]host|lookup[[:space:]]) ]]; then
+        fatal_probe=1
+        fatal_hint="DNS lookup failed for ${R2_ACCOUNT_ID}.r2.cloudflarestorage.com — verify R2_ACCOUNT_ID and server DNS/outbound network."
+      elif [[ "${snap_out,,}" =~ (invalidaccesskeyid|signaturedoesnotmatch|accessdenied|403[[:space:]]forbidden|401[[:space:]]unauthorized) ]]; then
+        fatal_probe=1
+        fatal_hint="Cloudflare R2 rejected credentials — verify R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and that the R2 API token has Object Read & Write permissions."
+      elif [[ "${snap_out,,}" =~ (nosuchbucket|specified[[:space:]]bucket[[:space:]]does[[:space:]]not[[:space:]]exist) ]]; then
+        fatal_probe=1
+        fatal_hint="Cloudflare R2 bucket '${R2_BUCKET}' does not exist — create it in Cloudflare Dashboard -> R2 first, or check R2_BUCKET."
+      elif [[ "${snap_out,,}" =~ wrong[[:space:]]password[[:space:]]or[[:space:]]no[[:space:]]key[[:space:]]found ]]; then
+        fatal_probe=1
+        fatal_hint="Existing Restic repository at ${RESTIC_REPOSITORY} rejected RESTIC_PASSWORD."
+      elif [[ "$snap_rc" -eq 124 || "$snap_rc" -eq 130 ]] && [[ ! "$snap_out" =~ (Is\ there\ a\ repository|unable\ to\ open\ config\ file) ]]; then
+        fatal_probe=1
+        fatal_hint="Timed out probing ${RESTIC_REPOSITORY} — check R2_ACCOUNT_ID, credentials, and outbound HTTPS connectivity."
+      fi
+
+      if [[ "$fatal_probe" -eq 1 ]]; then
+        [[ -n "$snap_out" ]] && printf '%s\n' "$snap_out" >&2
+        log_err "$fatal_hint"
+        if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
+          _RESTIC_AUTH_RETRY=1
+        fi
+        return 1
+      fi
+
+      log_info "Initializing encrypted Restic repository at ${RESTIC_REPOSITORY}..."
+      if ! _restic_run_probe init; then
         if is_interactive && [[ "$DRY_RUN" != "1" ]]; then
           _RESTIC_AUTH_RETRY=1
         fi
         return 1
       fi
       log_ok "Initialized encrypted Restic repository at ${RESTIC_REPOSITORY}."
-    else
-      log_ok "Restic repository already initialized at ${RESTIC_REPOSITORY}."
-      _restic_handle_existing_backups || return 1
     fi
   else
     log_warn "R2 credentials not yet populated in ${ENV_FILE}; skipping 'restic init' (scripts deployed)."
