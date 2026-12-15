@@ -68,6 +68,18 @@
   - *(Fixed)* `install.sh --list` Windmill description (`2 workers, optional LSP`) and `lib/common.sh` fallback `.env` template keys are now synced.
   - Default stack (`OPENBOT_ENABLE_DIND` = false / opt-in) fits within `16,384 MiB` total virtual memory (`14,398 MiB`; enabling optional DinD reaches `17,470 MiB`, see `SPEC.md` §2.1). Review `WINDMILL_WORKER_MEM_LIMIT` / `OPENBOT_DIND_MEM_LIMIT` if strict non-overcommit is desired even when DinD is enabled.
 
+## Error Handling & User-Flow Resilience
+
+- [ ] **Harden Restic + R2 setup error recovery & partial-config detection** (`phases/phase5/01_restic_setup.sh`)
+  - *(Partially addressed)* Added pre-flight validation rejecting `cfat_*` API tokens and 32-char non-hex typos (`O` vs `0`), automatic R2 endpoint URL normalization, `timeout -s INT` probes, and fast-fail TLS/DNS/auth/bucket/password diagnostics.
+  - Fix `restic_setup_check()` reporting `[OK] already configured` as soon as `/srv/infra/backup` scripts exist even when `restic init` previously failed or R2 credentials are incomplete/broken.
+  - Improve reconfigure/retry UX so bad credentials can be cleanly replaced, cleared, or skipped without stalling.
+- [ ] **Audit all phases & shared helpers for errors that can stall, trap, or break the user flow** (`lib/common.sh`, `lib/tui.sh`, `lib/self_install.sh`, `phases/phase1–phase6`)
+  - **`SIGINT` (`Ctrl+C`) & `run_with_retry()` behavior (`lib/common.sh`, `lib/tui.sh`):** Distinguish user cancellation (`Ctrl+C` / exit 130) from command failure so interrupting a slow or failing command does not trap users in confusing retry prompts or abort without summary/cleanup.
+  - **Duplicate `.env` keys silently shadowing edits (`lib/common.sh`):** `load_env_file()` currently keeps the *first* occurrence of a key inside `/srv/infra/.env` and `set_env_var()` only replaces the first match — if a user appends a corrected key at the bottom of `.env`, the stale earlier line silently wins. Switch intra-file parsing to last-wins (preserving caller-env precedence) and deduplicate/warn on duplicate keys in `set_env_var()`.
+  - **Unbounded network calls & swallowed stderr:** Add `--connect-timeout`/`--max-time` and surface real curl/TLS/DNS errors instead of silent `2>/dev/null` / `000` fallbacks in `phases/phase2/04_dns_records.sh`, `phases/phase2/01_docker.sh`, and `lib/self_install.sh`; audit `tailscale up` (`phases/phase1/08_network_firewall.sh`) and `rclone` verification/mount calls (`phases/phase6/02_gdrive_mount.sh`) for hang/timeout handling.
+  - **Partial-failure `[OK]` false positives & bad-secret persistence across all blocks:** Audit every `*_check` / `*_apply` pair (Traefik ACME/DNS tokens, Hostinger/Cloudflare DNS sync, Postgres/Redis/Pi-hole/Prometheus, Windmill/OpenBot, Google Drive rclone, Agents CLI) so partial failures never mark a block `[OK] already configured`, invalid credentials are validated before persisting to `.env`, and every failure exits cleanly into retry/skip without breaking downstream phases.
+
 ## Code Quality / Static Analysis
 
 - [x] **Clean up ShellCheck warnings and add CI workflow** (`.github/workflows/ci.yml`, `.shellcheckrc`, `lib/common.sh`, `phases/phase2/01_docker.sh`, `phases/phase2/02_traefik.sh`, `phases/phase4/02_openbot.sh`)
