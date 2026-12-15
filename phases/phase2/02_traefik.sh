@@ -122,6 +122,38 @@ EOF
   return 0
 }
 
+_tailscale_snat_disable_enabled() {
+  case "${TAILSCALE_DISABLE_SNAT:-true}" in
+    true|TRUE|yes|YES|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+traefik_tailscale_snat_check() {
+  _tailscale_snat_disable_enabled || return 0
+  cmd_exists tailscale || return 0
+  resolve_tailscale_ip >/dev/null 2>&1 || return 0
+  local prefs=""
+  prefs="$(tailscale debug prefs 2>/dev/null || true)"
+  [[ -n "$prefs" ]] || return 0
+  printf '%s' "$prefs" | grep -Eq '"NoSNAT"[[:space:]]*:[[:space:]]*true'
+}
+
+traefik_configure_tailscale_snat() {
+  _tailscale_snat_disable_enabled || return 0
+  cmd_exists tailscale || return 0
+  resolve_tailscale_ip >/dev/null 2>&1 || return 0
+  if traefik_tailscale_snat_check; then
+    return 0
+  fi
+  if tailscale set --snat-subnet-routes=false; then
+    log_ok "Disabled Tailscale subnet SNAT (tailscale set --snat-subnet-routes=false) so Traefik sees real Tailscale client IPs."
+    return 0
+  fi
+  log_warn "Could not run 'tailscale set --snat-subnet-routes=false'; Traefik tailscale-only@file may return 403 Forbidden."
+  return 1
+}
+
 traefik_effective_acme_mode() {
   local mode="${TRAEFIK_ACME_MODE:-}"
   mode="${mode,,}"
@@ -805,8 +837,8 @@ services:
     environment:
       TZ: ${traefik_tz}
     ports:
-      - "80:80"
-      - "443:443"
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
 EOF
 
   if [[ "$ts_mode" -eq 1 ]]; then
@@ -978,6 +1010,7 @@ traefik_apply() {
   traefik_write_static_config "${TRAEFIK_DIR}/conf/traefik.yml" || return 1
   traefik_write_compose_file "${TRAEFIK_DIR}/docker-compose.yml" || return 1
   traefik_configure_tailscale_cert_uid || return 1
+  traefik_configure_tailscale_snat || return 1
 
   log_info "Traefik v3 base scaffold created in ${TRAEFIK_DIR}."
 

@@ -312,6 +312,7 @@ assert_grep "UFW allow tailscale0 called" '^ufw allow in on tailscale0 ' "$UFW_L
 assert_grep "UFW allow 41641/udp called" '^ufw allow 41641/udp ' "$UFW_LOG"
 assert_grep "UFW allow SSH 22/tcp called" '^ufw allow 22/tcp ' "$UFW_LOG"
 assert_not_grep "UFW port 53 is NOT opened publicly" '53/' "$UFW_LOG"
+assert_grep "Tailscale disables subnet SNAT on connection" '^tailscale set --snat-subnet-routes=false$' "$TS_LOG"
 
 OUT_C2_RE="/tmp/out_c2_re.log"
 PATH="${MOCK_NET}:${PATH}" /work/vps/install.sh --only network --non-interactive >"$OUT_C2_RE" 2>&1
@@ -730,6 +731,7 @@ DOCKER_DAEMON_JSON=/tmp/daemon.json \
   bash -c 'printf "n\ny\nn\ny\ny\n" | /work/vps/install.sh --only docker --force-interactive' >"$OUT_C5" 2>&1
 
 assert_grep "daemon.json sets log-driver=local" '"log-driver": "local"' /tmp/daemon.json
+assert_grep "daemon.json sets userland-proxy=false" '"userland-proxy": false' /tmp/daemon.json
 assert_grep "Docker restart prompt deferred cleanly" 'Docker service restart deferred' "$OUT_C5"
 assert_grep "traefik-net created" '^traefik-net$' /tmp/docker_nets
 assert_grep "internal-net created" '^internal-net$' /tmp/docker_nets
@@ -742,7 +744,16 @@ DOCKER_DAEMON_JSON=/tmp/daemon2.json \
   bash -c 'printf "n\ny\nn\nn\nn\n" | /work/vps/install.sh --only docker --force-interactive' >/dev/null 2>&1
 assert_grep "daemon2.json preserves ipv6: true" '"ipv6": true' /tmp/daemon2.json
 assert_grep "daemon2.json updates log-driver to local" '"log-driver": "local"' /tmp/daemon2.json
+assert_grep "daemon2.json sets userland-proxy=false" '"userland-proxy": false' /tmp/daemon2.json
 assert_ok "daemon2.json backup created" bash -c 'ls /tmp/daemon2.json.bak.* >/dev/null 2>&1'
+assert_ok "daemon_json_has_local_driver detects missing userland-proxy=false" bash -c '
+  printf "{\"log-driver\": \"local\"}\n" > /tmp/daemon_missing_up.json
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase2/01_docker.sh
+  DOCKER_DAEMON_JSON=/tmp/daemon_missing_up.json
+  ! daemon_json_has_local_driver
+'
 
 OUT_C5_RE="/tmp/out_c5_re.log"
 PATH="${MOCK_DOCKER}:${PATH}" \
@@ -788,6 +799,8 @@ assert tr["image"] == "traefik:v3.6.25", f"Unexpected traefik image: {tr['image'
 assert sp.get("read_only") is True
 assert "no-new-privileges:true" in sp.get("security_opt", [])
 assert "no-new-privileges:true" in tr.get("security_opt", [])
+assert "0.0.0.0:80:80" in tr.get("ports", []), f"port 80 must bind IPv4-only: {tr.get('ports')}"
+assert "0.0.0.0:443:443" in tr.get("ports", []), f"port 443 must bind IPv4-only: {tr.get('ports')}"
 assert "ports" not in sp, "socket-proxy must never publish host ports"
 assert "/var/run/docker.sock:/var/run/docker.sock:ro" in sp.get("volumes", [])
 assert not any("docker.sock" in v for v in tr.get("volumes", [])), f"traefik must NOT mount docker.sock: {tr.get('volumes')}"
@@ -1489,6 +1502,8 @@ assert_grep "hardening migration upgrades compose to traefik-socket-proxy" 'cont
 assert_grep "hardening migration sets non-root user 65532:65532" 'user: "65532:65532"' /tmp/test_srv/traefik/docker-compose.yml
 assert_grep "hardening migration adds cap_drop ALL" 'cap_drop:' /tmp/test_srv/traefik/docker-compose.yml
 assert_grep "hardening migration adds ip_unprivileged_port_start=80" 'net\.ipv4\.ip_unprivileged_port_start=80' /tmp/test_srv/traefik/docker-compose.yml
+assert_grep "hardening migration binds 0.0.0.0:80:80" '"0\.0\.0\.0:80:80"' /tmp/test_srv/traefik/docker-compose.yml
+assert_grep "hardening migration binds 0.0.0.0:443:443" '"0\.0\.0\.0:443:443"' /tmp/test_srv/traefik/docker-compose.yml
 assert_ok "hardening migration sets acme.json chmod 600 and UID 65532" bash -c '
   test "$(stat -c "%a %u %g" /tmp/test_srv/traefik/acme/acme.json)" = "600 65532 65532"
 '
@@ -3604,6 +3619,114 @@ assert_ok "N8h: openbot_check detects OPENBOT_EXPOSE_TRAEFIK drift and avoids pr
   ! _openbot_gdrive_bind_enabled &&
   OPENBOT_EXPOSE_TRAEFIK=true
   ! openbot_check
+'
+
+# N9: Traefik 403 Forbidden prevention (Tailscale NoSNAT & IPv4-only port bindings)
+rm -rf /tmp/test_n9
+mkdir -p /tmp/test_n9/bin /tmp/test_n9/traefik/conf /tmp/test_n9/traefik/dynamic /tmp/test_n9/traefik/acme /tmp/test_n9/infra
+cat > /tmp/test_n9/bin/tailscale <<'EOF'
+#!/usr/bin/env bash
+echo "tailscale $*" >> /tmp/test_n9/ts.log
+case "${1:-}" in
+  ip) echo "100.80.90.100" ;;
+  debug)
+    if [[ -f /tmp/test_n9/nosnat ]]; then
+      echo '{"NoSNAT": true}'
+    else
+      echo '{"NoSNAT": false}'
+    fi
+    ;;
+  set)
+    if [[ "$*" == *"--snat-subnet-routes=false"* ]]; then
+      touch /tmp/test_n9/nosnat
+    fi
+    ;;
+esac
+EOF
+chmod +x /tmp/test_n9/bin/tailscale
+
+# Prepare a managed Traefik stack that still has legacy wildcard ports ("80:80" / "443:443")
+cat > /tmp/test_n9/traefik/conf/traefik.yml <<'EOF'
+# Managed by VPS-Onboard — Traefik v3 static configuration (http01)
+providers:
+  docker:
+    endpoint: "tcp://traefik-socket-proxy:2375"
+metrics:
+  prometheus:
+    addRoutersLabels: true
+entryPoints:
+  postgres:
+    address: ":5432"
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      storage: /acme/acme.json
+      httpChallenge:
+        entryPoint: web
+EOF
+cat > /tmp/test_n9/traefik/docker-compose.yml <<'EOF'
+# Managed by VPS-Onboard — Traefik v3 Compose
+services:
+  traefik-socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    container_name: traefik-socket-proxy
+  traefik:
+    image: traefik:v3.6.25
+    container_name: traefik
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
+    ports:
+      - "80:80"
+      - "443:443"
+      - "100.80.90.100:5432:5432"
+EOF
+printf 'TRAEFIK_DASHBOARD_DOMAIN=traefik.myvps.dev\n' > /tmp/test_n9/traefik/.env
+chmod 600 /tmp/test_n9/traefik/.env
+: > /tmp/test_n9/traefik/acme/acme.json
+chmod 600 /tmp/test_n9/traefik/acme/acme.json
+chown 65532:65532 /tmp/test_n9/traefik/acme /tmp/test_n9/traefik/acme/acme.json
+
+assert_ok "N9: traefik_hardening_check detects NoSNAT=false & legacy 80:80/443:443 and traefik_hardening_apply fixes both" bash -c '
+  PATH="/tmp/test_n9/bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/lib/compose.sh
+  source /work/vps/phases/phase2/02_traefik.sh
+  source /work/vps/phases/phase2/03_traefik_hardening.sh
+  SRV_ROOT=/tmp/test_n9
+  VPS_ARCHIVE_DIR=/tmp/test_n9/infra/.reconfig-archives
+  TRAEFIK_DIR=/tmp/test_n9/traefik
+  TRAEFIK_ENV_FILE=/tmp/test_n9/traefik/.env
+  TRAEFIK_DOMAIN_MODE=custom
+  BASE_DOMAIN=myvps.dev
+  TRAEFIK_ACME_MODE=http01
+  TRAEFIK_DNS_PROVIDER=none
+  NON_INTERACTIVE=1 DRY_RUN=0
+
+  ! traefik_tailscale_snat_check &&
+  ! traefik_hardening_check &&
+  traefik_hardening_apply >/dev/null 2>&1 &&
+  grep -qx "tailscale set --snat-subnet-routes=false" /tmp/test_n9/ts.log &&
+  traefik_tailscale_snat_check &&
+  grep -Fq "\"0.0.0.0:80:80\"" /tmp/test_n9/traefik/docker-compose.yml &&
+  grep -Fq "\"0.0.0.0:443:443\"" /tmp/test_n9/traefik/docker-compose.yml &&
+  ! grep -Eq "^[[:space:]]*- \"(80:80|443:443)\"$" /tmp/test_n9/traefik/docker-compose.yml &&
+  traefik_hardening_check
+'
+
+assert_ok "N9: TAILSCALE_DISABLE_SNAT=false skips tailscale set and passes traefik_tailscale_snat_check" bash -c '
+  rm -f /tmp/test_n9/nosnat /tmp/test_n9/ts.log
+  PATH="/tmp/test_n9/bin:${PATH}"
+  source /work/vps/lib/common.sh
+  source /work/vps/lib/cleanup.sh
+  source /work/vps/phases/phase2/02_traefik.sh
+  TAILSCALE_DISABLE_SNAT=false
+  traefik_tailscale_snat_check &&
+  traefik_configure_tailscale_snat &&
+  test ! -f /tmp/test_n9/ts.log
 '
 
 # ---------------------------------------------------------------------------

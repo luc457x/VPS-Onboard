@@ -131,7 +131,7 @@ run_phase2_docker_engine() {
 }
 
 # ---------------------------------------------------------------------------
-# 5B / Phase 2 Block 2: Docker daemon.json ("log-driver": "local")
+# 5B / Phase 2 Block 2: Docker daemon.json ("log-driver": "local", "userland-proxy": false)
 # ---------------------------------------------------------------------------
 daemon_json_has_local_driver() {
   [[ -f "$DOCKER_DAEMON_JSON" ]] || return 1
@@ -142,17 +142,18 @@ daemon_json_has_local_driver() {
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
-sys.exit(0 if data.get("log-driver") == sys.argv[2] else 1)
+sys.exit(0 if data.get("log-driver") == sys.argv[2] and data.get("userland-proxy") is False else 1)
 PY
     return $?
   fi
 
   if cmd_exists jq; then
-    [[ "$(jq -r '."log-driver" // empty' "$DOCKER_DAEMON_JSON" 2>/dev/null)" == "$desired_driver" ]]
+    jq -e --arg drv "$desired_driver" '."log-driver" == $drv and ."userland-proxy" == false' "$DOCKER_DAEMON_JSON" >/dev/null 2>&1
     return $?
   fi
 
-  grep -Eq "\"log-driver\"[[:space:]]*:[[:space:]]*\"${desired_driver}\"" "$DOCKER_DAEMON_JSON"
+  grep -Eq "\"log-driver\"[[:space:]]*:[[:space:]]*\"${desired_driver}\"" "$DOCKER_DAEMON_JSON" \
+    && grep -Eq '"userland-proxy"[[:space:]]*:[[:space:]]*false' "$DOCKER_DAEMON_JSON"
 }
 
 daemon_json_status() {
@@ -207,6 +208,7 @@ if os.path.exists(path) and os.path.getsize(path) > 0:
         raise ValueError("daemon.json root must be a JSON object")
 
 data["log-driver"] = driver
+data["userland-proxy"] = False
 opts = data.get("log-opts")
 if not isinstance(opts, dict):
     opts = {}
@@ -222,12 +224,12 @@ PY
     local tmp_json
     tmp_json="$(mktemp)"
     if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
-      jq --arg drv "$desired_driver" '. + {"log-driver": $drv, "log-opts": ((."log-opts" // {}) + {"max-size": ((."log-opts"."max-size") // "10m"), "max-file": ((."log-opts"."max-file") // "3")})}' "$DOCKER_DAEMON_JSON" > "$tmp_json" || {
+      jq --arg drv "$desired_driver" '. + {"log-driver": $drv, "userland-proxy": false, "log-opts": ((."log-opts" // {}) + {"max-size": ((."log-opts"."max-size") // "10m"), "max-file": ((."log-opts"."max-file") // "3")})}' "$DOCKER_DAEMON_JSON" > "$tmp_json" || {
         rm -f "$tmp_json"
         return 1
       }
     else
-      printf '{\n  "log-driver": "%s",\n  "log-opts": {\n    "max-size": "10m",\n    "max-file": "3"\n  }\n}\n' "$desired_driver" > "$tmp_json"
+      printf '{\n  "log-driver": "%s",\n  "userland-proxy": false,\n  "log-opts": {\n    "max-size": "10m",\n    "max-file": "3"\n  }\n}\n' "$desired_driver" > "$tmp_json"
     fi
     mv "$tmp_json" "$DOCKER_DAEMON_JSON"
   else
@@ -238,6 +240,7 @@ PY
     cat > "$DOCKER_DAEMON_JSON" <<EOF
 {
   "log-driver": "${desired_driver}",
+  "userland-proxy": false,
   "log-opts": {
     "max-size": "10m",
     "max-file": "3"
@@ -271,10 +274,10 @@ EOF
 
 run_phase2_docker_log_driver() {
   run_check_or_prompt \
-    "Docker daemon log-driver=local ($DOCKER_DAEMON_JSON)" \
+    "Docker daemon log-driver=local & userland-proxy=false ($DOCKER_DAEMON_JSON)" \
     daemon_json_has_local_driver \
     daemon_json_status \
-    "Configure Docker 'log-driver': 'local' (with rotation) in $DOCKER_DAEMON_JSON?" \
+    "Configure Docker 'log-driver': 'local' (with rotation) and 'userland-proxy': false (preserves real client IPs for Traefik) in $DOCKER_DAEMON_JSON?" \
     "Skip if you require custom log forwarding or want to keep existing daemon.json untouched." \
     daemon_json_apply
 }

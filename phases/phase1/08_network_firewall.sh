@@ -122,13 +122,23 @@ tailscale_connected_apply() {
   fi
   if [[ -n "$authkey" ]]; then
     log_info "Using TAILSCALE_AUTHKEY..."
-    tailscale up --authkey="$authkey"
+    tailscale up --authkey="$authkey" || return 1
   elif ! is_interactive; then
     log_warn "TAILSCALE_AUTHKEY is empty in non-interactive mode — skipping 'tailscale up' to avoid blocking on browser authentication."
     return 1
   else
-    tailscale up
+    tailscale up || return 1
   fi
+
+  case "${TAILSCALE_DISABLE_SNAT:-true}" in
+    true|TRUE|yes|YES|1)
+      if tailscale set --snat-subnet-routes=false; then
+        log_ok "Disabled Tailscale subnet SNAT (--snat-subnet-routes=false) so Docker/Traefik see real Tailscale client IPs."
+      else
+        log_warn "Could not apply 'tailscale set --snat-subnet-routes=false' (Traefik ipAllowList may see the Docker bridge gateway IP and return 403 Forbidden)."
+      fi
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------

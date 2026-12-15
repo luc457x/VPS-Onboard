@@ -66,6 +66,8 @@ traefik_hardening_check() {
       grep -Fq "user: \"${expected_uid}:${expected_gid}\"" "$compose_file" || return 1
       grep -Fq 'cap_drop:' "$compose_file" || return 1
       grep -Fq 'net.ipv4.ip_unprivileged_port_start=80' "$compose_file" || return 1
+      grep -Fq '"0.0.0.0:80:80"' "$compose_file" || return 1
+      grep -Fq '"0.0.0.0:443:443"' "$compose_file" || return 1
       if [[ -f "${TRAEFIK_DIR}/acme/acme.json" ]]; then
         local acme_uid=""
         acme_uid="$(stat -c '%u' "${TRAEFIK_DIR}/acme/acme.json" 2>/dev/null || true)"
@@ -129,6 +131,10 @@ traefik_hardening_check() {
       fi
     fi
   fi
+
+  if declare -F traefik_tailscale_snat_check >/dev/null 2>&1; then
+    traefik_tailscale_snat_check || return 1
+  fi
   return 0
 }
 
@@ -143,6 +149,9 @@ traefik_hardening_status() {
     if is_placeholder_domain "$cur_dash"; then
       log_info "Traefik is still configured with placeholder domain '${cur_dash:-unset}' — can configure custom domain or Tailscale MagicDNS + valid HTTPS certs."
     fi
+  fi
+  if declare -F traefik_tailscale_snat_check >/dev/null 2>&1 && ! traefik_tailscale_snat_check; then
+    log_info "Tailscale subnet SNAT is enabled (NoSNAT != true) — will run 'tailscale set --snat-subnet-routes=false' so Traefik sees real Tailscale client IPs instead of returning 403 Forbidden."
   fi
 }
 
@@ -352,6 +361,8 @@ EOF
         needs_compose_rewrite=1
       elif ! grep -Fq 'net.ipv4.ip_unprivileged_port_start=80' "$compose_file"; then
         needs_compose_rewrite=1
+      elif ! grep -Fq '"0.0.0.0:80:80"' "$compose_file" || ! grep -Fq '"0.0.0.0:443:443"' "$compose_file"; then
+        needs_compose_rewrite=1
       elif traefik_is_tailscale_mode && ! grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
         needs_compose_rewrite=1
       elif ! traefik_is_tailscale_mode && grep -Fq '/var/run/tailscale:/var/run/tailscale:ro' "$compose_file"; then
@@ -409,6 +420,10 @@ EOF
         fi
       fi
     fi
+  fi
+
+  if declare -F traefik_configure_tailscale_snat >/dev/null 2>&1; then
+    traefik_configure_tailscale_snat || return 1
   fi
 
   return 0
